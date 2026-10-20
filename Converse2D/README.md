@@ -47,6 +47,48 @@ Cache entries snapshot kernel sizes, strides and storage offset as well as its
 identity/version. First-order backward skips unused gradient outputs and
 reductions; higher-order derivatives keep the ATen fallback.
 
+### s=1 CUDA inference
+
+CUDA calls with GradMode disabled (`no_grad`, `inference_mode`) and `scale=1`
+use one of two paths; frozen inputs under GradMode and CPU keep the original
+arithmetic.
+
+- **Folded pipeline, every plane, v4.0.0 bytes.** The correction forms
+  `|FB|^2` in its own kernel, as it already did for uncached kernels, so
+  the cache keeps only FB. A frozen GradMode call that needs the power
+  spectrum adds it to the shared entry. The inverse transform consumes the
+  correction's own spectrum through an own 2D C2R plan, which saves ATen's
+  copy of its input. The plan is admitted per device and shape only if a
+  random probe reproduces ATen's `irfft2` bit for bit. On power-of-two planes
+  the inverse's `1/N` is applied in the correction, where it scales exactly;
+  elsewhere ATen's separate multiply stays.
+- **Fixed filter, compiled planes, FP64-budgeted.** With the prior equal to
+  `x` (every `Converse2D` module call), the correction is the fixed filter
+  `irfft2(rfft2(x) * G)` with `G = (lambda + conj FB) / (|FB|^2 + lambda) / N`.
+  Where a cuFFTDx kernel is compiled for the plane, the extension evaluates it
+  in one of two ways:
+  - square planes `N x N` for `N` in {36, 64, 100} (32/60/96-pixel crops
+    with padding 2) run one kernel per `(b, c)` plane, with the spectrum in
+    shared memory and row pairs packed into complex transforms;
+  - heights `H` in {128, 256, 512, 1024}, at any width, run cuFFT row
+    transforms around one cuFFTDx pass that filters each column.
+
+  `G` is formed from the taps in two-component FP32, with no device FP64. It
+  is cached like the PSF spectrum: versioned weight and bias, graph-owned
+  under a graph cache scope. Eligible kernels are module parameters
+  (trainable leaves outside inference mode) with at most 64 taps. Kernels
+  computed per call (USRNet's data module), larger kernels, other planes,
+  captures without a graph cache scope and builds without cuFFTDx keep the
+  folded pipeline. Results are not bit-identical; `test_s1_inference.py`
+  holds them to the release FP64 budgets.
+
+`CONVERSE2D_INFERENCE_PATH=fixed|folded|legacy` (default `fixed`, read at first
+use) selects the path; `legacy` is the v4.0.0 pipeline.
+`torch.ops.converse2d._set_inference_path(name)` switches it at run time for
+diagnosis and returns the previous name, and
+`torch.ops.converse2d._fixed_filter_kind(H, W)` reports a plane's compiled
+kernel (0 none, 1 fused, 2 column).
+
 The Python `Converse2D` module establishes an exact nearest-upsampled prior.
 For CUDA inference with kernel size 2 and scale 2, its private `_nearest_k2_s2`
 entry instead uses a pixel-local FP32 solve. Two-component FP32 accumulation
@@ -79,6 +121,15 @@ For a CPU-only extension, set `CONVERSE2D_CPU_ONLY=1`. On Windows,
 and `CONVERSE_MSVC_VERSION` if a particular installed toolset is needed.
 Set `TORCH_CUDA_ARCH_LIST` for the GPU(s) being deployed. Restart Python after
 rebuilding; an already loaded extension cannot be replaced in place.
+
+The s=1 fixed filter needs the header-only cuFFTDx library. It is found in the
+`nvidia-mathdx` wheel of the building interpreter
+(`python -m pip install nvidia-mathdx==25.6.0`), or set
+`CONVERSE2D_MATHDX_INCLUDE` to a directory containing `cufftdx.hpp`.
+`CONVERSE2D_CUFFTDX=0` builds without it, and its planes then use the folded
+pipeline. The cuFFTDx tuning target (`SM<>`) is the lowest supported entry of
+`TORCH_CUDA_ARCH_LIST`, sm_80 if unset; its code runs on later architectures
+as well.
 
 From the repository root, run the checked JIT build and tests:
 

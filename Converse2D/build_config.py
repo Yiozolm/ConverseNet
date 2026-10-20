@@ -13,6 +13,7 @@ PACKAGE = ROOT / 'torch_converse2d'
 HOST_SOURCES = (
     'converse2d.cpp', 'operator.cpp', 'reference/reference.cpp',
     'inference/cache.cpp', 'inference/inference_preparation.cpp',
+    'inference/inference_pipeline.cpp', 'inference/fixed_filter.cpp',
     'training/full_spectrum/production.cpp',
     'training/full_spectrum/fft_callbacks.cpp',
     'peripheral/alpha_residual.cpp',
@@ -24,6 +25,8 @@ CUDA_SOURCES = (
     'inference/inference_scale1.cu', 'inference/inference_scale2.cu',
     'inference/inference_scale3.cu', 'inference/inference_generic.cu',
     'inference/nearest_k2_s2.cu',
+    'inference/fixed_filter_transfer.cu', 'inference/fixed_filter_fused.cu',
+    'inference/fixed_filter_column.cu',
     'training/full_spectrum/full_fusion.cu',
     'peripheral/alpha_residual.cu',
     'peripheral/layernorm.cu',
@@ -59,9 +62,45 @@ def link_libraries(cuda=True):
     # resolve to the cufft/nvrtc libraries the installed torch already loads.
     return ['cufft', 'nvrtc'] if cuda else []
 
+def cufftdx_include():
+    """Optional header-only cuFFTDx for the s=1 fixed filter: the nvidia-mathdx
+    wheel of this interpreter, or CONVERSE2D_MATHDX_INCLUDE. Without it (or
+    with CONVERSE2D_CUFFTDX=0) those planes keep the folded s=1 path."""
+    if os.environ.get('CONVERSE2D_CUFFTDX') == '0':
+        return None
+    explicit = os.environ.get('CONVERSE2D_MATHDX_INCLUDE')
+    if explicit:
+        if not (Path(explicit) / 'cufftdx.hpp').is_file():
+            raise RuntimeError(f'CONVERSE2D_MATHDX_INCLUDE has no cufftdx.hpp: {explicit}')
+        return Path(explicit)
+    import sysconfig
+    for key in ('purelib', 'platlib'):
+        candidate = Path(sysconfig.get_paths()[key]) / 'nvidia' / 'mathdx' / 'include'
+        if (candidate / 'cufftdx.hpp').is_file():
+            return candidate
+    return None
+
+def fixed_filter_sm():
+    """cuFFTDx SM<> tuning target: the lowest TORCH_CUDA_ARCH_LIST entry it
+    supports (code for it runs on later architectures), else sm_80."""
+    supported = (700, 720, 750, 800, 860, 870, 890, 900, 1000, 1010, 1030, 1200, 1210)
+    listed = [round(float(v) * 100) for v in
+              re.findall(r'\d+\.\d+', os.environ.get('TORCH_CUDA_ARCH_LIST', ''))]
+    target = min(listed) if listed else 800
+    eligible = [sm for sm in supported if sm <= target]
+    return max(eligible) if eligible else supported[0]
+
 def compile_flags():
     cxx = ['/O2', '/std:c++17'] if os.name == 'nt' else ['-O3', '-std=c++17']
-    return cxx, ['-O3', '-lineinfo']
+    nvcc = ['-O3', '-lineinfo']
+    include = cufftdx_include()
+    if include is not None:
+        version = re.search(r'#define\s+CUFFTDX_VERSION\s+(\d+)',
+                            (include / 'cufftdx' / 'cufftdx_version.hpp').read_text())
+        nvcc += ['-DCONVERSE2D_WITH_CUFFTDX=1', '-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY',
+                 '-DCONVERSE2D_CUFFTDX_VERSION=' + (version.group(1) if version else '0'),
+                 f'-DCONVERSE2D_FIXED_FILTER_SM={fixed_filter_sm()}', '-I' + str(include)]
+    return cxx, nvcc
 
 def toolchain_identity(cuda):
     names = ['cl' if os.name == 'nt' else os.environ.get('CXX', 'c++')]

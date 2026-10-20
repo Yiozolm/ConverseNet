@@ -12,9 +12,20 @@
 using at::Tensor;
 using namespace converse2d::detail;
 using namespace converse2d::inference_state;
+namespace {
+// ATen keeps both derivative paths during training.
+Tensor power_spectrum(const Tensor &fb, int64_t w, int64_t s, bool real_fft) {
+    auto power = at::real(fb).square() + at::imag(fb).square();
+    auto invw = alias_mean(real_fft && s > 1 ? full_spectrum(power, w) : power, s);
+    if (real_fft && s > 1)
+        invw = invw.slice(-1, 0, w / s / 2 + 1).contiguous();
+    return invw;
+}
+} // namespace
+
 std::pair<Tensor, Tensor> spectrum(const Tensor &source, const Tensor &weight,
                                    int64_t h, int64_t w, int64_t s,
-                                   bool real_fft) {
+                                   bool real_fft, bool power) {
     // The dispatcher selects real_fft only for inference, including frozen
     // inputs under GradMode. Keep that case's existing ATen arithmetic while
     // reusing its immutable preparation; full-spectrum training never caches.
@@ -59,8 +70,22 @@ std::pair<Tensor, Tensor> spectrum(const Tensor &source, const Tensor &weight,
                     it->stream == stream && it->real_fft == real_fft &&
                     it->inference == inference &&
                     it->fb.device() == weight.device()) {
+                    if (power && !it->invw.defined()) {
+                        // Prepared by s=1 CUDA inference, which forms |FB|^2
+                        // itself; frozen GradMode calls share the entry.
+                        it->invw = power_spectrum(it->fb, w, s, real_fft);
+                        it->bytes += it->invw.nbytes();
+                        if (!graph_cache_active)
+                            cache_bytes += it->invw.nbytes();
+                    }
                     auto result = std::make_pair(it->fb, it->invw);
                     entries.splice(entries.begin(), entries, it);
+                    if (!graph_cache_active) {
+                        while (cache.size() > 1 && cache_bytes > CACHE_BYTES_LIMIT) {
+                            cache_bytes -= cache.back().bytes;
+                            cache.pop_back();
+                        }
+                    }
                     return result;
                 }
             }
@@ -84,19 +109,14 @@ std::pair<Tensor, Tensor> spectrum(const Tensor &source, const Tensor &weight,
     Tensor invw;
 #ifdef CONVERSE2D_WITH_CUDA
     // Uncached dynamic kernels form the denominator in the same loop that
-    // already reads FB. Cached fixed kernels still prepare it only once.
-    if (!(fused_prepare && !cacheable))
+    // already reads FB. Cached fixed kernels prepare it only once, unless the
+    // caller forms it itself (power=false).
+    if (power && !(fused_prepare && !cacheable))
 #endif
-    {
-        // ATen keeps both derivative paths during training.
-        auto power = at::real(fb).square() + at::imag(fb).square();
-        invw =
-            alias_mean(real_fft && s > 1 ? full_spectrum(power, w) : power, s);
-        if (real_fft && s > 1)
-            invw = invw.slice(-1, 0, w / s / 2 + 1).contiguous();
-    }
+        invw = power_spectrum(fb, w, s, real_fft);
     if (cacheable) {
-        const size_t bytes = fb.nbytes() + invw.nbytes() + source.nbytes();
+        const size_t bytes = fb.nbytes() + (invw.defined() ? invw.nbytes() : 0) +
+                             source.nbytes();
         if (graph_cache_active || bytes <= CACHE_BYTES_LIMIT) {
             std::lock_guard<std::mutex> lock(cache_mutex);
             entries.push_front({source, fb, invw, source.const_data_ptr(),

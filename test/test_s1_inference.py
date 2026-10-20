@@ -1,0 +1,307 @@
+"""s=1 CUDA inference pipeline: folded correction with an own inverse plan, and
+the cuFFTDx fixed filter for the prior equal to x (inference_pipeline.h,
+fixed_filter.h). Paths are compared against the frozen FP32 baseline and the
+independent FP64 reference; byte checks protect caches, graphs and the exact
+power-of-two fold."""
+import unittest
+
+import torch
+from support import CUDATestCase, ExtensionTestCase, profiled
+from fp32_baseline import converse2d_fp32
+from models.converse_core import converse2d_reference
+from numerical_policy import assert_budget
+
+FUSED = ((36, 36), (64, 64), (100, 100))
+COLUMN = ((128, 75), (256, 64), (512, 20), (1024, 9))
+
+
+class path_scope:
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        self.previous = torch.ops.converse2d._set_inference_path(self.name)
+
+    def __exit__(self, *exc):
+        torch.ops.converse2d._set_inference_path(self.previous)
+
+
+def problem(b, c, h, w, *, kb=1, kc=None, k=3, seed=0, kind='softmax', weak=None):
+    """x, weight, bias and eps on the CPU; values originate in FP32."""
+    g = torch.Generator().manual_seed(4100 + seed + 7 * h + w + 31 * kb)
+    kc = c if kc is None else kc
+    x = torch.randn(b, c, h, w, generator=g)
+    if kind == 'softmax':
+        weight = torch.randn(kb, kc, k * k, generator=g).softmax(-1).reshape(kb, kc, k, k)
+    elif kind == 'uniform':
+        weight = torch.rand(kb, kc, k, k, generator=g) / (k * k)
+    elif kind == 'delta':
+        weight = torch.zeros(kb, kc, k, k)
+        weight[..., k // 2, k // 2] = 1
+    else:
+        raise ValueError(kind)
+    bias = torch.randn(1, c, 1, 1, generator=g) * .1
+    eps = 1e-5
+    if kind == 'softmax' and seed % 3 == 1:
+        x.mul_(torch.logspace(-3, 3, w))  # dynamic range along the width
+    if weak is not None:
+        x.mul_(1e-5)
+        weight.mul_(weak)
+        bias.fill_(-40)
+        eps = 1e-8
+    return [x, weight, bias], eps
+
+
+def parameters(raw, trainable=True):
+    """CUDA copies; weight and bias as module parameters (trainable leaves)."""
+    x, weight, bias = (v.cuda() for v in raw)
+    return [x, weight.requires_grad_(trainable), bias.requires_grad_(trainable)]
+
+
+def budgeted(test, actual, data, eps):
+    x, weight, bias = (v.detach() for v in data)
+    expected = converse2d_fp32(x.contiguous(), x.contiguous(), weight, bias.contiguous(), 1, eps)
+    high = converse2d_reference(x.double(), x.double(), weight.double(), bias.double(), 1, eps)
+    assert_budget(test, (actual,), (expected,), (high,), regime='weak' if eps < 1e-5 else 'normal')
+
+
+def forward(data, eps, *, prior=None, mode=torch.no_grad):
+    x, weight, bias = data
+    with mode():
+        return torch.ops.converse2d.forward(x, x if prior is None else prior, weight, bias, 1, eps)
+
+
+class InferencePathCPU(ExtensionTestCase):
+    def test_path_selection_round_trips_and_rejects_unknown_names(self):
+        previous = torch.ops.converse2d._set_inference_path('legacy')
+        try:
+            self.assertEqual(torch.ops.converse2d._set_inference_path('folded'), 'legacy')
+            with self.assertRaisesRegex(RuntimeError, 'inference path'):
+                torch.ops.converse2d._set_inference_path('fast')
+            self.assertEqual(torch.ops.converse2d._set_inference_path('fixed'), 'folded')
+        finally:
+            torch.ops.converse2d._set_inference_path(previous)
+
+
+class FoldedInferenceCUDA(CUDATestCase):
+    def tearDown(self):
+        torch.ops.converse2d.clear_cache()
+
+    def test_folded_path_matches_legacy_bytes(self):
+        # The correction forms |FB|^2 with the cached spectrum's rounding; the
+        # own C2R plan is admitted only if it reproduces ATen's irfft2; 1/N is
+        # folded only where it is 2^-k. Every plane keeps the original bytes.
+        planes = ((8, 16), (16, 16), (32, 64), (64, 32), (5, 7), (9, 7), (33, 35),
+                  (50, 50), (100, 37), (1, 6))
+        for h, w in planes:
+            for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
+                for weak in (None, 1e-6):
+                    for shared in (False, True):
+                        for mode in (torch.no_grad, torch.inference_mode):
+                            with self.subTest(plane=(h, w), broadcast=(kb, kc), weak=weak,
+                                              shared=shared, mode=mode.__name__):
+                                raw, eps = problem(2, 3, h, w, kb=kb, kc=kc, k=min(3, h, w),
+                                                   kind='uniform', weak=weak)
+                                data = [v.cuda() for v in raw]
+                                prior = None if shared else torch.randn_like(data[0])
+                                with path_scope('legacy'):
+                                    expected = forward(data, eps, prior=prior, mode=mode)
+                                torch.ops.converse2d.clear_cache()
+                                with path_scope('folded'):
+                                    actual = forward(data, eps, prior=prior, mode=mode)
+                                    again = forward(data, eps, prior=prior, mode=mode)
+                                self.assert_bytes_equal(actual, expected, 'folded s=1 path')
+                                self.assert_bytes_equal(again, expected, 'folded s=1 cache hit')
+
+    def test_folded_inverse_is_routed_through_the_own_plan_or_aten(self):
+        raw, eps = problem(2, 3, 32, 32, kind='uniform')
+        data = [v.cuda() for v in raw]
+        with path_scope('folded'):
+            _, events = profiled(lambda: forward(data, eps))
+        self.assertIn('aten::fft_rfft2', events)
+        self.assertTrue('converse2d::irfft2_unnormalized' in events or 'aten::fft_irfft2' in events)
+
+
+@unittest.skipUnless(CUDATestCase is not None, 'CUDA required')
+class FixedFilterCUDA(CUDATestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not torch.ops.converse2d._fixed_filter_kind(100, 100):
+            raise unittest.SkipTest('extension built without cuFFTDx (nvidia-mathdx)')
+
+    def tearDown(self):
+        torch.ops.converse2d.clear_cache()
+
+    def assert_fixed(self, call):
+        # The fixed filter never runs ATen's rfft2.
+        output, events = profiled(call)
+        self.assertNotIn('aten::fft_rfft2', events)
+        return output
+
+    def test_compiled_planes(self):
+        kind = torch.ops.converse2d._fixed_filter_kind
+        for plane in FUSED:
+            self.assertEqual(kind(*plane), 1, plane)
+        for plane in COLUMN + ((1024, 2048),):
+            self.assertEqual(kind(*plane), 2, plane)
+        for plane in ((100, 99), (50, 50), (128, 1), (132, 132), (2048, 64)):
+            self.assertEqual(kind(*plane), 0, plane)
+
+    def test_budgets_over_planes_broadcasts_and_regimes(self):
+        for h, w in FUSED + COLUMN:
+            for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
+                for seed, (kind, weak) in enumerate((('softmax', None), ('softmax', None),
+                                                     ('uniform', None), ('delta', None),
+                                                     ('uniform', 0.0), ('uniform', 1e-6),
+                                                     ('uniform', 1e-3))):
+                    with self.subTest(plane=(h, w), broadcast=(kb, kc), kind=kind, weak=weak):
+                        raw, eps = problem(2, 3, h, w, kb=kb, kc=kc, seed=seed, kind=kind, weak=weak)
+                        data = parameters(raw)
+                        actual = self.assert_fixed(lambda: forward(data, eps))
+                        budgeted(self, actual, data, eps)
+
+    def test_kernel_sizes_layouts_and_contexts(self):
+        for h, w in ((100, 100), (128, 75)):
+            for k in (1, 2, 5, 7, 8):
+                for layout in ('contiguous', 'strided', 'transpose'):
+                    for mode in (torch.no_grad, torch.inference_mode):
+                        with self.subTest(plane=(h, w), k=k, layout=layout, mode=mode.__name__):
+                            raw, eps = problem(2, 3, h, w, k=k, seed=k)
+                            data = parameters(raw)
+                            if layout == 'strided':
+                                data[0] = torch.stack((data[0], data[0]), -1)[..., 0]
+                            elif layout == 'transpose':
+                                data[0] = data[0].transpose(-1, -2).contiguous().transpose(-1, -2)
+                            actual = self.assert_fixed(lambda: forward(data, eps, mode=mode))
+                            budgeted(self, actual, data, eps)
+
+    def test_ineligible_calls_keep_the_folded_path(self):
+        cases = {'more than 64 taps': dict(k=9),
+                 'arbitrary prior': dict(prior=True),
+                 'unaligned input': dict(offset=True),
+                 'kernels computed per call': dict(trainable=False)}
+        for name, options in cases.items():
+            with self.subTest(case=name):
+                raw, eps = problem(2, 3, 100, 100, k=options.get('k', 3))
+                data = parameters(raw, options.get('trainable', True))
+                if options.get('offset'):
+                    storage = torch.empty(data[0].numel() + 1, device='cuda')
+                    shifted = storage[1:].view_as(data[0])
+                    shifted.copy_(data[0])
+                    data[0] = shifted
+                    self.assertTrue(data[0].is_contiguous())
+                prior = torch.randn_like(data[0]) if options.get('prior') else None
+                output, events = profiled(lambda: forward(data, eps, prior=prior))
+                self.assertIn('aten::fft_rfft2', events)
+                if prior is None:
+                    budgeted(self, output, data, eps)
+
+    def test_frozen_grad_mode_keeps_the_original_arithmetic(self):
+        raw, eps = problem(2, 3, 100, 100)
+        data = parameters(raw, trainable=False)
+        with path_scope('legacy'):
+            expected = forward(data, eps, mode=torch.enable_grad)
+        torch.ops.converse2d.clear_cache()
+        actual, events = profiled(lambda: forward(data, eps, mode=torch.enable_grad))
+        self.assertIn('aten::fft_rfft2', events)
+        self.assert_bytes_equal(actual, expected, 'frozen GradMode')
+
+    def test_transfer_cache_reuse_and_invalidation(self):
+        for h, w in ((64, 64), (128, 75)):
+            raw, eps = problem(2, 3, h, w, kind='uniform')
+            data = parameters(raw)
+            weight, bias = data[1], data[2]
+
+            def fresh():
+                torch.ops.converse2d.clear_cache()
+                return forward(data, eps)
+
+            for change in ('weight', 'bias', 'layout', 'negative'):
+                with self.subTest(plane=(h, w), change=change):
+                    torch.ops.converse2d.clear_cache()
+                    old = forward(data, eps)
+                    hit, events = profiled(lambda: forward(data, eps))
+                    self.assertNotIn('aten::sigmoid', events)  # transfer function reused
+                    self.assert_bytes_equal(hit, old, 'transfer cache hit')
+                    with torch.no_grad():
+                        if change == 'weight':
+                            weight.mul_(1.5)
+                        elif change == 'bias':
+                            bias.add_(.25)
+                        elif change == 'layout':
+                            weight.data = weight.data.transpose(-1, -2)
+                        else:
+                            weight.data = torch._neg_view(weight.data)
+                    changed = forward(data, eps)
+                    self.assertFalse(torch.equal(changed, old))
+                    self.assert_bytes_equal(changed, fresh(), f'{change} invalidation')
+                    if change == 'negative':
+                        weight.data = torch._neg_view(weight.data)
+
+    def test_streams_and_modes_have_separate_entries(self):
+        raw, eps = problem(2, 3, 100, 100)
+        data = parameters(raw)
+        expected = forward(data, eps)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            on_stream = forward(data, eps)
+            inference = forward(data, eps, mode=torch.inference_mode)
+        torch.cuda.current_stream().wait_stream(stream)
+        self.assert_bytes_equal(on_stream, expected, 'side stream')
+        self.assert_bytes_equal(inference, expected, 'inference_mode')
+
+    def test_graph_scope_owns_the_transfer_function(self):
+        for h, w in ((100, 100), (128, 75)):
+            with self.subTest(plane=(h, w)):
+                raw, eps = problem(2, 3, h, w)
+                data = parameters(raw)
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                graph = torch.cuda.CUDAGraph()
+                torch.ops.converse2d.begin_graph_cache()
+                try:
+                    with torch.cuda.stream(stream):
+                        for _ in range(2):
+                            forward(data, eps)
+                    stream.synchronize()
+                    with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+                        output = torch.ops.converse2d.forward(data[0], data[0], data[1], data[2], 1, eps)
+                finally:
+                    owned = torch.ops.converse2d.end_graph_cache()
+                transfer = [t for t in owned if t.dtype == torch.complex64 and t.shape[-2:] == (w // 2 + 1, h)]
+                self.assertEqual(len(transfer), 1)
+                torch.ops.converse2d.clear_cache()
+                data[0].copy_(torch.randn_like(data[0]))
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assert_bytes_equal(output, forward(data, eps), 'graph-owned replay')
+                del graph
+
+    def test_capture_without_scope_keeps_the_folded_path(self):
+        # An eager transfer function could be evicted before replay: a capture
+        # without a graph cache scope keeps the folded path, which prepares its
+        # PSF spectrum inside the graph.
+        raw, eps = problem(2, 3, 64, 64)
+        data = parameters(raw)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            forward(data, eps)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+            output = torch.ops.converse2d.forward(data[0], data[0], data[1], data[2], 1, eps)
+        with torch.no_grad():
+            data[1].mul_(.5)  # same storage: the captured nodes read the new taps
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.ops.converse2d.clear_cache()
+        with path_scope('folded'):
+            expected = forward(data, eps)
+        self.assert_bytes_equal(output, expected, 'capture without scope')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -1,4 +1,6 @@
 #include "inference/cache.h"
+#include "inference/fixed_filter.h"
+#include "inference/inference_pipeline.h"
 #include "operator.h"
 #include "peripheral/alpha_residual.h"
 #include "peripheral/layernorm.h"
@@ -28,7 +30,9 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_training_real_crop(Tensor(a) spectrum, int padding) -> Tensor(a)");
     m.def("_training_circular_s1(Tensor x, Tensor weight, Tensor bias, int padding, float eps=1e-5) -> Tensor");
     m.def("_training_product_pattern() -> Tensor");
+    m.def("_fixed_filter_kind(int height, int width) -> int");
 #endif
+    m.def("_set_inference_path(str path) -> str");
     m.def("clear_cache() -> ()");
     m.def("supports_cuda_graphs() -> bool");
     m.def("begin_graph_cache() -> ()");
@@ -53,7 +57,9 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("_training_real_crop", TORCH_FN(converse2d::full_training::real_crop));
     m.impl("_training_circular_s1", TORCH_FN(converse2d::full_training::circular_s1));
     m.impl("_training_product_pattern", TORCH_FN(converse2d::full_training::product_pattern_report));
+    m.impl("_fixed_filter_kind", TORCH_FN(converse2d::inference::fixed_filter_kind));
 #endif
+    m.impl("_set_inference_path", TORCH_FN(converse2d::inference::set_path));
     m.impl("clear_cache", TORCH_FN(clear_fb_cache));
     m.impl("supports_cuda_graphs", TORCH_FN(supports_cuda_graphs));
     m.impl("begin_graph_cache", TORCH_FN(begin_graph_cache));

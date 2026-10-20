@@ -1,5 +1,7 @@
 #include "operator.h"
+#include "inference/fixed_filter.h"
 #include "inference/inference.h"
+#include "inference/inference_pipeline.h"
 #include "inference/nearest_k2_s2.h"
 #include "reference/reference.h"
 #include "training/full_spectrum/full_fusion.h"
@@ -66,8 +68,32 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     x0 = same_prior ? x : x0.contiguous();
     bias = bias.contiguous();
     const bool real_fft = !training; // CPU training uses full spectra too.
+#ifdef CONVERSE2D_WITH_CUDA
+    namespace inference = converse2d::inference;
+    // CUDA calls with GradMode disabled select the inference pipeline
+    // (inference_pipeline.h); frozen inputs under GradMode and CPU keep the
+    // original arithmetic.
+    const auto path = x.is_cuda() && !at::GradMode::is_enabled()
+                          ? inference::path()
+                          : inference::Path::Legacy;
+    if (path == inference::Path::Fixed && same_prior && scale == 1) {
+        auto out = inference::fixed_filter(x, weight, bias, eps);
+        if (out.defined())
+            return out;
+    }
+    // s=1 forms |FB|^2 in its correction instead of reading a cached power
+    // spectrum and inverts through an own C2R plan, without ATen's input
+    // copy. On power-of-two planes the correction also applies the inverse
+    // FFT's 1/N, which scales exactly; elsewhere ATen's separate multiply
+    // stays. Both keep the original bytes.
+    const bool pipeline = path != inference::Path::Legacy && scale == 1;
+    const int64_t plane = Hs * Ws;
+    const bool fold = pipeline && (plane & (plane - 1)) == 0;
+#else
+    const bool pipeline = false, fold = false;
+#endif
     auto lambda = at::sigmoid(bias - 9.0) + eps;
-    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft);
+    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline);
     auto fb = spectra.first, invw = spectra.second;
     auto fy = real_fft ? at::fft_rfft2(x) : at::fft_fft2(x);
     auto fx0 =
@@ -75,8 +101,15 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     Tensor fx;
 #ifdef CONVERSE2D_WITH_CUDA
     if (x.is_cuda() && !at::GradMode::is_enabled()) {
+        const double output_scale =
+            fold ? 1.0 / (static_cast<double>(Hs) * static_cast<double>(Ws)) : 0.0;
         fx = converse_spectral_cuda(fy, fx0, fb, invw, lambda, H, W, scale,
-                                    real_fft);
+                                    real_fft, output_scale);
+        if (pipeline) { // fx is this call's own spectrum; the inverse consumes it
+            auto out = inference::irfft2_unnormalized(fx, Hs, Ws);
+            return fold ? out
+                        : out.mul_(1.0 / (static_cast<double>(Hs) * static_cast<double>(Ws)));
+        }
     } else
 #endif
     {

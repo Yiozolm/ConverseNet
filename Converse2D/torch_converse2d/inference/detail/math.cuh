@@ -19,6 +19,12 @@ template <typename T> __device__ c10::complex<T> conjugate(c10::complex<T> z) {
     return {z.real(), -z.imag()};
 }
 
+// A separately rounded product (never contracted into a preceding add).
+template <typename T> __device__ T scale_rn(T value, T scale);
+template <> __device__ inline float scale_rn(float value, float scale) {
+    return __fmul_rn(value, scale);
+}
+
 template <typename T, bool HALF, typename I>
 __device__ c10::complex<T> read_frequency(const c10::complex<T> *data,
                                           I channel, I h, I w, I height,
