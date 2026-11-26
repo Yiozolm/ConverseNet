@@ -32,5 +32,9 @@ at::Tensor irfft2_unnormalized(at::Tensor z, int64_t h, int64_t w);
 bool rows_ready(int device, int64_t rows, int64_t w, int64_t pitch);
 void rows_forward(const at::Tensor &x, at::Tensor &z, int64_t w, int64_t pitch);
 void rows_inverse(at::Tensor &z, at::Tensor &out, int64_t w, int64_t pitch);
+void rows_forward_ptr(const float *x, void *z, int device, int64_t rows,
+                      int64_t w, int64_t pitch, const at::Tensor &like);
+void rows_inverse_ptr(void *z, float *out, int device, int64_t rows, int64_t w,
+                      int64_t pitch, const at::Tensor &like);
 #endif
 } // namespace converse2d::inference

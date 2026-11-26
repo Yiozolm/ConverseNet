@@ -1,5 +1,6 @@
 #include "cache.h"
 #include "cache_state.h"
+#include "fixed_filter.h"
 namespace converse2d::inference_state {
 std::list<CacheEntry> cache;
 std::list<TransferEntry> transfers;
@@ -17,11 +18,16 @@ thread_local std::list<TransferEntry> graph_transfers;
 using at::Tensor;
 using namespace converse2d::inference_state;
 void clear_fb_cache() {
-    std::lock_guard<std::mutex> lock(cache_mutex);
-    cache.clear();
-    transfers.clear();
-    cache_bytes = 0;
-    transfer_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache.clear();
+        transfers.clear();
+        cache_bytes = 0;
+        transfer_bytes = 0;
+    }
+#ifdef CONVERSE2D_WITH_CUDA
+    converse2d::inference::reset_l2_persistence();
+#endif
 }
 
 bool supports_cuda_graphs() { return true; }
@@ -45,7 +51,14 @@ std::vector<Tensor> end_graph_cache() {
     for (const auto &entry : graph_transfers) {
         owned.push_back(entry.weight);
         owned.push_back(entry.bias);
-        owned.push_back(entry.transfer);
+        if (entry.transfer.defined())
+            owned.push_back(entry.transfer);
+        if (entry.tab.defined())
+            owned.push_back(entry.tab);
+        if (entry.twid.defined())
+            owned.push_back(entry.twid);
+        if (entry.lambda.defined())
+            owned.push_back(entry.lambda);
     }
     graph_cache.clear();
     graph_transfers.clear();

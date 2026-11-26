@@ -76,24 +76,34 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     const auto path = x.is_cuda() && !at::GradMode::is_enabled()
                           ? inference::path()
                           : inference::Path::Legacy;
-    if (path == inference::Path::Fixed && same_prior && scale == 1) {
-        auto out = inference::fixed_filter(x, weight, bias, eps);
-        if (out.defined())
-            return out;
+    if (path == inference::Path::Fixed && real_fft) {
+        if (same_prior && scale == 1) {
+            auto out = inference::fixed_filter(x, weight, bias, eps);
+            if (out.defined())
+                return out;
+        } else if (scale == 2 || scale == 3) {
+            auto out = inference::fixed_filter_alias(x, x0, weight, bias, scale, eps);
+            if (out.defined())
+                return out;
+        }
     }
-    // s=1 forms |FB|^2 in its correction instead of reading a cached power
-    // spectrum and inverts through an own C2R plan, without ATen's input
-    // copy. On power-of-two planes the correction also applies the inverse
-    // FFT's 1/N, which scales exactly; elsewhere ATen's separate multiply
-    // stays. Both keep the original bytes.
-    const bool pipeline = path != inference::Path::Legacy && scale == 1;
+    // Folded pipeline (exact v4.0.0 bytes):
+    //   - s=1 forms |FB|^2 in its correction instead of reading cached power;
+    //   - s in {2, 3} fuses alias_correction + apply_correction in registers
+    //     (no Q tensor materialized);
+    //   - both invert through an own probe-admitted C2R plan (no ATen input
+    //     copy) and fold 1/N on power-of-two HR planes (exact scaling).
+    const bool pipeline_s1 = path != inference::Path::Legacy && scale == 1;
+    const bool pipeline_sx =
+        path != inference::Path::Legacy && real_fft && (scale == 2 || scale == 3);
+    const bool pipeline = pipeline_s1 || pipeline_sx;
     const int64_t plane = Hs * Ws;
     const bool fold = pipeline && (plane & (plane - 1)) == 0;
 #else
-    const bool pipeline = false, fold = false;
+    const bool pipeline_s1 = false, pipeline_sx = false, pipeline = false, fold = false;
 #endif
     auto lambda = at::sigmoid(bias - 9.0) + eps;
-    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline);
+    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1);
     auto fb = spectra.first, invw = spectra.second;
     auto fy = real_fft ? at::fft_rfft2(x) : at::fft_fft2(x);
     auto fx0 =
@@ -104,7 +114,7 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
         const double output_scale =
             fold ? 1.0 / (static_cast<double>(Hs) * static_cast<double>(Ws)) : 0.0;
         fx = converse_spectral_cuda(fy, fx0, fb, invw, lambda, H, W, scale,
-                                    real_fft, output_scale);
+                                    real_fft, output_scale, pipeline_sx);
         if (pipeline) { // fx is this call's own spectrum; the inverse consumes it
             auto out = inference::irfft2_unnormalized(fx, Hs, Ws);
             return fold ? out

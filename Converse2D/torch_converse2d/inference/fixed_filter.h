@@ -2,29 +2,47 @@
 #include <ATen/ATen.h>
 #include <cstdint>
 
-// s=1 inference with the prior equal to x (every Converse2D module call) is a
-// fixed filter: with fx0 = fy, the correction fx0 + conj(FB) (fy - FB fx0) /
-// (|FB|^2 + lambda) equals fy * G,
-//   G = (lambda + conj FB) / (|FB|^2 + lambda),
-// so out = irfft2(rfft2(x) * G / (H W)). fixed_filter runs it through the
-// cuFFTDx kernels of fixed_filter_launch.h, with G formed in FP32 straight
-// from the taps (fixed_filter_transfer.cu) and cached like the PSF spectrum
-// (versioned weight and bias, graph-owned under a graph cache scope).
-// Not bit-identical to the v4.0.0 correction; admitted by the FP64 budgets.
+// cuFFTDx inference acceleration for s=1 (fixed filter) and s in {2, 3}
+// (alias-coupled three-pass column fusion):
+//   - s=1 with prior == x: out = irfft2(rfft2(x) * G),
+//       G = (lambda + conj FB) / (|FB|^2 + lambda) / (H W).
+//     Odd kh in {3, 5, 7} evaluate G on chip from separable tap tables (zero
+//     G^T DRAM stream, two-component FP32 table build, 90-degree twid symmetry);
+//     other small kernels (kh * kw <= 64) use cached G^T in two-component FP32.
+//   - s in {2, 3} with odd kh in {3, 5, 7}: alias-coupled three-pass cuFFTDx
+//     column fusion with on-chip separable taps, reducing HR DRAM traffic from
+//     6-7 passes to 3 passes.
+//   - Hardware-parameter Roofline dispatch (M_SMEM, M_L2, SMs -> L2_per_SM)
+//     selects single-pass SMEM fusion vs three-pass and enables L2-resident
+//     tiling with safe persistence cleanup on high-L2/SM GPUs.
+// Not bit-identical to the legacy path; admitted by the release FP64 budgets.
 namespace converse2d::inference {
 #ifdef CONVERSE2D_WITH_CUDA
-// Returns an undefined tensor, and the caller keeps the folded path, unless
-// the plane has a compiled kernel (a cuFFTDx build), the kernel has at most
-// 64 taps, weight and bias are module parameters (trainable leaves outside
-// inference mode, whose G is cached) and autocast is off. Under stream
-// capture it also needs a graph cache scope and row plans made beforehand.
+// s=1 fixed filter. Returns an undefined tensor (caller keeps folded) unless
+// eligible (compiled plane, <= 64 taps, cacheable module parameters, autocast
+// off, 16-byte aligned input, and graph cache scope / pre-built plans if capturing).
 at::Tensor fixed_filter(const at::Tensor &x, const at::Tensor &weight,
                         const at::Tensor &bias, double eps);
+
+// s in {2, 3} alias-coupled three-pass cuFFTDx inference. Returns an undefined
+// tensor (caller keeps the bitwise folded s>1 path) unless eligible.
+at::Tensor fixed_filter_alias(const at::Tensor &x, const at::Tensor &x0,
+                              const at::Tensor &weight, const at::Tensor &bias,
+                              int64_t scale, double eps);
+
 // 0: no kernel, 1: fused single pass, 2: row cuFFT + cuFFTDx column pass.
 int64_t fixed_filter_kind(int64_t h, int64_t w);
-// G^T (KB, C, W/2+1, H) for contiguous weight (KB, KC, kh, kw) and lambda (C).
+
+// Two-component FP32 transfer / tap table builders (fixed_filter_transfer.cu).
 void launch_fixed_filter_transfer(const at::Tensor &weight,
                                   const at::Tensor &lambda, at::Tensor &gt,
                                   int64_t H, int64_t W);
+void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
+                                    at::Tensor &twid, int64_t H, int64_t W,
+                                    int64_t channels);
+
+// Release any persisting L2 cache set-aside acquired by L2-resident tiling so
+// non-persisting paths are never slowed down.
+void reset_l2_persistence();
 #endif
 } // namespace converse2d::inference

@@ -47,47 +47,64 @@ Cache entries snapshot kernel sizes, strides and storage offset as well as its
 identity/version. First-order backward skips unused gradient outputs and
 reductions; higher-order derivatives keep the ATen fallback.
 
-### s=1 CUDA inference
+### CUDA inference (`s = 1, 2, 3`)
 
-CUDA calls with GradMode disabled (`no_grad`, `inference_mode`) and `scale=1`
-use one of two paths; frozen inputs under GradMode and CPU keep the original
+CUDA calls with GradMode disabled (`no_grad`, `inference_mode`) use one of two
+accelerated paths; frozen inputs under GradMode and CPU keep the original
 arithmetic.
 
-- **Folded pipeline, every plane, v4.0.0 bytes.** The correction forms
-  `|FB|^2` in its own kernel, as it already did for uncached kernels, so
-  the cache keeps only FB. A frozen GradMode call that needs the power
-  spectrum adds it to the shared entry. The inverse transform consumes the
-  correction's own spectrum through an own 2D C2R plan, which saves ATen's
-  copy of its input. The plan is admitted per device and shape only if a
-  random probe reproduces ATen's `irfft2` bit for bit. On power-of-two planes
-  the inverse's `1/N` is applied in the correction, where it scales exactly;
-  elsewhere ATen's separate multiply stays.
-- **Fixed filter, compiled planes, FP64-budgeted.** With the prior equal to
-  `x` (every `Converse2D` module call), the correction is the fixed filter
-  `irfft2(rfft2(x) * G)` with `G = (lambda + conj FB) / (|FB|^2 + lambda) / N`.
-  Where a cuFFTDx kernel is compiled for the plane, the extension evaluates it
-  in one of two ways:
-  - square planes `N x N` for `N` in {36, 64, 100} (32/60/96-pixel crops
-    with padding 2) run one kernel per `(b, c)` plane, with the spectrum in
-    shared memory and row pairs packed into complex transforms;
-  - heights `H` in {128, 256, 512, 1024}, at any width, run cuFFT row
-    transforms around one cuFFTDx pass that filters each column.
+- **Folded pipeline (`s = 1, 2, 3`), every plane, v4.0.0 bytes.**
+  - For `s = 1`, the correction forms `|FB|^2` inline so the cache keeps only
+    `FB` (a frozen GradMode call that needs the power spectrum adds it to the
+    shared entry).
+  - For `s` in `{2, 3}`, `alias_solve_fused` merges `alias_correction` and
+    `apply_correction` into one register-resident pass, eliminating the
+    intermediate `Q` tensor and second HR read of `FX0` and `FB` while
+    reproducing legacy bytes bit for bit (explicitly matching architecture FMA
+    pairing on `sm_80` and `sm_120`).
+  - Both invert through an own 2D C2R plan admitted per device and shape only if
+    a random probe reproduces ATen's `irfft2` bit for bit (eliminating ATen's
+    defensive D2D clone), and fold `1/N` into the correction on power-of-two HR
+    planes where scaling is exact.
+- **Fixed / cuFFTDx path (`s = 1, 2, 3`), compiled planes, FP64-budgeted.**
+  - **Single-pass SMEM fusion (`s = 1`, `prior == x`)**: packed row-pair
+    Hermitian-split fusion for square planes `N in {36, 64, 100}` (default
+    cuFFTDx XY transposition, aliased workspace), plus generic loop SMEM fusion
+    for `{96x96, 128x128, 128x256}` admitted by an analytical occupancy gate
+    (`need_smem <= M_SMEM` and either `2 * need_smem <= M_SMEM` or
+    `L2_per_SM >= 512 KiB/SM`).
+  - **Three-pass cuFFTDx column fusion (`s = 1` heights `H in {96, 128, 256,
+    512, 1024}` and `s in {2, 3}` alias-coupled HR heights `s=2: {16, 64, 128,
+    256, 512, 1024}`, `s=3: {30, 96, 192, 384}`)**: cuFFT row R2C/C2R around a
+    single cuFFTDx column pass. For `s in {2, 3}`, each column block loads `s`
+    coupled column groups (conjugating mirrored columns), solves all `s^2`
+    aliased frequencies on chip, and reduces HR DRAM traffic from 6–7 passes to
+    3 passes.
+  - **Separable taps + 90° twiddle symmetry**: for odd kernel heights
+    `kh in {3, 5, 7}` (arbitrary `kw`, covering real `5x5` ConverseBlocks),
+    `H(u, v)` is evaluated on chip from compact two-component FP32 tap tables
+    (no `G^T` DRAM stream, no device FP64), and 90° quadrant symmetry cuts
+    global `twid` loads 4× with zero rounding change. Other small kernels
+    (`kh * kw <= 64`) use cached two-component FP32 `G^T`.
+  - **Hardware-parameter L2-resident tiling**: on high-L2/SM GPUs
+    (`L2_per_SM >= 512 KiB/SM`, e.g. RTX 5060 Ti `0.89 MiB/SM`), three-pass
+    launches tile planes to `<= 0.55 * M_L2` with `cudaStreamAttributeAccessPolicyWindow`
+    persistence and clean `cudaLimitPersistingL2CacheSize` reset on cache clear
+    or path switch; HBM datacenter GPUs (e.g. A100 `0.37 MiB/SM`) stay
+    single-chunk to preserve SM wave utilization.
 
-  `G` is formed from the taps in two-component FP32, with no device FP64. It
-  is cached like the PSF spectrum: versioned weight and bias, graph-owned
-  under a graph cache scope. Eligible kernels are module parameters
-  (trainable leaves outside inference mode) with at most 64 taps. Kernels
-  computed per call (USRNet's data module), larger kernels, other planes,
-  captures without a graph cache scope and builds without cuFFTDx keep the
-  folded pipeline. Results are not bit-identical; `test_s1_inference.py`
-  holds them to the release FP64 budgets.
+  Eligible kernels are module parameters (trainable leaves outside inference
+  mode) with at most 64 taps. Dynamic per-call kernels (USRNet's data module),
+  unsupported planes, captures without a graph cache scope and builds without
+  cuFFTDx fall back cleanly to the folded pipeline. Results are held to the
+  release FP64 budgets in `test_s1_inference.py` and `test_fp32_release.py`.
 
 `CONVERSE2D_INFERENCE_PATH=fixed|folded|legacy` (default `fixed`, read at first
 use) selects the path; `legacy` is the v4.0.0 pipeline.
 `torch.ops.converse2d._set_inference_path(name)` switches it at run time for
 diagnosis and returns the previous name, and
-`torch.ops.converse2d._fixed_filter_kind(H, W)` reports a plane's compiled
-kernel (0 none, 1 fused, 2 column).
+`torch.ops.converse2d._fixed_filter_kind(H, W)` reports an `s = 1` plane's
+compiled kernel (0 none, 1 fused, 2 column).
 
 The Python `Converse2D` module establishes an exact nearest-upsampled prior.
 For CUDA inference with kernel size 2 and scale 2, its private `_nearest_k2_s2`

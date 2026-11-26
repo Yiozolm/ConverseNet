@@ -1,5 +1,7 @@
 // Column-pass launches and the compiled-plane table of the s=1 fixed filter
-// (fixed_filter_launch.h). No ATen headers; see fixed_filter_launch.h.
+// (fixed_filter_launch.h). Supports both separable taps (kh in {3, 5, 7},
+// 90-degree twid quadrant symmetry) and cached G^T, plus chunked L2 tiling via
+// plane_offset. No ATen headers; see fixed_filter_launch.h.
 #undef __CUDA_NO_HALF_OPERATORS__
 #undef __CUDA_NO_HALF_CONVERSIONS__
 #undef __CUDA_NO_HALF2_OPERATORS__
@@ -13,11 +15,10 @@ namespace converse2d::fixed_filter {
 namespace {
 constexpr unsigned ARCH = CONVERSE2D_FIXED_FILTER_SM;
 
-// Height, elements per thread, columns per block, G prefetch: chosen by the
-// A100 sweep (prefetch helps at H <= 256 and costs 6% at H = 1024).
 template <unsigned H, unsigned EPT, unsigned F, bool PREFETCH>
-cudaError_t column(void *z, const void *gt, int64_t planes, int64_t channels,
-                   int64_t w, bool batch_kernels, cudaStream_t stream) {
+cudaError_t column_gt(void *z, const void *gt, int64_t planes, int64_t channels,
+                      int64_t w, bool batch_kernels, int64_t plane_offset,
+                      cudaStream_t stream) {
     using S = ColumnShape<H, EPT, F>;
     auto kernel = batch_kernels ? column_filter<H, EPT, F, ARCH, PREFETCH, true>
                                 : column_filter<H, EPT, F, ARCH, PREFETCH, false>;
@@ -29,27 +30,70 @@ cudaError_t column(void *z, const void *gt, int64_t planes, int64_t channels,
     const dim3 grid((half + F - 1) / F, static_cast<unsigned>(planes));
     kernel<<<grid, dim3(S::TX, F), S::smem_bytes, stream>>>(
         static_cast<float2 *>(z), static_cast<const float2 *>(gt),
-        static_cast<unsigned>(pitch(w)), half, static_cast<unsigned>(channels));
+        static_cast<unsigned>(pitch(w)), half, static_cast<unsigned>(channels),
+        static_cast<unsigned>(plane_offset));
     return cudaGetLastError();
+}
+
+template <unsigned H, unsigned EPT, unsigned F, int KH>
+cudaError_t column_taps_kh(void *z, int64_t planes, int64_t channels, int64_t w,
+                           bool batch_kernels, int64_t plane_offset,
+                           cudaStream_t stream, const TapTables &taps) {
+    using S = ColumnShape<H, EPT, F>;
+    auto kernel = batch_kernels ? column_taps<H, EPT, F, ARCH, true, KH>
+                                : column_taps<H, EPT, F, ARCH, false, KH>;
+    if (const cudaError_t error = cudaFuncSetAttribute(
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(S::smem_bytes)))
+        return error;
+    FusedTaps tp;
+    tp.tab = static_cast<const float2 *>(taps.tab);
+    tp.twid = static_cast<const float2 *>(taps.twid);
+    tp.lamv = taps.lamv;
+    tp.inv_hw = static_cast<float>(1.0 / (static_cast<double>(H) * static_cast<double>(w)));
+    const unsigned half = static_cast<unsigned>(w / 2 + 1);
+    const dim3 grid((half + F - 1) / F, static_cast<unsigned>(planes));
+    kernel<<<grid, dim3(S::TX, F), S::smem_bytes, stream>>>(
+        static_cast<float2 *>(z), tp, static_cast<unsigned>(pitch(w)), half,
+        static_cast<unsigned>(channels), static_cast<unsigned>(plane_offset));
+    return cudaGetLastError();
+}
+
+template <unsigned H, unsigned EPT, unsigned F, bool PREFETCH>
+cudaError_t dispatch_column(void *z, const void *gt, int64_t planes,
+                            int64_t channels, int64_t w, bool batch_kernels,
+                            int64_t plane_offset, cudaStream_t stream,
+                            const TapTables *taps) {
+    if (!taps)
+        return column_gt<H, EPT, F, PREFETCH>(z, gt, planes, channels, w,
+                                              batch_kernels, plane_offset, stream);
+    switch (taps->kh) {
+    case 3: return column_taps_kh<H, EPT, F, 3>(z, planes, channels, w, batch_kernels, plane_offset, stream, *taps);
+    case 5: return column_taps_kh<H, EPT, F, 5>(z, planes, channels, w, batch_kernels, plane_offset, stream, *taps);
+    case 7: return column_taps_kh<H, EPT, F, 7>(z, planes, channels, w, batch_kernels, plane_offset, stream, *taps);
+    default: return cudaErrorInvalidValue;
+    }
 }
 } // namespace
 
 Kind kind(int64_t h, int64_t w) {
-    if (h == w && (h == 36 || h == 64 || h == 100))
+    if (h == w && (h == 36 || h == 64 || h == 96 || h == 100 || h == 128))
         return FUSED;
-    if ((h == 128 || h == 256 || h == 512 || h == 1024) && w >= 2)
+    if ((h == 96 || h == 128 || h == 256 || h == 512 || h == 1024) && w >= 2)
         return COLUMN;
     return NONE;
 }
 
 cudaError_t launch_column(void *z, const void *gt, int64_t planes,
                           int64_t channels, int64_t h, int64_t w,
-                          bool batch_kernels, cudaStream_t stream) {
+                          bool batch_kernels, int64_t plane_offset,
+                          cudaStream_t stream, const TapTables *taps) {
     switch (h) {
-    case 128: return column<128, 16, 16, true>(z, gt, planes, channels, w, batch_kernels, stream);
-    case 256: return column<256, 16, 8, true>(z, gt, planes, channels, w, batch_kernels, stream);
-    case 512: return column<512, 8, 4, false>(z, gt, planes, channels, w, batch_kernels, stream);
-    case 1024: return column<1024, 16, 4, false>(z, gt, planes, channels, w, batch_kernels, stream);
+    case 96: return dispatch_column<96, 6, 8, true>(z, gt, planes, channels, w, batch_kernels, plane_offset, stream, taps);
+    case 128: return dispatch_column<128, 16, 8, true>(z, gt, planes, channels, w, batch_kernels, plane_offset, stream, taps);
+    case 256: return dispatch_column<256, 8, 8, true>(z, gt, planes, channels, w, batch_kernels, plane_offset, stream, taps);
+    case 512: return dispatch_column<512, 8, 4, false>(z, gt, planes, channels, w, batch_kernels, plane_offset, stream, taps);
+    case 1024: return dispatch_column<1024, 16, 4, false>(z, gt, planes, channels, w, batch_kernels, plane_offset, stream, taps);
     default: return cudaErrorInvalidValue;
     }
 }
@@ -58,7 +102,7 @@ cudaError_t launch_column(void *z, const void *gt, int64_t planes,
 namespace converse2d::fixed_filter {
 Kind kind(int64_t, int64_t) { return NONE; }
 cudaError_t launch_column(void *, const void *, int64_t, int64_t, int64_t, int64_t,
-                          bool, cudaStream_t) {
+                          bool, int64_t, cudaStream_t, const TapTables *) {
     return cudaErrorNotSupported;
 }
 } // namespace converse2d::fixed_filter

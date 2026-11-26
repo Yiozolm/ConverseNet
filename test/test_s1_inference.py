@@ -11,8 +11,8 @@ from fp32_baseline import converse2d_fp32
 from models.converse_core import converse2d_reference
 from numerical_policy import assert_budget
 
-FUSED = ((36, 36), (64, 64), (100, 100))
-COLUMN = ((128, 75), (256, 64), (512, 20), (1024, 9))
+FUSED = ((36, 36), (64, 64), (96, 96), (100, 100), (128, 128))
+COLUMN = ((96, 75), (128, 75), (256, 64), (512, 20), (1024, 9))
 
 
 class path_scope:
@@ -150,6 +150,7 @@ class FixedFilterCUDA(CUDATestCase):
 
     def test_budgets_over_planes_broadcasts_and_regimes(self):
         for h, w in FUSED + COLUMN:
+            torch.ops.converse2d.clear_cache()
             for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
                 for seed, (kind, weak) in enumerate((('softmax', None), ('softmax', None),
                                                      ('uniform', None), ('delta', None),
@@ -254,30 +255,46 @@ class FixedFilterCUDA(CUDATestCase):
 
     def test_graph_scope_owns_the_transfer_function(self):
         for h, w in ((100, 100), (128, 75)):
-            with self.subTest(plane=(h, w)):
-                raw, eps = problem(2, 3, h, w)
-                data = parameters(raw)
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                graph = torch.cuda.CUDAGraph()
-                torch.ops.converse2d.begin_graph_cache()
-                try:
-                    with torch.cuda.stream(stream):
-                        for _ in range(2):
-                            forward(data, eps)
-                    stream.synchronize()
-                    with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
-                        output = torch.ops.converse2d.forward(data[0], data[0], data[1], data[2], 1, eps)
-                finally:
-                    owned = torch.ops.converse2d.end_graph_cache()
-                transfer = [t for t in owned if t.dtype == torch.complex64 and t.shape[-2:] == (w // 2 + 1, h)]
-                self.assertEqual(len(transfer), 1)
-                torch.ops.converse2d.clear_cache()
-                data[0].copy_(torch.randn_like(data[0]))
-                graph.replay()
-                torch.cuda.synchronize()
-                self.assert_bytes_equal(output, forward(data, eps), 'graph-owned replay')
-                del graph
+            for k in (3, 4):
+                with self.subTest(plane=(h, w), k=k):
+                    raw, eps = problem(2, 3, h, w, k=k)
+                    data = parameters(raw)
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    graph = torch.cuda.CUDAGraph()
+                    torch.ops.converse2d.begin_graph_cache()
+                    try:
+                        with torch.cuda.stream(stream):
+                            for _ in range(2):
+                                forward(data, eps)
+                        stream.synchronize()
+                        with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+                            output = torch.ops.converse2d.forward(data[0], data[0], data[1], data[2], 1, eps)
+                    finally:
+                        owned = torch.ops.converse2d.end_graph_cache()
+                    if k in (3, 5, 7):
+                        taps = [t for t in owned if t.dtype == torch.complex64 and t.shape[-2:] == (w // 2 + 1, k)]
+                        self.assertEqual(len(taps), 1)
+                    else:
+                        transfer = [t for t in owned if t.dtype == torch.complex64 and t.shape[-2:] == (w // 2 + 1, h)]
+                        self.assertEqual(len(transfer), 1)
+                    torch.ops.converse2d.clear_cache()
+                    data[0].copy_(torch.randn_like(data[0]))
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    self.assert_bytes_equal(output, forward(data, eps), 'graph-owned replay')
+                    del graph
+
+    def test_l2_tiled_multi_plane_budget_and_persistence_cleanup(self):
+        # Large multi-plane tensor triggers L2-resident tiling on high-L2/SM GPUs.
+        raw, eps = problem(4, 16, 256, 256, k=5, kind='softmax')
+        data = parameters(raw)
+        actual = self.assert_fixed(lambda: forward(data, eps))
+        budgeted(self, actual, data, eps)
+        # Switching paths or clearing cache must leave subsequent paths healthy.
+        with path_scope('folded'):
+            folded_out = forward(data, eps)
+        budgeted(self, folded_out, data, eps)
 
     def test_capture_without_scope_keeps_the_folded_path(self):
         # An eager transfer function could be evicted before replay: a capture
@@ -301,6 +318,101 @@ class FixedFilterCUDA(CUDATestCase):
         with path_scope('folded'):
             expected = forward(data, eps)
         self.assert_bytes_equal(output, expected, 'capture without scope')
+
+
+def problem_sx(b, c, h, w, scale, *, kb=1, kc=None, k=3, seed=0, kind='softmax', weak=None):
+    raw, eps = problem(b, c, h, w, kb=kb, kc=kc, k=k, seed=seed + scale * 13, kind=kind, weak=weak)
+    x, weight, bias = raw
+    g = torch.Generator().manual_seed(7700 + seed + h * 17 + w + scale)
+    x0 = torch.randn(b, c, h * scale, w * scale, generator=g)
+    if weak is not None:
+        x0.mul_(1e-5)
+    return [x, x0, weight, bias], eps
+
+
+def budgeted_sx(test, actual, data, scale, eps):
+    x, x0, weight, bias = (v.detach() for v in data)
+    expected = converse2d_fp32(x.contiguous(), x0.contiguous(), weight, bias.contiguous(), scale, eps)
+    high = converse2d_reference(x.double(), x0.double(), weight.double(), bias.double(), scale, eps)
+    assert_budget(test, (actual,), (expected,), (high,), regime='weak' if eps < 1e-5 else 'normal')
+
+
+class FoldedAliasInferenceCUDA(CUDATestCase):
+    def tearDown(self):
+        torch.ops.converse2d.clear_cache()
+
+    def test_folded_sx_matches_legacy_bytes(self):
+        cases = (
+            (2, (8, 8)), (2, (8, 16)), (2, (17, 20)), (2, (9, 7)),
+            (3, (10, 11)), (3, (9, 7)), (3, (16, 16)),
+        )
+        for scale, (h, w) in cases:
+            for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
+                for weak in (None, 1e-6):
+                    for mode in (torch.no_grad, torch.inference_mode):
+                        with self.subTest(scale=scale, plane=(h, w), broadcast=(kb, kc),
+                                          weak=weak, mode=mode.__name__):
+                            raw, eps = problem_sx(2, 3, h, w, scale, kb=kb, kc=kc,
+                                                  kind='uniform', weak=weak)
+                            data = [v.cuda() for v in raw]
+                            with path_scope('legacy'), mode():
+                                expected = torch.ops.converse2d.forward(*data, scale, eps)
+                            torch.ops.converse2d.clear_cache()
+                            with path_scope('folded'), mode():
+                                actual = torch.ops.converse2d.forward(*data, scale, eps)
+                                again = torch.ops.converse2d.forward(*data, scale, eps)
+                            self.assert_bytes_equal(actual, expected, 'folded s>1 path')
+                            self.assert_bytes_equal(again, expected, 'folded s>1 cache hit')
+
+
+@unittest.skipUnless(CUDATestCase is not None, 'CUDA required')
+class FixedAliasCUDA(CUDATestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if not torch.ops.converse2d._fixed_filter_kind(100, 100):
+            raise unittest.SkipTest('extension built without cuFFTDx (nvidia-mathdx)')
+
+    def tearDown(self):
+        torch.ops.converse2d.clear_cache()
+
+    def test_alias_budgets_over_scales_kernels_and_regimes(self):
+        specs = (
+            (2, 8, 10), (2, 32, 40), (2, 64, 64), (2, 128, 128),
+            (3, 10, 11), (3, 32, 40), (3, 64, 64), (3, 128, 128),
+        )
+        for scale, h, w in specs:
+            torch.ops.converse2d.clear_cache()
+            for k in (3, 5, 7):
+                for kb, kc in ((1, 3), (2, 1)):
+                    with self.subTest(scale=scale, lr=(h, w), k=k, broadcast=(kb, kc)):
+                        raw, eps = problem_sx(2, 3, h, w, scale, kb=kb, kc=kc, k=k, kind='softmax')
+                        x, x0, weight, bias = (v.cuda() for v in raw)
+                        data = [x, x0, weight.requires_grad_(True), bias.requires_grad_(True)]
+                        with torch.no_grad():
+                            actual = torch.ops.converse2d.forward(*data, scale, eps)
+                        budgeted_sx(self, actual, data, scale, eps)
+
+    def test_alias_weak_and_unsupported_height_fallback(self):
+        for scale, h, w in ((2, 32, 32), (3, 32, 32)):
+            for weak in (0.0, 1e-6, 1e-3):
+                with self.subTest(scale=scale, weak=weak):
+                    raw, eps = problem_sx(2, 3, h, w, scale, kind='uniform', weak=weak)
+                    x, x0, weight, bias = (v.cuda() for v in raw)
+                    data = [x, x0, weight.requires_grad_(True), bias.requires_grad_(True)]
+                    with torch.no_grad():
+                        actual = torch.ops.converse2d.forward(*data, scale, eps)
+                    budgeted_sx(self, actual, data, scale, eps)
+        # Unsupported prime HR height (13*3 = 39) falls back cleanly to folded.
+        raw, eps = problem_sx(2, 3, 13, 15, 3, kind='softmax')
+        x, x0, weight, bias = (v.cuda() for v in raw)
+        data = [x, x0, weight.requires_grad_(True), bias.requires_grad_(True)]
+        with path_scope('folded'), torch.no_grad():
+            expected = torch.ops.converse2d.forward(*data, 3, eps)
+        torch.ops.converse2d.clear_cache()
+        with path_scope('fixed'), torch.no_grad():
+            actual = torch.ops.converse2d.forward(*data, 3, eps)
+        self.assert_bytes_equal(actual, expected, 'unsupported s=3 height fallback')
 
 
 if __name__ == '__main__':

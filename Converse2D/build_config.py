@@ -26,7 +26,7 @@ CUDA_SOURCES = (
     'inference/inference_scale3.cu', 'inference/inference_generic.cu',
     'inference/nearest_k2_s2.cu',
     'inference/fixed_filter_transfer.cu', 'inference/fixed_filter_fused.cu',
-    'inference/fixed_filter_column.cu',
+    'inference/fixed_filter_column.cu', 'inference/fixed_filter_alias.cu',
     'training/full_spectrum/full_fusion.cu',
     'peripheral/alpha_residual.cu',
     'peripheral/layernorm.cu',

@@ -189,9 +189,70 @@ __global__ void transfer(const float4 *__restrict__ r, const float4 *__restrict_
     const Pair factor{scale, 0.f};
     gt[i] = make_float2(rounded(mul(real, factor)), rounded(mul(imag, factor)));
 }
+
+// Separable tap tables for on-chip H(u, v) recomputation (odd kh in {3, 5, 7},
+// arbitrary kw), computed in two-component FP32 (no device FP64):
+//   S_a(v) = sum_{b=0..kw-1} w[a, b] exp(-2 pi i v (b - kw/2) / W),
+//   tab[kbc, v] = {S_c, A_1, D_1, ..., A_c, D_c}, c = kh / 2,
+//   A_k = S_{c-k} + S_{c+k},  D_k = (Im(S_{c-k} - S_{c+k}), Re(S_{c+k} - S_{c-k})),
+//   twid[u] = exp(-2 pi i u / H).
+__global__ void tap_tables_kernel(const float *__restrict__ weight,
+                                  float2 *__restrict__ tab,
+                                  float2 *__restrict__ twid, long long total,
+                                  long long channels, long long kernel_channels,
+                                  long long kh, long long kw, long long H,
+                                  long long W, long long half) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < H) {
+        const Complex t = twiddle(i, H);
+        twid[i] = make_float2(rounded(t.re), rounded(t.im));
+    }
+    if (i >= total)
+        return;
+    const long long v = i % half, kbc = i / half;
+    const long long c = kbc % channels, kb = kbc / channels;
+    const long long center = kh / 2;
+    Complex sa[7];
+    for (long long a = 0; a < kh; ++a) {
+        const float *row =
+            weight + ((kb * kernel_channels + (kernel_channels == 1 ? 0 : c)) * kh + a) * kw;
+        Complex sum{{0.f, 0.f}, {0.f, 0.f}};
+        for (long long b = 0; b < kw; ++b) {
+            const long long m = (v * (b - kw / 2)) % W;
+            sum = multiply_add({{row[b], 0.f}, {0.f, 0.f}},
+                               twiddle(m < 0 ? m + W : m, W), sum);
+        }
+        sa[a] = sum;
+    }
+    float2 *out = tab + i * kh;
+    out[0] = make_float2(rounded(sa[center].re), rounded(sa[center].im));
+    for (long long k = 1; k <= center; ++k) {
+        const long long lo = center - k, hi = center + k;
+        const Pair ar = add(sa[lo].re, sa[hi].re);
+        const Pair ai = add(sa[lo].im, sa[hi].im);
+        const Pair dr = add(sa[lo].im, neg(sa[hi].im));
+        const Pair di = add(sa[hi].re, neg(sa[lo].re));
+        out[2 * k - 1] = make_float2(rounded(ar), rounded(ai));
+        out[2 * k] = make_float2(rounded(dr), rounded(di));
+    }
+}
 } // namespace
 
 namespace converse2d::inference {
+void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
+                                    at::Tensor &twid, int64_t H, int64_t W,
+                                    int64_t channels) {
+    const int64_t kh = weight.size(2), kw = weight.size(3), half = W / 2 + 1;
+    const int64_t total = weight.size(0) * channels * half;
+    const int64_t n = total > H ? total : H;
+    auto stream = c10::cuda::getCurrentCUDAStream(weight.get_device());
+    tap_tables_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
+        weight.const_data_ptr<float>(), reinterpret_cast<float2 *>(tab.data_ptr()),
+        reinterpret_cast<float2 *>(twid.data_ptr()), total, channels,
+        weight.size(1), kh, kw, H, W, half);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void launch_fixed_filter_transfer(const at::Tensor &weight, const at::Tensor &lambda,
                                   at::Tensor &gt, int64_t H, int64_t W) {
     // weight: contiguous (KB, KC, kh, kw); lambda: contiguous (C);

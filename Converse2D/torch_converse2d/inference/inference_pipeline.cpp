@@ -1,4 +1,5 @@
 #include "inference_pipeline.h"
+#include "fixed_filter.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -45,6 +46,9 @@ Path path() {
 std::string set_path(const std::string &name) {
     const int previous = static_cast<int>(path());
     selected.store(parse(name));
+#ifdef CONVERSE2D_WITH_CUDA
+    reset_l2_persistence();
+#endif
     return kPathNames[previous];
 }
 
@@ -176,6 +180,22 @@ void rows_inverse(at::Tensor &z, at::Tensor &out, int64_t w, int64_t pitch) {
     TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
     // C2R overwrites z, the caller's own temporary.
     execute(plan, z.data_ptr(), out.data_ptr(), CUFFT_INVERSE, z);
+}
+
+void rows_forward_ptr(const float *x, void *z, int device, int64_t rows,
+                      int64_t w, int64_t pitch, const at::Tensor &like) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto &plan = plan_for(RowsForward, device, rows, 1, w, pitch);
+    TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
+    execute(plan, x, z, CUFFT_FORWARD, like);
+}
+
+void rows_inverse_ptr(void *z, float *out, int device, int64_t rows, int64_t w,
+                      int64_t pitch, const at::Tensor &like) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto &plan = plan_for(RowsInverse, device, rows, 1, w, pitch);
+    TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
+    execute(plan, z, out, CUFFT_INVERSE, like);
 }
 #endif
 } // namespace converse2d::inference

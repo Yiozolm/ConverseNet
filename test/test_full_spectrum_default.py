@@ -71,7 +71,8 @@ class DefaultFullSpectrumCUDA(CUDATestCase):
                 self.assertFalse(output.requires_grad)
                 self.assertFalse(has_full_solve(output))
                 self.assertIn("aten::fft_rfft2", events)
-                self.assertIn("aten::fft_irfft2", events)
+                self.assertTrue("aten::fft_irfft2" in events or
+                                "converse2d::irfft2_unnormalized" in events)
                 self.assertNotIn("aten::fft_fft2", events)
 
     def test_grad_enabled_frozen_inputs_keep_half_spectrum(self):
