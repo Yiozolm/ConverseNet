@@ -9,6 +9,9 @@
 #undef __CUDA_NO_BFLOAT16_CONVERSIONS__
 #include "fixed_filter_launch.h"
 
+#include <climits>
+#include <cstdint>
+
 #ifdef CONVERSE2D_WITH_CUFFTDX
 #include "fixed_filter_kernels.cuh"
 
@@ -27,36 +30,43 @@ FusedTaps make_taps(const TapTables *taps, int64_t h, int64_t w) {
     return tp;
 }
 
-template <unsigned N, unsigned EPT, unsigned FPB, unsigned MINB, int KH>
+template <unsigned N, unsigned EPT, unsigned FPB, int KH>
 cudaError_t launch_zsplit_kh(const float *x, const void *gt, float *out,
                              int64_t planes, int64_t channels,
                              bool batch_kernels, cudaStream_t stream,
                              const TapTables *taps) {
+    if (planes < 0 || planes > INT_MAX)
+        return cudaErrorInvalidValue;
+    if (planes == 0)
+        return cudaSuccess;
+    if (((reinterpret_cast<std::uintptr_t>(x) |
+          reinterpret_cast<std::uintptr_t>(out)) &
+         15u) != 0u)
+        return cudaErrorInvalidValue;
     constexpr unsigned PS = N / 2 + 3;
     using S = FusedZSplitShape<N, EPT, FPB, PS>;
     const FusedTaps tp = make_taps(taps, N, N);
-    auto kernel = taps ? (batch_kernels ? fused_pairs_zsplit<N, EPT, FPB, PS, MINB, ARCH, true, true, KH>
-                                        : fused_pairs_zsplit<N, EPT, FPB, PS, MINB, ARCH, false, true, KH>)
-                       : (batch_kernels ? fused_pairs_zsplit<N, EPT, FPB, PS, MINB, ARCH, true, false, 3>
-                                        : fused_pairs_zsplit<N, EPT, FPB, PS, MINB, ARCH, false, false, 3>);
-    if (const cudaError_t error = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(S::smem_bytes)))
+    auto kernel = taps ? (batch_kernels ? fused_pairs_zsplit<N, EPT, FPB, PS, ARCH, true, true, KH>
+                                        : fused_pairs_zsplit<N, EPT, FPB, PS, ARCH, false, true, KH>)
+                       : (batch_kernels ? fused_pairs_zsplit<N, EPT, FPB, PS, ARCH, true, false, 3>
+                                        : fused_pairs_zsplit<N, EPT, FPB, PS, ARCH, false, false, 3>);
+    if (const cudaError_t error =
+            configure_smem_ptr(reinterpret_cast<const void *>(kernel), S::smem_bytes))
         return error;
     kernel<<<static_cast<unsigned>(planes), dim3(S::TX, FPB), S::smem_bytes, stream>>>(
         x, static_cast<const float2 *>(gt), out, static_cast<unsigned>(channels), tp);
     return cudaGetLastError();
 }
 
-template <unsigned N, unsigned EPT, unsigned FPB, unsigned MINB>
+template <unsigned N, unsigned EPT, unsigned FPB>
 cudaError_t launch_zsplit(const float *x, const void *gt, float *out,
                           int64_t planes, int64_t channels, bool batch_kernels,
                           cudaStream_t stream, const TapTables *taps) {
     const int kh = taps ? taps->kh : 3;
     switch (kh) {
-    case 3: return launch_zsplit_kh<N, EPT, FPB, MINB, 3>(x, gt, out, planes, channels, batch_kernels, stream, taps);
-    case 5: return launch_zsplit_kh<N, EPT, FPB, MINB, 5>(x, gt, out, planes, channels, batch_kernels, stream, taps);
-    case 7: return launch_zsplit_kh<N, EPT, FPB, MINB, 7>(x, gt, out, planes, channels, batch_kernels, stream, taps);
+    case 3: return launch_zsplit_kh<N, EPT, FPB, 3>(x, gt, out, planes, channels, batch_kernels, stream, taps);
+    case 5: return launch_zsplit_kh<N, EPT, FPB, 5>(x, gt, out, planes, channels, batch_kernels, stream, taps);
+    case 7: return launch_zsplit_kh<N, EPT, FPB, 7>(x, gt, out, planes, channels, batch_kernels, stream, taps);
     default: return cudaErrorInvalidValue;
     }
 }
@@ -65,15 +75,18 @@ template <unsigned H, unsigned W, unsigned EPT_C, unsigned EPT_R, unsigned FPB, 
 cudaError_t launch_gen_kh(const float *x, const void *gt, float *out,
                           int64_t planes, int64_t channels, bool batch_kernels,
                           cudaStream_t stream, const TapTables *taps) {
+    if (planes < 0 || planes > INT_MAX)
+        return cudaErrorInvalidValue;
+    if (planes == 0)
+        return cudaSuccess;
     using S = FusedGenShape<H, W, EPT_C, EPT_R, FPB>;
     const FusedTaps tp = make_taps(taps, H, W);
     auto kernel = taps ? (batch_kernels ? fused_gen_filter<H, W, EPT_C, EPT_R, FPB, ARCH, true, true, KH>
                                         : fused_gen_filter<H, W, EPT_C, EPT_R, FPB, ARCH, false, true, KH>)
                        : (batch_kernels ? fused_gen_filter<H, W, EPT_C, EPT_R, FPB, ARCH, true, false, 3>
                                         : fused_gen_filter<H, W, EPT_C, EPT_R, FPB, ARCH, false, false, 3>);
-    if (const cudaError_t error = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(S::smem_bytes)))
+    if (const cudaError_t error =
+            configure_smem_ptr(reinterpret_cast<const void *>(kernel), S::smem_bytes))
         return error;
     kernel<<<static_cast<unsigned>(planes), dim3(S::TX, FPB), S::smem_bytes, stream>>>(
         x, static_cast<const float2 *>(gt), out, static_cast<unsigned>(channels), tp);
@@ -94,14 +107,23 @@ cudaError_t launch_gen(const float *x, const void *gt, float *out,
 }
 } // namespace
 
+int64_t fused_smem(int64_t n) {
+    switch (n) {
+    case 36: return static_cast<int64_t>(FusedZSplitShape<36, 6, 19, 36 / 2 + 3>::smem_bytes);
+    case 64: return static_cast<int64_t>(FusedZSplitShape<64, 8, 33, 64 / 2 + 3>::smem_bytes);
+    case 100: return static_cast<int64_t>(FusedZSplitShape<100, 10, 51, 100 / 2 + 3>::smem_bytes);
+    default: return 0;
+    }
+}
+
 cudaError_t launch_fused(const float *x, const void *gt, float *out,
                          int64_t planes, int64_t channels, int64_t n,
                          bool batch_kernels, cudaStream_t stream,
                          const TapTables *taps) {
     switch (n) {
-    case 36: return launch_zsplit<36, 6, 19, 3>(x, gt, out, planes, channels, batch_kernels, stream, taps);
-    case 64: return launch_zsplit<64, 8, 33, 3>(x, gt, out, planes, channels, batch_kernels, stream, taps);
-    case 100: return launch_zsplit<100, 10, 51, 3>(x, gt, out, planes, channels, batch_kernels, stream, taps);
+    case 36: return launch_zsplit<36, 6, 19>(x, gt, out, planes, channels, batch_kernels, stream, taps);
+    case 64: return launch_zsplit<64, 8, 33>(x, gt, out, planes, channels, batch_kernels, stream, taps);
+    case 100: return launch_zsplit<100, 10, 51>(x, gt, out, planes, channels, batch_kernels, stream, taps);
     default: return cudaErrorInvalidValue;
     }
 }
@@ -131,6 +153,7 @@ cudaError_t launch_fused_gen(const float *x, const void *gt, float *out,
 } // namespace converse2d::fixed_filter
 #else
 namespace converse2d::fixed_filter {
+int64_t fused_smem(int64_t) { return 0; }
 cudaError_t launch_fused(const float *, const void *, float *, int64_t, int64_t,
                          int64_t, bool, cudaStream_t, const TapTables *) {
     return cudaErrorNotSupported;

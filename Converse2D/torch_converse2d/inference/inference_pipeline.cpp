@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <cufftXt.h>
 
+#include <exception>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -86,24 +87,32 @@ void execute(Plan &plan, const void *in, void *out, int direction,
 // differing algorithms disagree on random data.
 bool reproduces_irfft2(Plan &plan, int device, int64_t batch, int64_t h,
                        int64_t w) {
-    c10::AutoGradMode no_grad(false);
-    auto generator = at::make_generator<at::CPUGeneratorImpl>(
-        0x5eed + static_cast<uint64_t>(h * 131 + w));
-    auto probe = at::randn({batch, 1, h, w / 2 + 1}, generator,
-                           at::TensorOptions().dtype(at::kComplexFloat))
-                     .to(at::Device(at::kCUDA, device));
-    auto expected = at::fft_irfft2(probe, at::IntArrayRef({h, w}),
-                                   at::IntArrayRef({-2, -1}), "forward");
-    auto scratch = probe.clone(); // C2R overwrites its input
-    auto actual = at::empty({batch, 1, h, w}, expected.options());
-    execute(plan, scratch.data_ptr(), actual.data_ptr(), CUFFT_INVERSE, scratch);
-    return at::equal(actual.view(at::kInt), expected.view(at::kInt));
+    try {
+        c10::AutoGradMode no_grad(false);
+        auto generator = at::make_generator<at::CPUGeneratorImpl>(
+            0x5eed + static_cast<uint64_t>(h * 131 + w));
+        auto probe = at::randn({batch, 1, h, w / 2 + 1}, generator,
+                               at::TensorOptions().dtype(at::kComplexFloat))
+                         .to(at::Device(at::kCUDA, device));
+        auto expected = at::fft_irfft2(probe, at::IntArrayRef({h, w}),
+                                       at::IntArrayRef({-2, -1}), "forward");
+        auto actual = at::empty({batch, 1, h, w}, expected.options());
+        // C2R overwrites its input; probe is not needed after ATen's reference call.
+        execute(plan, probe.data_ptr(), actual.data_ptr(), CUFFT_INVERSE, probe);
+        return at::equal(actual.view(at::kInt), expected.view(at::kInt));
+    } catch (const std::exception &) {
+        cudaGetLastError();
+        return false;
+    }
 }
 
 // Must hold `mutex`. Returns the cached plan, creating it on first use.
+// Keyed by current CUDA stream so concurrent streams / CUDA Graphs never
+// contend on the same cufftHandle via cufftSetStream/cufftSetWorkArea.
 Plan &plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
                int64_t pitch) {
-    const std::vector<int64_t> key{kind, device, batch, h, w, pitch};
+    const int64_t stream_id = c10::cuda::getCurrentCUDAStream(device).id();
+    const std::vector<int64_t> key{kind, device, stream_id, batch, h, w, pitch};
     auto found = plans.find(key);
     if (found != plans.end())
         return found->second;

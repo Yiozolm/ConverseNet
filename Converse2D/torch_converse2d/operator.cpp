@@ -64,8 +64,8 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
                            weight.requires_grad() || bias.requires_grad());
     const bool same_prior = x.is_same(x0);
     auto source = weight;
-    x = x.contiguous();
-    x0 = same_prior ? x : x0.contiguous();
+    x = x.resolve_neg().contiguous();
+    x0 = same_prior ? x : x0.resolve_neg().contiguous();
     bias = bias.contiguous();
     const bool real_fft = !training; // CPU training uses full spectra too.
 #ifdef CONVERSE2D_WITH_CUDA

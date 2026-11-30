@@ -243,6 +243,8 @@ void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
                                     at::Tensor &twid, int64_t H, int64_t W,
                                     int64_t channels) {
     const int64_t kh = weight.size(2), kw = weight.size(3), half = W / 2 + 1;
+    TORCH_CHECK(kh == 3 || kh == 5 || kh == 7,
+                "separable tap tables require odd kh in {3, 5, 7}");
     const int64_t total = weight.size(0) * channels * half;
     const int64_t n = total > H ? total : H;
     auto stream = c10::cuda::getCurrentCUDAStream(weight.get_device());

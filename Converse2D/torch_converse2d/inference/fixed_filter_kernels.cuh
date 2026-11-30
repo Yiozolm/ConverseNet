@@ -9,9 +9,65 @@
 #include <iso646.h> // MSVC: cuFFTDx spells `not`
 #include <cufftdx.hpp>
 
+#include <array>
+#include <mutex>
+#include <unordered_map>
+
 namespace converse2d::fixed_filter {
-constexpr unsigned round16(unsigned n) { return (n + 15u) & ~15u; }
-constexpr unsigned umax(unsigned a, unsigned b) { return a > b ? a : b; }
+__host__ __device__ constexpr unsigned round16(unsigned n) { return (n + 15u) & ~15u; }
+__host__ __device__ constexpr unsigned umax(unsigned a, unsigned b) { return a > b ? a : b; }
+
+// Architecture hardware limits used by per-SM __launch_bounds__ on packed
+// single-pass kernels so multi-arch fatbinaries remain valid on sm_75..sm_121.
+__host__ __device__ constexpr unsigned arch_optin_smem(unsigned sm_cc) {
+    if (sm_cc == 700u)
+        return 98304u;
+    if (sm_cc == 750u)
+        return 65536u;
+    if (sm_cc == 800u || sm_cc == 870u)
+        return 167936u;
+    if (sm_cc >= 900u && sm_cc < 1200u)
+        return 232448u;
+    return 101376u; // sm_86, sm_89, sm_120, sm_121
+}
+
+__host__ __device__ constexpr unsigned arch_max_threads_per_sm(unsigned sm_cc) {
+    if (sm_cc == 750u)
+        return 1024u;
+    if (sm_cc == 700u || sm_cc == 800u || sm_cc == 870u ||
+        (sm_cc >= 900u && sm_cc < 1200u))
+        return 2048u;
+    return 1536u; // sm_86, sm_89, sm_120, sm_121
+}
+
+// Configure extended dynamic shared memory once per (kernel, device). The
+// 44 KiB fast-return threshold leaves headroom for static SMEM (e.g. sm_120's
+// 1 KiB cuFFTDx scratch) so kernels in the 44..48 KiB range still opt in.
+inline cudaError_t configure_smem_ptr(const void *fn, unsigned smem) {
+    constexpr unsigned kOptinThreshold = 44u * 1024u;
+    if (smem <= kOptinThreshold)
+        return cudaSuccess;
+    int dev = 0;
+    if (const cudaError_t err = cudaGetDevice(&dev))
+        return err;
+    static std::mutex mu;
+    static std::unordered_map<const void *, std::array<unsigned, 64>> configured;
+    if (dev >= 0 && dev < 64) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto &slots = configured[fn];
+        if (slots[dev] >= smem)
+            return cudaSuccess;
+        const cudaError_t err = cudaFuncSetAttribute(
+            fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(smem));
+        if (err == cudaSuccess)
+            slots[dev] = smem;
+        return err;
+    }
+    return cudaFuncSetAttribute(
+        fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem));
+}
 
 template <class T>
 __device__ __forceinline__ T cmul(const T &a, const T &b) {
@@ -67,9 +123,11 @@ __device__ __forceinline__ float2 eval_taps(const float2 *ctab, float2 t1,
 // rounding error and 4x fewer twid reads. Uses the cancellation-free form
 // G = (1 + (Re FB - |FB|^2 - i Im FB) / (|FB|^2 + lam)) / (H W).
 template <unsigned H, unsigned EPT, unsigned STRIDE, int KH, class C>
-__device__ __forceinline__ void apply_taps_column(C *reg, const float2 *ctab,
+__device__ __forceinline__ void apply_taps_column(C *reg,
+                                                  const float2 *__restrict__ ctab,
                                                   const float2 *__restrict__ twid,
                                                   float lam, float inv_hw) {
+    static_assert(EPT * STRIDE == H, "twiddle symmetry requires EPT * STRIDE == H");
     auto apply_one = [&](unsigned idx, float2 t1, float2 t2, float2 t3) {
         const float2 fb = eval_taps<KH>(ctab, t1, t2, t3);
         const float p = fmaf(fb.x, fb.x, fb.y * fb.y);
@@ -139,11 +197,27 @@ struct FusedZSplitShape {
     // aliased with the N * PS complex spectrum buffer (which exceeds it).
     static constexpr unsigned smem_bytes =
         round16(umax(umax(N * PS * 8u, N * N * 4u), 8u * N * FPB));
+    __host__ __device__ static constexpr unsigned min_blocks_for(unsigned sm_cc) {
+        const unsigned fit_smem = arch_optin_smem(sm_cc) / smem_bytes;
+        const unsigned fit_thr = arch_max_threads_per_sm(sm_cc) / threads;
+        const unsigned est_regs = 36u + 2u * EPT;
+        const unsigned fit_reg = 65536u / (threads * est_regs);
+        const unsigned fit_st = fit_smem < fit_thr ? fit_smem : fit_thr;
+        const unsigned fit = fit_st < fit_reg ? fit_st : fit_reg;
+        const unsigned capped = fit < 3u ? fit : 3u;
+        return capped > 0u ? capped : 1u;
+    }
 };
 
-template <unsigned N, unsigned EPT, unsigned FPB, unsigned PS, unsigned MINB,
+template <unsigned N, unsigned EPT, unsigned FPB, unsigned PS,
           unsigned ARCH, bool BATCH_KERNELS, bool TAPS, int KH = 3>
-__global__ void __launch_bounds__(N / EPT * FPB, MINB)
+#ifdef __CUDA_ARCH__
+__global__ void __launch_bounds__(
+    N / EPT * FPB, FusedZSplitShape<N, EPT, FPB, PS>::min_blocks_for(__CUDA_ARCH__))
+#else
+__global__ void __launch_bounds__(
+    N / EPT * FPB, FusedZSplitShape<N, EPT, FPB, PS>::min_blocks_for(ARCH))
+#endif
     fused_pairs_zsplit(const float *__restrict__ x, const float2 *__restrict__ gt,
                        float *__restrict__ out, unsigned channels,
                        const FusedTaps tp) {
@@ -167,7 +241,8 @@ __global__ void __launch_bounds__(N / EPT * FPB, MINB)
     float *real = reinterpret_cast<float *>(smem);
     void *work = smem;
     const unsigned plane = blockIdx.x;
-    const unsigned gplane = BATCH_KERNELS ? plane : plane % channels;
+    const unsigned chan = plane % channels;
+    const unsigned gplane = BATCH_KERNELS ? plane : chan;
     const float4 *xp = reinterpret_cast<const float4 *>(x + static_cast<size_t>(plane) * N * N);
     float4 *op = reinterpret_cast<float4 *>(out + static_cast<size_t>(plane) * N * N);
     const unsigned t = threadIdx.x, j = threadIdx.y, tid = t + j * TX;
@@ -214,12 +289,8 @@ __global__ void __launch_bounds__(N / EPT * FPB, MINB)
     if (column) {
         if constexpr (TAPS) {
             const size_t col = static_cast<size_t>(gplane) * WH + j;
-            float2 ctab[KH];
-#pragma unroll
-            for (int k = 0; k < KH; ++k)
-                ctab[k] = tp.tab[col * KH + k];
-            const float lam = tp.lamv[gplane % channels];
-            apply_taps_column<N, EPT, TX, KH>(reg, ctab, tp.twid, lam, tp.inv_hw);
+            const float lam = tp.lamv[chan];
+            apply_taps_column<N, EPT, TX, KH>(reg, tp.tab + col * KH, tp.twid, lam, tp.inv_hw);
         } else {
             const C *g = reinterpret_cast<const C *>(gt) +
                          (static_cast<size_t>(gplane) * WH + j) * N;
@@ -279,11 +350,23 @@ struct FusedGenShape {
     // For R2C/C2R of size W (4 bytes/real) and C2C of size H (8 bytes/complex):
     static constexpr unsigned work_bytes = round16(umax(8u * H * FPB, 4u * W * FPB));
     static constexpr unsigned smem_bytes = spectrum_bytes + work_bytes;
+    __host__ __device__ static constexpr unsigned min_blocks_for(unsigned sm_cc) {
+        const unsigned fit_smem = arch_optin_smem(sm_cc) / smem_bytes;
+        const unsigned fit_thr = arch_max_threads_per_sm(sm_cc) / threads;
+        const unsigned fit = fit_smem < fit_thr ? fit_smem : fit_thr;
+        return fit > 0u ? fit : 1u;
+    }
 };
 
 template <unsigned H, unsigned W, unsigned EPT_C, unsigned EPT_R, unsigned FPB,
           unsigned ARCH, bool BATCH_KERNELS, bool TAPS, int KH = 3>
-__global__ void __launch_bounds__(H / EPT_C * FPB)
+#ifdef __CUDA_ARCH__
+__global__ void __launch_bounds__(
+    H / EPT_C * FPB, FusedGenShape<H, W, EPT_C, EPT_R, FPB>::min_blocks_for(__CUDA_ARCH__))
+#else
+__global__ void __launch_bounds__(
+    H / EPT_C * FPB, FusedGenShape<H, W, EPT_C, EPT_R, FPB>::min_blocks_for(ARCH))
+#endif
     fused_gen_filter(const float *__restrict__ x, const float2 *__restrict__ gt,
                      float *__restrict__ out, unsigned channels,
                      const FusedTaps tp) {
@@ -326,7 +409,8 @@ __global__ void __launch_bounds__(H / EPT_C * FPB)
     C *spectrum = reinterpret_cast<C *>(smem);
     void *work = smem + S::spectrum_bytes;
     const unsigned plane = blockIdx.x;
-    const unsigned gplane = BATCH_KERNELS ? plane : plane % channels;
+    const unsigned chan = plane % channels;
+    const unsigned gplane = BATCH_KERNELS ? plane : chan;
     const float *xp = x + static_cast<size_t>(plane) * H * W;
     float *op = out + static_cast<size_t>(plane) * H * W;
     const C *gp = TAPS ? nullptr
@@ -345,6 +429,7 @@ __global__ void __launch_bounds__(H / EPT_C * FPB)
                 in[i] = active ? xp[u * W + w] : 0.f;
         }
         RowF().execute(reg, work);
+        __syncthreads();
         const auto *res = reinterpret_cast<const typename RowF::output_type *>(reg);
         for (unsigned i = 0; i < RowF::output_ept; ++i) {
             const unsigned k = threadIdx.x + i * RowF::stride;
@@ -355,6 +440,7 @@ __global__ void __launch_bounds__(H / EPT_C * FPB)
     __syncthreads();
 
     // 2. Column C2C forward, filter (taps or G^T), inverse.
+    const float lam = TAPS ? tp.lamv[chan] : 0.f;
     for (unsigned v0 = 0; v0 < WH; v0 += FPB) {
         const unsigned v = v0 + threadIdx.y;
         const bool active = v < WH;
@@ -363,16 +449,12 @@ __global__ void __launch_bounds__(H / EPT_C * FPB)
             reg[i] = active ? spectrum[u * WH + v] : C{0.f, 0.f};
         }
         ColF().execute(reg, work);
+        __syncthreads();
         if (active) {
             if constexpr (TAPS) {
                 const size_t col = static_cast<size_t>(gplane) * WH + v;
-                float2 ctab[KH];
-#pragma unroll
-                for (int k = 0; k < KH; ++k)
-                    ctab[k] = tp.tab[col * KH + k];
-                const float lam = tp.lamv[gplane % channels];
                 apply_taps_column<H, ColF::elements_per_thread, ColF::stride, KH>(
-                    reg, ctab, tp.twid, lam, tp.inv_hw);
+                    reg, tp.tab + col * KH, tp.twid, lam, tp.inv_hw);
             } else {
                 const C *g = gp + static_cast<size_t>(v) * H;
                 for (unsigned i = 0; i < ColF::elements_per_thread; ++i)
@@ -380,6 +462,7 @@ __global__ void __launch_bounds__(H / EPT_C * FPB)
             }
         }
         ColI().execute(reg, work);
+        __syncthreads();
         if (active)
             for (unsigned i = 0; i < ColI::elements_per_thread; ++i)
                 spectrum[(threadIdx.x + i * ColI::stride) * WH + v] = reg[i];
@@ -396,6 +479,7 @@ __global__ void __launch_bounds__(H / EPT_C * FPB)
                 reg[i] = active ? spectrum[u * WH + k] : C{0.f, 0.f};
         }
         RowI().execute(reg, work);
+        __syncthreads();
         const auto *res = reinterpret_cast<const typename RowI::output_type *>(reg);
         for (unsigned i = 0; i < RowI::output_ept; ++i) {
             const unsigned w = threadIdx.x + i * RowI::stride;
@@ -461,6 +545,7 @@ __global__ void __launch_bounds__(H / EPT * F)
     C reg[STORAGE];
     for (unsigned i = 0; i < EPT; ++i)
         reg[i] = active ? tile[(threadIdx.x + i * TX) * PADF + threadIdx.y] : C{0.f, 0.f};
+    __syncthreads();
     Forward().execute(reg, smem);
     if (active) {
         for (unsigned i = 0; i < EPT; ++i) {
@@ -520,14 +605,11 @@ __global__ void __launch_bounds__(H / EPT * F)
     C reg[STORAGE];
     for (unsigned i = 0; i < EPT; ++i)
         reg[i] = active ? tile[(threadIdx.x + i * TX) * PADF + threadIdx.y] : C{0.f, 0.f};
+    __syncthreads();
     Forward().execute(reg, smem);
     if (active) {
-        float2 ctab[KH];
-#pragma unroll
-        for (int k = 0; k < KH; ++k)
-            ctab[k] = tp.tab[col * KH + k];
         const float lam = tp.lamv[gplane % channels];
-        apply_taps_column<H, EPT, TX, KH>(reg, ctab, tp.twid, lam, tp.inv_hw);
+        apply_taps_column<H, EPT, TX, KH>(reg, tp.tab + col * KH, tp.twid, lam, tp.inv_hw);
     }
     Inverse().execute(reg, smem);
     __syncthreads();
@@ -586,6 +668,7 @@ __global__ void __launch_bounds__(HS / EPT * (SCALE * G))
     static_assert(!Forward::requires_workspace && !Inverse::requires_workspace,
                   "Bluestein sizes are not supported");
     static_assert(Forward::elements_per_thread == EPT, "elements per thread");
+    static_assert(EPT * Sh::TX == HS, "column stride invariant");
     constexpr unsigned S = Sh::S, F = Sh::F, H = Sh::H_LR, PADF = Sh::PADF, TX = Sh::TX;
     constexpr unsigned STORAGE = umax(Forward::storage_size, Inverse::storage_size);
 

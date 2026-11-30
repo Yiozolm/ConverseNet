@@ -319,6 +319,56 @@ class FixedFilterCUDA(CUDATestCase):
             expected = forward(data, eps)
         self.assert_bytes_equal(output, expected, 'capture without scope')
 
+    def test_lazy_negative_input_views_match_materialized(self):
+        for h, w in ((64, 64), (100, 100), (96, 96), (128, 128), (128, 75)):
+            for path_name in ('fixed', 'folded'):
+                with self.subTest(plane=(h, w), path=path_name):
+                    raw, eps = problem(2, 3, h, w, k=5, kind='softmax')
+                    data = parameters(raw)
+                    neg_data = [torch._neg_view(data[0]), data[1], data[2]]
+                    self.assertTrue(neg_data[0].is_neg())
+                    mat_data = [neg_data[0].resolve_neg().contiguous(), data[1], data[2]]
+                    with path_scope(path_name):
+                        expected = forward(mat_data, eps)
+                        actual = forward(neg_data, eps)
+                    self.assert_bytes_equal(actual, expected, 'lazy negative input')
+
+    def test_concurrent_multi_stream_fixed_and_folded(self):
+        for h, w, path_name in ((100, 100, 'fixed'), (128, 75, 'fixed'), (64, 64, 'folded')):
+            with self.subTest(plane=(h, w), path=path_name):
+                raw_a, eps = problem(2, 4, h, w, k=5, seed=1, kind='softmax')
+                raw_b, _ = problem(2, 4, h, w, k=5, seed=2, kind='uniform')
+                data_a = parameters(raw_a)
+                data_b = parameters(raw_b)
+                with path_scope(path_name):
+                    ref_a = forward(data_a, eps)
+                    ref_b = forward(data_b, eps)
+                    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+                    s1.wait_stream(torch.cuda.current_stream())
+                    s2.wait_stream(torch.cuda.current_stream())
+                    outs_a, outs_b = [], []
+                    for _ in range(4):
+                        with torch.cuda.stream(s1):
+                            outs_a.append(forward(data_a, eps))
+                        with torch.cuda.stream(s2):
+                            outs_b.append(forward(data_b, eps))
+                    torch.cuda.current_stream().wait_stream(s1)
+                    torch.cuda.current_stream().wait_stream(s2)
+                for out in outs_a:
+                    self.assert_bytes_equal(out, ref_a, 'multi-stream A')
+                for out in outs_b:
+                    self.assert_bytes_equal(out, ref_b, 'multi-stream B')
+
+    def test_non_taps_and_column_taps_barrier_variants(self):
+        for h, w, ks in ((100, 100, (2, 4)), (128, 128, (2, 4, 5, 7)),
+                         (256, 64, (2, 3, 5, 7)), (512, 20, (2, 3, 5, 7))):
+            for k in ks:
+                with self.subTest(plane=(h, w), k=k):
+                    raw, eps = problem(2, 3, h, w, k=k, seed=k, kind='softmax')
+                    data = parameters(raw)
+                    actual = self.assert_fixed(lambda: forward(data, eps))
+                    budgeted(self, actual, data, eps)
+
 
 def problem_sx(b, c, h, w, scale, *, kb=1, kc=None, k=3, seed=0, kind='softmax', weak=None):
     raw, eps = problem(b, c, h, w, kb=kb, kc=kc, k=k, seed=seed + scale * 13, kind=kind, weak=weak)
@@ -413,6 +463,76 @@ class FixedAliasCUDA(CUDATestCase):
         with path_scope('fixed'), torch.no_grad():
             actual = torch.ops.converse2d.forward(*data, 3, eps)
         self.assert_bytes_equal(actual, expected, 'unsupported s=3 height fallback')
+
+    def test_alias_lazy_negative_inputs_and_multi_stream(self):
+        for scale, h, w in ((2, 32, 32), (3, 32, 32)):
+            for path_name in ('fixed', 'folded'):
+                with self.subTest(scale=scale, path=path_name):
+                    raw, eps = problem_sx(2, 3, h, w, scale, k=5, kind='softmax')
+                    x, x0, weight, bias = (v.cuda() for v in raw)
+                    w_param = weight.requires_grad_(True)
+                    b_param = bias.requires_grad_(True)
+                    neg_x, neg_x0 = torch._neg_view(x), torch._neg_view(x0)
+                    mat_x = neg_x.resolve_neg().contiguous()
+                    mat_x0 = neg_x0.resolve_neg().contiguous()
+                    with path_scope(path_name), torch.no_grad():
+                        expected = torch.ops.converse2d.forward(mat_x, mat_x0, w_param, b_param, scale, eps)
+                        actual = torch.ops.converse2d.forward(neg_x, neg_x0, w_param, b_param, scale, eps)
+                    self.assert_bytes_equal(actual, expected, 'alias lazy negative input')
+        # Concurrent multi-stream alias fixed-filter execution.
+        raw_a, eps = problem_sx(2, 4, 32, 40, 2, k=5, seed=1, kind='softmax')
+        raw_b, _ = problem_sx(2, 4, 32, 40, 2, k=5, seed=2, kind='uniform')
+        a = [raw_a[0].cuda(), raw_a[1].cuda(), raw_a[2].cuda().requires_grad_(True), raw_a[3].cuda().requires_grad_(True)]
+        b = [raw_b[0].cuda(), raw_b[1].cuda(), raw_b[2].cuda().requires_grad_(True), raw_b[3].cuda().requires_grad_(True)]
+        with path_scope('fixed'), torch.no_grad():
+            ref_a = torch.ops.converse2d.forward(*a, 2, eps)
+            ref_b = torch.ops.converse2d.forward(*b, 2, eps)
+            s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+            s1.wait_stream(torch.cuda.current_stream())
+            s2.wait_stream(torch.cuda.current_stream())
+            outs_a, outs_b = [], []
+            for _ in range(4):
+                with torch.cuda.stream(s1):
+                    outs_a.append(torch.ops.converse2d.forward(*a, 2, eps))
+                with torch.cuda.stream(s2):
+                    outs_b.append(torch.ops.converse2d.forward(*b, 2, eps))
+            torch.cuda.current_stream().wait_stream(s1)
+            torch.cuda.current_stream().wait_stream(s2)
+        for out in outs_a:
+            self.assert_bytes_equal(out, ref_a, 'alias multi-stream A')
+        for out in outs_b:
+            self.assert_bytes_equal(out, ref_b, 'alias multi-stream B')
+
+    def test_alias_graph_scope_and_eviction_replay(self):
+        for scale, h, w in ((2, 32, 40), (3, 32, 40)):
+            with self.subTest(scale=scale):
+                raw, eps = problem_sx(2, 3, h, w, scale, k=5, kind='softmax')
+                x, x0, weight, bias = (v.cuda() for v in raw)
+                w_param = weight.requires_grad_(True)
+                b_param = bias.requires_grad_(True)
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                graph = torch.cuda.CUDAGraph()
+                torch.ops.converse2d.begin_graph_cache()
+                try:
+                    with torch.cuda.stream(stream), torch.no_grad():
+                        for _ in range(2):
+                            torch.ops.converse2d.forward(x, x0, w_param, b_param, scale, eps)
+                    stream.synchronize()
+                    with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+                        output = torch.ops.converse2d.forward(x, x0, w_param, b_param, scale, eps)
+                finally:
+                    owned = torch.ops.converse2d.end_graph_cache()
+                self.assertTrue(any(t.dtype == torch.complex64 for t in owned))
+                torch.ops.converse2d.clear_cache()
+                x.copy_(torch.randn_like(x))
+                x0.copy_(torch.randn_like(x0))
+                graph.replay()
+                torch.cuda.synchronize()
+                with torch.no_grad():
+                    expected = torch.ops.converse2d.forward(x, x0, w_param, b_param, scale, eps)
+                self.assert_bytes_equal(output, expected, 'alias graph-owned replay')
+                del graph
 
 
 if __name__ == '__main__':

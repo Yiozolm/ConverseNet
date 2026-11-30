@@ -6,6 +6,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/complex.h>
 #include <climits>
+#include <cmath>
 
 at::Tensor converse_spectral_cuda(const at::Tensor &fy, const at::Tensor &fx0,
                                   const at::Tensor &fb, const at::Tensor &invw,
@@ -13,6 +14,8 @@ at::Tensor converse_spectral_cuda(const at::Tensor &fy, const at::Tensor &fx0,
                                   int64_t W, int64_t s, bool half,
                                   double output_scale, bool fuse_alias) {
     const bool fused_sx = fuse_alias && half && (s == 2 || s == 3);
+    TORCH_CHECK(std::isfinite(output_scale) && output_scale >= 0.0,
+                "output_scale must be finite and non-negative");
     TORCH_CHECK(output_scale == 0.0 || s == 1 || fused_sx,
                 "output_scale requires s=1 or fused s in {2, 3}");
     // FFT output stride is not assumed: PyTorch may return transposed FFT

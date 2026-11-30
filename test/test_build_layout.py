@@ -1,9 +1,11 @@
 """Build-input and compatibility contracts; does not compile or require CUDA."""
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,6 +41,24 @@ class BuildLayout(unittest.TestCase):
             after = copied.source_hashes()
             self.assertNotEqual(before, after)
             self.assertEqual([p for p in before if before[p] != after[p]], ['inference/detail/math.cuh'])
+
+    def test_fixed_filter_sm_picks_lowest_arch_in_multi_arch_list(self):
+        config = config_at(ROOT)
+        cases = (
+            ('', 800),
+            ('7.5', 750),
+            ('8.0', 800),
+            ('8.9', 890),
+            ('12.0', 1200),
+            ('8.0;12.0', 800),
+            ('12.0;8.0', 800),
+            ('8.0;8.6;8.9+PTX', 800),
+            ('7.5;8.0;12.0', 750),
+        )
+        for arch_list, expected in cases:
+            with self.subTest(arch_list=arch_list):
+                with patch.dict(os.environ, {'TORCH_CUDA_ARCH_LIST': arch_list}):
+                    self.assertEqual(config.fixed_filter_sm(), expected)
 
 
 if __name__ == '__main__':
