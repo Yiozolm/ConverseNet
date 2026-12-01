@@ -39,16 +39,26 @@ static_assert(kThreads == 16 * 16, "thread grid is 16 (m) x 16 (n)");
 static_assert(kTileM == 8 * 16 && kTileN == 4 * 16, "each thread owns 8 x 4 outputs");
 
 __device__ __forceinline__ void cp_async4(float* smem, const float* global, bool valid) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem));
     const int bytes = valid ? 4 : 0; // src-size 0 zero-fills without reading
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(global), "r"(bytes));
+#else
+    *smem = valid ? *global : 0.f;
+#endif
 }
 
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 
 template <int Pending>
 __device__ __forceinline__ void cp_async_wait() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" ::"n"(Pending));
+#endif
 }
 
 // Error-free transformation: sum + err == a + b exactly.

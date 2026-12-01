@@ -92,16 +92,34 @@ def fixed_filter_sm():
     eligible = [sm for sm in supported if sm <= target]
     return max(eligible) if eligible else supported[0]
 
+def _cxx_standard():
+    # Newer torch releases (e.g. 2.14 on Colab) require C++20 in ATen.h.
+    try:
+        import torch
+        aten = Path(torch.__file__).parent / 'include' / 'ATen' / 'ATen.h'
+        if aten.exists() and '202002L' in aten.read_text(errors='ignore'):
+            return 'c++20'
+    except ImportError:
+        pass
+    return 'c++17'
+
 def compile_flags():
-    cxx = ['/O2', '/std:c++17'] if os.name == 'nt' else ['-O3', '-std=c++17']
+    std = _cxx_standard()
+    cxx = ['/O2', '/std:' + std] if os.name == 'nt' else ['-O3', '-std=' + std]
     nvcc = ['-O3', '-lineinfo']
+    if std != 'c++17':
+        nvcc.append('-std=' + std)
     include = cufftdx_include()
     if include is not None:
         version = re.search(r'#define\s+CUFFTDX_VERSION\s+(\d+)',
                             (include / 'cufftdx' / 'cufftdx_version.hpp').read_text())
+        sm = fixed_filter_sm()
         nvcc += ['-DCONVERSE2D_WITH_CUFFTDX=1', '-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY',
                  '-DCONVERSE2D_CUFFTDX_VERSION=' + (version.group(1) if version else '0'),
-                 f'-DCONVERSE2D_FIXED_FILTER_SM={fixed_filter_sm()}', '-I' + str(include)]
+                 f'-DCONVERSE2D_FIXED_FILTER_SM={sm}',
+                 f'-DCONVERSE2D_DX_ARCH={sm}',
+                 f'-DCONVERSE2D_SM_CC={sm}',
+                 '-I' + str(include)]
     return cxx, nvcc
 
 def toolchain_identity(cuda):
