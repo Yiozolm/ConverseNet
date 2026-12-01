@@ -32,7 +32,22 @@ extension = (CUDAExtension if has_cu else CppExtension)(
     libraries=config.link_libraries(has_cu),
     define_macros=[("CONVERSE2D_WITH_CUDA","1")] if has_cu else [],
 )
+class _BuildExtension(BuildExtension):
+    """Give .cu objects a .cuda suffix so same-stem .cpp/.cu pairs never collide in Ninja."""
+    def build_extensions(self):
+        orig_object_filenames = self.compiler.object_filenames
+        def _object_filenames(source_filenames, strip_dir=0, output_dir=""):
+            objs = orig_object_filenames(source_filenames, strip_dir=strip_dir, output_dir=output_dir)
+            ext = self.compiler.obj_extension
+            return [
+                obj[:-len(ext)] + ".cuda" + ext if src.endswith(".cu") and obj.endswith(ext) else obj
+                for src, obj in zip(source_filenames, objs)
+            ]
+        self.compiler.object_filenames = _object_filenames
+        super().build_extensions()
+
+
 setup(name="torch_converse2d",version="1.0.0",
       description="Converse2D CUDA extension for PyTorch",packages=["torch_converse2d"],
       package_data={"torch_converse2d":list(config.dependency_names(True))},
-      ext_modules=[extension],cmdclass={"build_ext":BuildExtension},zip_safe=False)
+      ext_modules=[extension],cmdclass={"build_ext":_BuildExtension},zip_safe=False)

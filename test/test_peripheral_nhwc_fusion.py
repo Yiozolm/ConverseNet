@@ -1,4 +1,4 @@
-"""Regression tests for P1/P2 peripheral fusion, NHWC 1x1 GEMM/GELU, recomputation & CUDA Graphs."""
+"""Regression tests for P1/P2/P3 peripheral fusion, NHWC 1x1 GEMM/GELU, L2 slabbing & CUDA Graphs."""
 import copy
 import os
 import unittest
@@ -228,6 +228,216 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
                 torch.cuda.synchronize()
                 self.assertLess(abs(loss_e.item() - loss_g.item()), 1e-5)
             graph.reset()
+
+    def test_device_ridge_point_and_l2_slab_ranges(self):
+        import models.util_converse as util
+
+        ridge = torch.ops.converse2d._device_fp32_ridge_point(0)
+        self.assertTrue(isinstance(ridge, float) and ridge > 0.0 and torch.isfinite(torch.tensor(ridge)).item())
+
+        dev = torch.device("cuda", 0)
+        self.assertEqual(util._batch_slab_ranges(1, 64, 96, 96, dev), ((0, 1),))
+
+        with patch.dict(os.environ, {"CONVERSE2D_L2_SLAB_BUDGET": "0"}):
+            self.assertEqual(util._batch_slab_ranges(16, 64, 96, 96, dev), ((0, 16),))
+
+        # Compute-bound HBM ridge (<= C/3 = 21.33) disables slabbing automatically.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CONVERSE2D_L2_SLAB_BUDGET", None)
+            with patch.object(util, "_device_fp32_ridge_point", return_value=12.53), \
+                 patch.object(util, "_device_l2_bytes", return_value=40 * 1024 * 1024):
+                self.assertEqual(util._batch_slab_ranges(16, 64, 96, 96, dev, live_planes=3), ((0, 16),))
+
+            # Bandwidth-bound GDDR ridge (> C/3) derives balanced L2-resident slabs.
+            with patch.object(util, "_device_fp32_ridge_point", return_value=54.14), \
+                 patch.object(util, "_device_l2_bytes", return_value=32 * 1024 * 1024):
+                train_slabs = util._batch_slab_ranges(16, 64, 96, 96, dev, live_planes=3)
+                inf_slabs = util._batch_slab_ranges(16, 64, 96, 96, dev, live_planes=5)
+                odd_slabs = util._batch_slab_ranges(10, 64, 96, 96, dev, live_planes=3)
+                self.assertEqual(train_slabs, ((0, 4), (4, 8), (8, 12), (12, 16)))
+                self.assertEqual(inf_slabs, tuple((i, i + 2) for i in range(0, 16, 2)))
+                self.assertEqual(odd_slabs, ((0, 4), (4, 7), (7, 10)))
+
+    def test_layernorm_two_stage_reduction_and_backward_into_bitwise(self):
+        ops = torch.ops.converse2d
+        g = torch.Generator(device="cuda").manual_seed(6601)
+        # blocks > 256 exercises layernorm_reduce_stage1/2 on both reg64 (C<=64) and ilp4 (C>64).
+        for B, C, H, W in ((6, 64, 64, 64), (9, 128, 64, 64)):
+            x = torch.randn((B, C, H, W), generator=g, device="cuda")
+            w = torch.randn((C,), generator=g, device="cuda")
+            b = torch.randn((C,), generator=g, device="cuda")
+            dy_nchw = torch.randn((B, C, H, W), generator=g, device="cuda")
+            res_g = torch.randn((B, C, H, W), generator=g, device="cuda")
+            dy_nhwc = dy_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C)
+
+            _, m1, d1 = ops._channel_layernorm_forward_stats(x, w, b, 1e-5)
+            _, m2, d2 = ops._channel_layernorm_nhwc_forward_stats(x, w, b, 1e-5)
+            dx1, dw1, db1 = ops._channel_layernorm_backward(dy_nchw, x, m1, d1, w, True, True, True)
+            dx2, dw2, db2 = ops._channel_layernorm_nhwc_backward(dy_nhwc, x, m2, d2, w, res_g, True, True, True)
+            self.assert_bytes_equal(dx2, dx1 + res_g, f"LN 2-stage dx+res C={C}")
+            self.assert_bytes_equal(dw2, dw1, f"LN 2-stage dw C={C}")
+            self.assert_bytes_equal(db2, db1, f"LN 2-stage db C={C}")
+
+            # Zero-copy _into writing into a contiguous batch slice matches allocating call bit-for-bit.
+            out_dx = torch.empty((B + 2, C, H, W), device="cuda")
+            dw_into, db_into = ops._channel_layernorm_nhwc_backward_into(
+                dy_nhwc, x, m2, d2, w, res_g, out_dx[1:1 + B], True, True, True)
+            self.assert_bytes_equal(out_dx[1:1 + B], dx2, f"LN _into dx C={C}")
+            self.assert_bytes_equal(dw_into, dw2, f"LN _into dw C={C}")
+            self.assert_bytes_equal(db_into, db2, f"LN _into db C={C}")
+
+            # Independent FP64 budget check on the 2-stage parameter reductions.
+            def aten_ln(xi, wi, bi):
+                u = xi.mean(1, keepdim=True)
+                s = (xi - u).pow(2).mean(1, keepdim=True)
+                return wi[:, None, None] * ((xi - u) / torch.sqrt(s + 1e-5)) + bi[:, None, None]
+
+            x32, w32, b32 = (t.clone().requires_grad_(True) for t in (x, w, b))
+            dw32, db32 = torch.autograd.grad(aten_ln(x32, w32, b32), (w32, b32), dy_nchw)
+            x64, w64, b64 = (t.double().requires_grad_(True) for t in (x, w, b))
+            dw64, db64 = torch.autograd.grad(aten_ln(x64, w64, b64), (w64, b64), dy_nchw.double())
+            self.assertTrue(comparison(dw1, dw32, dw64)["passed"], f"LN 2-stage dw FP64 C={C}")
+            self.assertTrue(comparison(db1, db32, db64)["passed"], f"LN 2-stage db FP64 C={C}")
+
+    def test_zero_copy_into_ops_match_allocating_bitwise(self):
+        ops = torch.ops.converse2d
+        g = torch.Generator(device="cuda").manual_seed(6701)
+        B, C, H, W = 5, 64, 33, 35
+        alpha = torch.randn((1, C, 1, 1), generator=g, device="cuda")
+        x_nchw = torch.randn((B, C, H, W), generator=g, device="cuda")
+        res = torch.randn((B, C, H, W), generator=g, device="cuda")
+        x_nhwc = x_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C)
+        dy_nhwc = torch.randn_like(x_nhwc)
+
+        ref_ar = ops._alpha_residual_nhwc_forward(alpha, x_nhwc, res)
+        buf_ar = torch.empty((B + 2, C, H, W), device="cuda")
+        ops._alpha_residual_nhwc_forward_into(alpha, x_nhwc, res, buf_ar[1:1 + B])
+        self.assert_bytes_equal(buf_ar[1:1 + B], ref_ar, "alpha_residual_nhwc_forward_into")
+
+        ref_g1 = ops._fused_gelu_nhwc_to_nchw_fwd(x_nhwc, B, H, W)
+        buf_g1 = torch.empty((B + 2, C, H, W), device="cuda")
+        ops._fused_gelu_nhwc_to_nchw_fwd_into(x_nhwc, B, H, W, buf_g1[1:1 + B])
+        self.assert_bytes_equal(buf_g1[1:1 + B], ref_g1, "fused_gelu_nhwc_to_nchw_fwd_into")
+
+        ref_g2 = ops._fused_gelu_nchw_to_nhwc_bwd(dy_nhwc, x_nchw)
+        buf_g2 = torch.empty((B + 2, C, H, W), device="cuda")
+        ops._fused_gelu_nchw_to_nhwc_bwd_into(dy_nhwc, x_nchw, buf_g2[1:1 + B])
+        self.assert_bytes_equal(buf_g2[1:1 + B], ref_g2, "fused_gelu_nchw_to_nhwc_bwd_into")
+
+    def test_large_batch_slabbed_block_training_and_inference(self):
+        import models.util_converse as util
+        from models.util_converse import ConverseBlockAlphaVariant
+
+        torch.manual_seed(6801)
+        block = ConverseBlockAlphaVariant(64, 64, kernel_size=3, scale=1, padding=2, padding_mode="circular").cuda()
+        with torch.no_grad():
+            block.alpha1.normal_(0, 0.2)
+            block.alpha2.normal_(0, 0.2)
+        for m in block.modules():
+            if hasattr(m, "backend"):
+                m.backend = "cuda"
+
+        g = torch.Generator(device="cuda").manual_seed(6802)
+        B, C, H, W = 7, 64, 48, 48
+        x_raw = torch.randn((B, C, H, W), generator=g, device="cuda")
+        up = torch.randn_like(x_raw)
+
+        # Force multi-slab execution independent of host GPU L2/ridge (7 samples -> 3+ slabs).
+        slab_env = {"CONVERSE2D_L2_SLAB_BUDGET": "0.06"}
+        with patch.dict(os.environ, slab_env):
+            slabs = util._batch_slab_ranges(B, C, H, W, x_raw.device, live_planes=3)
+            self.assertGreater(len(slabs), 1, f"expected multiple slabs, got {slabs}")
+
+        # Reference unslabbed training
+        with patch.dict(os.environ, {"CONVERSE2D_L2_SLAB_BUDGET": "0", "CONVERSE2D_PERIPHERAL_RECOMPUTE": "none"}):
+            x_ref = x_raw.clone().requires_grad_(True)
+            y_ref = block(x_ref)
+            grads_ref = torch.autograd.grad(y_ref, (x_ref, *block.parameters()), up)
+
+        # Slabbed training: none == ffn == full bitwise identical, matching unslabbed reference
+        slab_outputs = {}
+        for mode in ("none", "ffn", "full"):
+            with patch.dict(os.environ, {**slab_env, "CONVERSE2D_PERIPHERAL_RECOMPUTE": mode}):
+                x_t = x_raw.clone().requires_grad_(True)
+                y_t = block(x_t)
+                grads_t = torch.autograd.grad(y_t, (x_t, *block.parameters()), up)
+                slab_outputs[mode] = (y_t, *grads_t)
+                torch.testing.assert_close(y_t, y_ref, atol=2e-5, rtol=2e-5)
+                for gt, gr in zip(grads_t, grads_ref):
+                    torch.testing.assert_close(gt, gr, atol=5e-5, rtol=5e-5)
+
+        for mode in ("ffn", "full"):
+            for a, b in zip(slab_outputs[mode], slab_outputs["none"]):
+                self.assert_bytes_equal(a, b, f"slabbed recompute={mode} vs none")
+
+        # Partial gradient masks & forced Ampere NN mm+add_ path under slabbing
+        with patch.dict(os.environ, {**slab_env, "CONVERSE2D_PERIPHERAL_RECOMPUTE": "full"}), \
+             patch.object(util, "_is_ampere_device", return_value=True):
+            x_p = x_raw.clone().requires_grad_(False)
+            y_p = block(x_p)
+            req = [block.conv1[1].weight, block.conv2[1].weight, block.conv2[3].bias]
+            g_p = torch.autograd.grad(y_p, req, up)
+            torch.testing.assert_close(y_p, y_ref, atol=2e-5, rtol=2e-5)
+            for gp in g_p:
+                self.assertTrue(torch.isfinite(gp).all().item())
+
+        # Higher-order create_graph=True fallback under slabbing
+        with patch.dict(os.environ, {**slab_env, "CONVERSE2D_PERIPHERAL_RECOMPUTE": "full"}):
+            x_ho = x_raw[:3, :, :16, :16].clone().requires_grad_(True)
+            y_ho = block(x_ho)
+            g1 = torch.autograd.grad(y_ho.square().mean(), (x_ho, block.alpha1, block.alpha2), create_graph=True)
+            g2 = torch.autograd.grad(sum(v.square().mean() for v in g1), (x_ho, block.alpha1, block.alpha2))
+            for t in g2:
+                self.assertTrue(torch.isfinite(t).all().item())
+
+        # Slabbed inference (no_grad and inference_mode) matches unslabbed inference
+        for ctx_mgr in (torch.no_grad, torch.inference_mode):
+            with ctx_mgr():
+                with patch.dict(os.environ, {"CONVERSE2D_L2_SLAB_BUDGET": "0"}):
+                    y_inf_ref = block(x_raw)
+                with patch.dict(os.environ, slab_env):
+                    y_inf_slab = block(x_raw)
+            torch.testing.assert_close(y_inf_slab, y_inf_ref, atol=1e-5, rtol=1e-5)
+
+    def test_dx_train_finalize_large_batch_and_broadcast_edge_cases(self):
+        from fp32_baseline import converse2d_fp32 as baseline_fp32
+        from models.converse_core import converse2d_reference
+
+        ops = torch.ops.converse2d
+        prev_path = ops._set_training_path("half")
+        try:
+            cases = (
+                (8, 64, 64, 64, 1, 64, 3, 3, (True, True, True)),
+                (8, 64, 64, 64, 8, 64, 5, 5, (True, True, True)),
+                (8, 64, 64, 64, 1, 1, 7, 11, (True, True, True)),
+                (8, 64, 64, 64, 1, 64, 3, 3, (False, True, False)),
+                (8, 64, 64, 64, 1, 64, 3, 3, (False, False, True)),
+            )
+            for idx, (B, C, H, W, KB, KC, kh, kw, needs) in enumerate(cases):
+                with self.subTest(B=B, KB=KB, KC=KC, kh=kh, kw=kw, needs=needs):
+                    g = torch.Generator(device="cpu").manual_seed(6901 + idx * 17)
+                    raw_x = torch.randn((B, C, H, W), generator=g)
+                    raw_w = torch.softmax(torch.randn((KB, KC, kh * kw), generator=g), dim=-1).view(KB, KC, kh, kw)
+                    raw_b = torch.randn((1, C, 1, 1), generator=g)
+                    up = torch.randn((B, C, H, W), generator=g).cuda() / (B * C * H * W) ** 0.5
+
+                    def run_fn(fn, dtype):
+                        x = raw_x.to(device="cuda", dtype=dtype).requires_grad_(needs[0])
+                        w = raw_w.to(device="cuda", dtype=dtype).requires_grad_(needs[1])
+                        b = raw_b.to(device="cuda", dtype=dtype).requires_grad_(needs[2])
+                        out = fn(x, x, w, b, 1, 1e-5)
+                        req = [t for t, n in zip((x, w, b), needs) if n]
+                        grads = torch.autograd.grad(out, req, up.to(dtype)) if req else ()
+                        return (out, *grads)
+
+                    actual = run_fn(lambda x, x0, w, b, s, e: ops.forward(x, x0, w, b, s, e, "v7"), torch.float32)
+                    base = run_fn(baseline_fp32, torch.float32)
+                    ref64 = run_fn(converse2d_reference, torch.float64)
+                    for t_idx, (a, b, r) in enumerate(zip(actual, base, ref64)):
+                        res = comparison(a, b, r)
+                        self.assertTrue(res["passed"], f"tensor {t_idx} failed FP64 budget: {res}")
+        finally:
+            ops._set_training_path(prev_path)
 
 
 if __name__ == "__main__":
