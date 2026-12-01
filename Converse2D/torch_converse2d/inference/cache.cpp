@@ -2,6 +2,9 @@
 #include "cache_state.h"
 #include "fixed_filter.h"
 #include "inference_pipeline.h"
+#ifdef CONVERSE2D_WITH_CUDA
+#include "../training/half_spectrum/half_training.h"
+#endif
 namespace converse2d::inference_state {
 std::list<CacheEntry> cache;
 std::list<TransferEntry> transfers;
@@ -28,6 +31,7 @@ void clear_fb_cache() {
     }
 #ifdef CONVERSE2D_WITH_CUDA
     converse2d::inference::reset_l2_persistence();
+    converse2d::half_training::clear_half_training_cache();
 #endif
 }
 

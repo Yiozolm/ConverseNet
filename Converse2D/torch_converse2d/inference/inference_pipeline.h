@@ -26,6 +26,16 @@ enum class Path : int { Legacy = 0, Folded = 1, Fixed = 2 };
 Path path();
 std::string set_path(const std::string &name); // returns the previous name
 
+// CONVERSE2D_TRAINING_PATH (read at first use; `_set_training_path` overrides):
+//   half    (default) half-spectrum training with Tier H1 + Tier H2 cuFFTDx
+//           1-pass / column-fused / alias-column kernels;
+//   half_h1 half-spectrum training using Tier H1 general CUDA kernels only;
+//   full    legacy full-spectrum training path (exact v4.0.0 baseline).
+enum class TrainingPath : int { Full = 0, HalfH1 = 1, Half = 2 };
+TrainingPath training_path();
+std::string set_training_path(const std::string &name); // returns previous name
+std::string training_path_name();
+
 #ifdef CONVERSE2D_WITH_CUDA
 // Analytical hardware-parameter Roofline dispatch (no GPU-name hardcoding):
 // L2_per_SM >= 512 KiB/SM separates high-L2/SM GDDR GPUs (e.g. RTX 5060 Ti,
@@ -111,5 +121,41 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
                                 at::Tensor &out, int64_t chunk,
                                 const L2TilePlan &l2plan,
                                 const FixedAliasColumnPass &col_cb);
+
+// Tier H2 row-column chunked training runners (shared with half_training.cpp).
+using TrainSpatialPass =
+    std::function<void(const float *, float *, int64_t, cudaStream_t)>;
+using TrainColumnForward =
+    std::function<void(void *, int64_t, int64_t, cudaStream_t)>;
+using TrainColumnBackward =
+    std::function<void(void *, void *, int64_t, int64_t, cudaStream_t)>;
+using TrainAliasForward =
+    std::function<void(void *, const void *, int64_t, int64_t, cudaStream_t)>;
+using TrainAliasBackward =
+    std::function<void(void *, const void *, const void *, void *, int64_t,
+                       int64_t, cudaStream_t)>;
+
+bool run_s1_row_column_forward(const at::Tensor &x, at::Tensor &out,
+                               int64_t pad, int64_t groups,
+                               const TrainSpatialPass &pad_cb,
+                               const TrainSpatialPass &crop_cb,
+                               const TrainColumnForward &col_fwd_cb);
+
+bool run_s1_row_column_backward(const at::Tensor &x, const at::Tensor &grad_out,
+                                at::Tensor &grad_x, int64_t pad, int64_t groups,
+                                bool need_kb, const TrainSpatialPass &pad_cb,
+                                const TrainSpatialPass &zero_embed_cb,
+                                const TrainSpatialPass &fold_cb,
+                                const TrainColumnBackward &col_bwd_cb);
+
+bool run_alias_row_column_forward(const at::Tensor &x, const at::Tensor &prior,
+                                  at::Tensor &out, int64_t groups,
+                                  const TrainAliasForward &column);
+
+bool run_alias_row_column_backward(const at::Tensor &x, const at::Tensor &prior,
+                                   const at::Tensor &grad_out,
+                                   at::Tensor &grad_x, at::Tensor &grad_prior,
+                                   int64_t groups, bool need_kb,
+                                   const TrainAliasBackward &column);
 #endif
 } // namespace converse2d::inference

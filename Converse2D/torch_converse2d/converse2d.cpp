@@ -7,6 +7,7 @@
 #include "peripheral/layernorm.h"
 #include "peripheral/pointwise_wgrad.h"
 #include "training/full_spectrum/full_fusion.h"
+#include "training/half_spectrum/half_training.h"
 #include <torch/extension.h>
 TORCH_LIBRARY(converse2d, m) {
     m.def("forward(Tensor x, Tensor x0, Tensor weight, Tensor bias, int scale, "
@@ -52,10 +53,14 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_training_pad_complex(Tensor x, int padding) -> Tensor");
     m.def("_training_real_crop(Tensor(a) spectrum, int padding) -> Tensor(a)");
     m.def("_training_circular_s1(Tensor x, Tensor weight, Tensor bias, int padding, float eps=1e-5) -> Tensor");
+    m.def("_training_padded_s1(Tensor x, Tensor weight, Tensor bias, int padding, str padding_mode, float eps=1e-5) -> Tensor");
+    m.def("_training_half_spectral(Tensor y, Tensor p, Tensor k, Tensor regularizer, int H, int W, int scale) -> Tensor");
     m.def("_training_product_pattern() -> Tensor");
     m.def("_fixed_filter_kind(int height, int width) -> int");
 #endif
     m.def("_set_inference_path(str path) -> str");
+    m.def("_set_training_path(str path) -> str");
+    m.def("_training_path() -> str");
     m.def("clear_cache() -> ()");
     m.def("supports_cuda_graphs() -> bool");
     m.def("begin_graph_cache() -> ()");
@@ -100,10 +105,14 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
 m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad_complex));
     m.impl("_training_real_crop", TORCH_FN(converse2d::full_training::real_crop));
     m.impl("_training_circular_s1", TORCH_FN(converse2d::full_training::circular_s1));
+    m.impl("_training_padded_s1", TORCH_FN(converse2d::full_training::padded_s1));
+    m.impl("_training_half_spectral", TORCH_FN(converse2d::half_training::spectral));
     m.impl("_training_product_pattern", TORCH_FN(converse2d::full_training::product_pattern_report));
     m.impl("_fixed_filter_kind", TORCH_FN(converse2d::inference::fixed_filter_kind));
 #endif
     m.impl("_set_inference_path", TORCH_FN(converse2d::inference::set_path));
+    m.impl("_set_training_path", TORCH_FN(converse2d::inference::set_training_path));
+    m.impl("_training_path", TORCH_FN(converse2d::inference::training_path_name));
     m.impl("clear_cache", TORCH_FN(clear_fb_cache));
     m.impl("supports_cuda_graphs", TORCH_FN(supports_cuda_graphs));
     m.impl("begin_graph_cache", TORCH_FN(begin_graph_cache));

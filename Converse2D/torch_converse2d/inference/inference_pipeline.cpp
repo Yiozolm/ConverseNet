@@ -14,6 +14,7 @@
 #include <cufftXt.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
 #include <map>
@@ -26,12 +27,22 @@ namespace converse2d::inference {
 namespace {
 constexpr const char *kPathNames[] = {"legacy", "folded", "fixed"};
 std::atomic<int> selected{-1};
+constexpr const char *kTrainingPathNames[] = {"full", "half_h1", "half"};
+std::atomic<int> selected_training{-1};
 
 int parse(const std::string &name) {
     for (int p = 0; p < 3; ++p)
         if (name == kPathNames[p])
             return p;
     TORCH_CHECK(false, "inference path must be fixed, folded or legacy, got '", name, "'");
+    return -1;
+}
+
+int parse_training(const std::string &name) {
+    for (int p = 0; p < 3; ++p)
+        if (name == kTrainingPathNames[p])
+            return p;
+    TORCH_CHECK(false, "training path must be half, half_h1 or full, got '", name, "'");
     return -1;
 }
 } // namespace
@@ -54,6 +65,30 @@ std::string set_path(const std::string &name) {
     reset_l2_persistence();
 #endif
     return kPathNames[previous];
+}
+
+TrainingPath training_path() {
+    int value = selected_training.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char *flag = std::getenv("CONVERSE2D_TRAINING_PATH");
+        int parsed = parse_training(flag && *flag ? flag : "half");
+        selected_training.compare_exchange_strong(value, parsed);
+        value = selected_training.load();
+    }
+    return static_cast<TrainingPath>(value);
+}
+
+std::string set_training_path(const std::string &name) {
+    const int previous = static_cast<int>(training_path());
+    selected_training.store(parse_training(name));
+#ifdef CONVERSE2D_WITH_CUDA
+    reset_l2_persistence();
+#endif
+    return kTrainingPathNames[previous];
+}
+
+std::string training_path_name() {
+    return kTrainingPathNames[static_cast<int>(training_path())];
 }
 
 #ifdef CONVERSE2D_WITH_CUDA
@@ -596,6 +631,336 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
         }
         col_cb(z.data_ptr(), fy_ptr, count, first, stream);
         execute_bound(inverse, z.data_ptr(), target + first * Hs * Ws, CUFFT_INVERSE);
+    }
+    return true;
+}
+
+namespace {
+L2TilePlan plan_train_l2_chunk(int dev, int64_t planes,
+                               int64_t working_plane_bytes,
+                               int64_t persist_plane_bytes,
+                               int64_t groups_per_plane) {
+    if (planes <= 0 || working_plane_bytes <= 0)
+        return {};
+    const HardwareProfile hw = query_hardware(dev);
+    const int64_t max_grid_y = converse2d::fixed_filter::kMaxGridY;
+    if (hw.l2_per_sm >= kHighL2PerSmThreshold) {
+        const auto plan = plan_l2_tiling(dev, planes, working_plane_bytes,
+                                         persist_plane_bytes, groups_per_plane);
+        return {std::min(plan.chunk, max_grid_y), plan.use_persist, plan.window_bytes};
+    }
+    if (planes <= max_grid_y &&
+        planes <= static_cast<int64_t>(0.75 * hw.l2_bytes) / working_plane_bytes)
+        return {planes, false, 0};
+    const auto budget = static_cast<int64_t>(0.65 * hw.l2_bytes);
+    const auto l2_chunk = std::max<int64_t>(1, budget / working_plane_bytes);
+    const int64_t wave_floor = groups_per_plane > 0
+        ? (2LL * hw.sm_count + groups_per_plane - 1) / groups_per_plane
+        : 1;
+    const auto scratch_cap = std::max<int64_t>(1, (64LL << 20) / working_plane_bytes);
+    const auto cap = std::clamp<int64_t>(std::min(scratch_cap, std::max(l2_chunk, wave_floor)),
+                                         1, std::min(planes, max_grid_y));
+    const int64_t nchunks = (planes - 1) / cap + 1;
+    return {(planes - 1) / nchunks + 1, false, 0};
+}
+
+// cuFFT requires complex-sized alignment for real and complex row pointers.
+// If an unpadded real plane has odd length, advance by even plane counts.
+int64_t train_chunk_size(int64_t chunk, int64_t planes, int64_t H, int64_t W,
+                         int64_t pad) {
+    if (!pad && (H * W) % 2 != 0 && chunk < planes)
+        return std::max<int64_t>(2, chunk & ~1LL);
+    return chunk;
+}
+
+struct TrainRowPlans {
+    Plan *fwd[2]{}, *inv[2]{};
+    at::Tensor workspace;
+
+    // The caller holds `mutex` until the last execution using these bindings.
+    bool bind(const at::Tensor &x, int64_t H, int64_t W, int64_t pitch,
+              int64_t chunk, int64_t tail, bool need_inverse, cudaStream_t stream) {
+        const int64_t counts[] = {chunk, tail};
+        size_t bytes = 0;
+        for (int i = 0; i < (chunk == tail ? 1 : 2); ++i) {
+            fwd[i] = &plan_for(RowsForward, x.get_device(), counts[i] * H, 1, W, pitch);
+            if (!fwd[i]->ok)
+                return false;
+            bytes = std::max(bytes, fwd[i]->workspace);
+            if (need_inverse) {
+                inv[i] = &plan_for(RowsInverse, x.get_device(), counts[i] * H, 1, W, pitch);
+                if (!inv[i]->ok)
+                    return false;
+                bytes = std::max(bytes, inv[i]->workspace);
+            }
+        }
+        if (bytes)
+            workspace = at::empty({static_cast<int64_t>(bytes)}, x.options().dtype(at::kByte));
+        void *ptr = bytes ? workspace.data_ptr() : nullptr;
+        for (int i = 0; i < (chunk == tail ? 1 : 2); ++i) {
+            bind_plan(*fwd[i], stream, ptr);
+            if (need_inverse)
+                bind_plan(*inv[i], stream, ptr);
+        }
+        return true;
+    }
+};
+
+struct AliasTrainPlans {
+    enum Pass { HrForward, HrInverse, LrForward, LrInverse, Count };
+    Plan *plans[2][Count]{};
+    at::Tensor workspace;
+
+    bool bind(const at::Tensor &x, int64_t Hs, int64_t Ws, int64_t pitch,
+              int64_t chunk, int64_t tail, const std::array<bool, Count> &required,
+              cudaStream_t stream) {
+        const int dev = x.get_device();
+        const int64_t H = x.size(2), W = x.size(3);
+        const Kind kinds[] = {RowsForward, RowsInverse, R2C, C2RPlain};
+        const int64_t counts[] = {chunk, tail};
+        const int variants = chunk == tail ? 1 : 2;
+        size_t bytes = 0;
+        for (int i = 0; i < variants; ++i) {
+            for (int pass = 0; pass < Count; ++pass) {
+                if (!required[pass])
+                    continue;
+                const bool rows = pass < LrForward;
+                auto &plan = plan_for(kinds[pass], dev,
+                                      rows ? counts[i] * Hs : counts[i],
+                                      rows ? 1 : H, rows ? Ws : W,
+                                      rows ? pitch : 0);
+                if (!plan.ok)
+                    return false;
+                plans[i][pass] = &plan;
+                bytes = std::max(bytes, plan.workspace);
+            }
+        }
+        if (bytes)
+            workspace = at::empty({static_cast<int64_t>(bytes)}, x.options().dtype(at::kByte));
+        for (int i = 0; i < variants; ++i)
+            for (auto *plan : plans[i])
+                if (plan)
+                    bind_plan(*plan, stream, bytes ? workspace.data_ptr() : nullptr);
+        return true;
+    }
+};
+} // namespace
+
+bool run_s1_row_column_forward(const at::Tensor &x, at::Tensor &out,
+                               int64_t pad, int64_t groups,
+                               const TrainSpatialPass &pad_cb,
+                               const TrainSpatialPass &crop_cb,
+                               const TrainColumnForward &col_fwd_cb) {
+    const int dev = x.get_device();
+    const auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t H0 = x.size(2), W0 = x.size(3);
+    const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
+    const int64_t pitch = converse2d::fixed_filter::pitch(W);
+    const int64_t planes = x.size(0) * x.size(1);
+    const int64_t spectrum_bytes = H * pitch * static_cast<int64_t>(sizeof(float2));
+    const int64_t pad_bytes = pad ? H * W * static_cast<int64_t>(sizeof(float)) : 0;
+    const auto plan = plan_train_l2_chunk(dev, planes, spectrum_bytes + pad_bytes,
+                                          spectrum_bytes + pad_bytes, groups);
+    const int64_t chunk = train_chunk_size(plan.chunk, planes, H, W, pad);
+    std::lock_guard<std::mutex> lock(mutex);
+    TrainRowPlans rows;
+    if (!rows.bind(x, H, W, pitch, chunk, (planes - 1) % chunk + 1, true, stream))
+        return false;
+
+    auto arena = at::empty({chunk * (spectrum_bytes + pad_bytes)}, x.options().dtype(at::kByte));
+    auto *z = static_cast<char *>(arena.data_ptr());
+    auto *pad_ptr = pad ? reinterpret_cast<float *>(z + chunk * spectrum_bytes) : nullptr;
+    const auto *source = x.const_data_ptr<float>();
+    auto *target = out.data_ptr<float>();
+    if (!plan.use_persist)
+        reset_l2_persistence_dev(dev);
+    L2PersistGuard persist(
+        dev, stream, z,
+        {chunk, plan.use_persist,
+         std::min<size_t>(plan.window_bytes, static_cast<size_t>(arena.nbytes()))});
+    for (int64_t first = 0; first < planes; first += chunk) {
+        const int64_t count = std::min(chunk, planes - first);
+        const int i = count != chunk;
+        const auto *in = source + first * H0 * W0;
+        auto *out_chunk = target + first * H0 * W0;
+        if (pad)
+            pad_cb(in, pad_ptr, count, stream);
+        execute_bound(*rows.fwd[i], pad ? pad_ptr : in, z, CUFFT_FORWARD);
+        col_fwd_cb(z, count, first, stream);
+        execute_bound(*rows.inv[i], z, pad ? pad_ptr : out_chunk, CUFFT_INVERSE);
+        if (pad)
+            crop_cb(pad_ptr, out_chunk, count, stream);
+    }
+    return true;
+}
+
+bool run_s1_row_column_backward(const at::Tensor &x, const at::Tensor &grad_out,
+                                at::Tensor &grad_x, int64_t pad, int64_t groups,
+                                bool need_kb, const TrainSpatialPass &pad_cb,
+                                const TrainSpatialPass &zero_embed_cb,
+                                const TrainSpatialPass &fold_cb,
+                                const TrainColumnBackward &col_bwd_cb) {
+    const int dev = x.get_device();
+    const auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t H0 = x.size(2), W0 = x.size(3);
+    const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
+    const int64_t pitch = converse2d::fixed_filter::pitch(W);
+    const int64_t planes = x.size(0) * x.size(1);
+    const int spectra = need_kb ? 2 : 1;
+    const int64_t spectrum_bytes = spectra * H * pitch * static_cast<int64_t>(sizeof(float2));
+    const int64_t pad_bytes = pad ? H * W * static_cast<int64_t>(sizeof(float)) : 0;
+    const auto plan = plan_train_l2_chunk(dev, planes, spectrum_bytes + pad_bytes,
+                                          spectrum_bytes + pad_bytes, groups);
+    const int64_t chunk = train_chunk_size(plan.chunk, planes, H, W, pad);
+    const bool need_x = grad_x.defined();
+    std::lock_guard<std::mutex> lock(mutex);
+    TrainRowPlans rows;
+    if (!rows.bind(x, H, W, pitch, chunk, (planes - 1) % chunk + 1, need_x, stream))
+        return false;
+
+    auto arena = at::empty({chunk * (spectrum_bytes + pad_bytes)}, x.options().dtype(at::kByte));
+    auto *u = static_cast<char *>(arena.data_ptr());
+    auto *y = need_kb ? u + chunk * H * pitch * static_cast<int64_t>(sizeof(float2)) : nullptr;
+    auto *pad_ptr = pad ? reinterpret_cast<float *>(u + chunk * spectrum_bytes) : nullptr;
+    const auto *source = need_kb ? x.const_data_ptr<float>() : nullptr;
+    const auto *grad = grad_out.const_data_ptr<float>();
+    auto *target = need_x ? grad_x.data_ptr<float>() : nullptr;
+    if (!plan.use_persist)
+        reset_l2_persistence_dev(dev);
+    L2PersistGuard persist(
+        dev, stream, u,
+        {chunk, plan.use_persist,
+         std::min<size_t>(plan.window_bytes, static_cast<size_t>(arena.nbytes()))});
+    for (int64_t first = 0; first < planes; first += chunk) {
+        const int64_t count = std::min(chunk, planes - first);
+        const int i = count != chunk;
+        const int64_t offset = first * H0 * W0;
+        auto &forward = *rows.fwd[i];
+        if (need_kb) {
+            if (pad)
+                pad_cb(source + offset, pad_ptr, count, stream);
+            execute_bound(forward, pad ? pad_ptr : source + offset, y, CUFFT_FORWARD);
+        }
+        if (pad)
+            zero_embed_cb(grad + offset, pad_ptr, count, stream);
+        execute_bound(forward, pad ? pad_ptr : grad + offset, u, CUFFT_FORWARD);
+        col_bwd_cb(u, y, count, first, stream);
+        if (need_x) {
+            execute_bound(*rows.inv[i], u, pad ? pad_ptr : target + offset, CUFFT_INVERSE);
+            if (pad)
+                fold_cb(pad_ptr, target + offset, count, stream);
+        }
+    }
+    return true;
+}
+
+bool run_alias_row_column_forward(const at::Tensor &x, const at::Tensor &prior,
+                                  at::Tensor &out, int64_t groups,
+                                  const TrainAliasForward &column) {
+    const int dev = x.get_device();
+    const auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t H = x.size(2), W = x.size(3), planes = x.size(0) * x.size(1);
+    const int64_t Hs = out.size(2), Ws = out.size(3);
+    const int64_t pitch = converse2d::fixed_filter::pitch(Ws);
+    const int64_t hr_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
+    const int64_t lr_bytes = H * (W / 2 + 1) * static_cast<int64_t>(sizeof(float2));
+    const auto plan = plan_train_l2_chunk(dev, planes, hr_bytes + lr_bytes, hr_bytes, groups);
+    const int64_t chunk = train_chunk_size(plan.chunk, planes, H, W, 0);
+    std::lock_guard<std::mutex> lock(mutex);
+    AliasTrainPlans fft;
+    if (!fft.bind(x, Hs, Ws, pitch, chunk, (planes - 1) % chunk + 1,
+                  {prior.defined(), true, true, false}, stream))
+        return false;
+
+    auto arena = at::empty({chunk * hr_bytes}, x.options().dtype(at::kByte));
+    auto fy = at::empty({chunk, H, W / 2 + 1}, x.options().dtype(at::kComplexFloat));
+    auto *z = arena.data_ptr();
+    const auto *src = x.const_data_ptr<float>();
+    const auto *p = prior.defined() ? prior.const_data_ptr<float>() : nullptr;
+    auto *dst = out.data_ptr<float>();
+    if (!plan.use_persist)
+        reset_l2_persistence_dev(dev);
+    L2PersistGuard persist(
+        dev, stream, z,
+        {chunk, plan.use_persist,
+         std::min<size_t>(plan.window_bytes, static_cast<size_t>(arena.nbytes()))});
+    for (int64_t first = 0; first < planes; first += chunk) {
+        const int64_t count = std::min(chunk, planes - first);
+        auto &row_plans = fft.plans[count != chunk];
+        execute_bound(*row_plans[AliasTrainPlans::LrForward], src + first * H * W,
+                      fy.data_ptr(), CUFFT_FORWARD);
+        if (p)
+            execute_bound(*row_plans[AliasTrainPlans::HrForward], p + first * Hs * Ws,
+                          z, CUFFT_FORWARD);
+        column(z, fy.const_data_ptr(), count, first, stream);
+        execute_bound(*row_plans[AliasTrainPlans::HrInverse], z, dst + first * Hs * Ws,
+                      CUFFT_INVERSE);
+    }
+    return true;
+}
+
+bool run_alias_row_column_backward(const at::Tensor &x, const at::Tensor &prior,
+                                   const at::Tensor &grad_out,
+                                   at::Tensor &grad_x, at::Tensor &grad_prior,
+                                   int64_t groups, bool need_kb,
+                                   const TrainAliasBackward &column) {
+    const int dev = x.get_device();
+    const auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t H = x.size(2), W = x.size(3), planes = x.size(0) * x.size(1);
+    const int64_t Hs = grad_out.size(2), Ws = grad_out.size(3);
+    const int64_t pitch = converse2d::fixed_filter::pitch(Ws);
+    const int64_t hr_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
+    const int64_t lr_bytes = H * (W / 2 + 1) * static_cast<int64_t>(sizeof(float2));
+    const bool need_x = grad_x.defined(), need_p = grad_prior.defined();
+    const bool load_prior = need_kb && prior.defined();
+    const int64_t persist_bytes = (1 + static_cast<int>(load_prior)) * hr_bytes;
+    const auto plan = plan_train_l2_chunk(dev, planes,
+                                          persist_bytes + (need_kb + need_x) * lr_bytes,
+                                          persist_bytes, groups);
+    const int64_t chunk = train_chunk_size(plan.chunk, planes, H, W, 0);
+    std::lock_guard<std::mutex> lock(mutex);
+    AliasTrainPlans fft;
+    if (!fft.bind(x, Hs, Ws, pitch, chunk, (planes - 1) % chunk + 1,
+                  {true, need_p, need_kb, need_x}, stream))
+        return false;
+
+    auto arena = at::empty({chunk * persist_bytes}, x.options().dtype(at::kByte));
+    auto *u = static_cast<char *>(arena.data_ptr());
+    auto *p = load_prior ? u + chunk * hr_bytes : nullptr;
+    const auto complex = x.options().dtype(at::kComplexFloat);
+    auto fy = need_kb ? at::empty({chunk, H, W / 2 + 1}, complex) : at::Tensor();
+    auto gy = need_x ? at::empty({chunk, H, W / 2 + 1}, complex) : at::Tensor();
+    const auto *src = need_kb ? x.const_data_ptr<float>() : nullptr;
+    const auto *psrc = load_prior ? prior.const_data_ptr<float>() : nullptr;
+    const auto *g = grad_out.const_data_ptr<float>();
+    auto *gx = need_x ? grad_x.data_ptr<float>() : nullptr;
+    auto *gp = need_p ? grad_prior.data_ptr<float>() : nullptr;
+    if (!plan.use_persist)
+        reset_l2_persistence_dev(dev);
+    L2PersistGuard persist(
+        dev, stream, u,
+        {chunk, plan.use_persist,
+         std::min<size_t>(plan.window_bytes, static_cast<size_t>(arena.nbytes()))});
+    for (int64_t first = 0; first < planes; first += chunk) {
+        const int64_t count = std::min(chunk, planes - first);
+        auto &row_plans = fft.plans[count != chunk];
+        const int64_t lr_offset = first * H * W, hr_offset = first * Hs * Ws;
+        if (need_kb)
+            execute_bound(*row_plans[AliasTrainPlans::LrForward], src + lr_offset,
+                          fy.data_ptr(), CUFFT_FORWARD);
+        if (load_prior)
+            execute_bound(*row_plans[AliasTrainPlans::HrForward], psrc + hr_offset,
+                          p, CUFFT_FORWARD);
+        execute_bound(*row_plans[AliasTrainPlans::HrForward], g + hr_offset,
+                      u, CUFFT_FORWARD);
+        column(u, p, need_kb ? fy.const_data_ptr() : nullptr,
+               need_x ? gy.data_ptr() : nullptr, count, first, stream);
+        if (need_p)
+            execute_bound(*row_plans[AliasTrainPlans::HrInverse], u,
+                          gp + hr_offset, CUFFT_INVERSE);
+        if (need_x)
+            execute_bound(*row_plans[AliasTrainPlans::LrInverse], gy.data_ptr(),
+                          gx + lr_offset, CUFFT_INVERSE);
     }
     return true;
 }

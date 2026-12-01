@@ -5,6 +5,7 @@
 #include "inference/nearest_k2_s2.h"
 #include "reference/reference.h"
 #include "training/full_spectrum/full_fusion.h"
+#include "training/half_spectrum/half_training.h"
 #include <ATen/ATen.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/core/grad_mode.h>
@@ -64,6 +65,12 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     if (x.is_cuda() && at::GradMode::is_enabled() &&
         (x.requires_grad() || x0.requires_grad() || weight.requires_grad() ||
          bias.requires_grad())) {
+        const auto tp = converse2d::inference::training_path();
+        if (tp != converse2d::inference::TrainingPath::Full) {
+            return converse2d::half_training::spatial(
+                x, x0, weight, bias, scale, eps,
+                tp == converse2d::inference::TrainingPath::Half);
+        }
         return converse2d::full_training::spatial(x, x0, weight, bias, scale,
                                                   eps);
     }
@@ -149,6 +156,14 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
 #ifdef CONVERSE2D_WITH_CUDA
     const bool differentiable = at::GradMode::is_enabled() &&
         (x.requires_grad() || weight.requires_grad() || bias.requires_grad());
+    if (differentiable && x.is_cuda() && (scale == 2 || scale == 3)) {
+        const auto tp = converse2d::inference::training_path();
+        if (tp != converse2d::inference::TrainingPath::Full) {
+            return converse2d::half_training::nearest_spatial(
+                x, weight, bias, scale, eps,
+                tp == converse2d::inference::TrainingPath::Half);
+        }
+    }
     const auto kh = weight.size(2);
     if (x.is_cuda() && !differentiable && !at::GradMode::is_enabled() &&
         converse2d::inference::path() == converse2d::inference::Path::Fixed &&

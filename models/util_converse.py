@@ -309,16 +309,24 @@ class Converse2D(nn.Module):
                 return torch.ops.converse2d._nearest_k2_s2(
                     x, self.weight, self.bias, float(self.eps), self.variant)
         if (type(self.scale) is int and self.scale == 1 and self.variant == "v7"
-                and type(self.padding) is int and self.padding_mode == "circular" and x.ndim == 4
+                and type(self.padding) is int and x.ndim == 4
                 and 0 < self.padding <= min(x.shape[-2:]) and x.is_cuda
                 and x.is_contiguous() and not x.is_neg() and not x.is_conj()
                 and torch.is_grad_enabled()
                 and any(t.requires_grad for t in (x, self.weight, self.bias))
                 and backend in ("auto", "cuda")):
             _try_import_converse2d_ext()
-            if _HAS_CONVERSE2D_EXT and hasattr(torch.ops.converse2d, "_training_circular_s1"):
-                return torch.ops.converse2d._training_circular_s1(
-                    x, self.weight, self.bias, int(self.padding), float(self.eps))
+            if _HAS_CONVERSE2D_EXT:
+                if self.padding_mode == "circular" and hasattr(torch.ops.converse2d, "_training_circular_s1"):
+                    return torch.ops.converse2d._training_circular_s1(
+                        x, self.weight, self.bias, int(self.padding), float(self.eps))
+                if (self.padding_mode in ("replicate", "reflect", "constant")
+                        and (self.padding_mode != "reflect" or self.padding < min(x.shape[-2:]))
+                        and hasattr(torch.ops.converse2d, "_training_padded_s1")
+                        and hasattr(torch.ops.converse2d, "_training_path")
+                        and torch.ops.converse2d._training_path() != "full"):
+                    return torch.ops.converse2d._training_padded_s1(
+                        x, self.weight, self.bias, int(self.padding), self.padding_mode, float(self.eps))
 
         if self.padding > 0:
             x = nn.functional.pad(x, pad=[self.padding, self.padding, self.padding, self.padding], mode=self.padding_mode, value=0)
@@ -353,7 +361,9 @@ class Converse2D(nn.Module):
                     x, self.weight, self.bias, float(self.eps), self.variant)
             elif (type(self.scale) is int and self.scale in (2, 3) and self.variant == "v7"
                   and hasattr(torch.ops.converse2d, "_nearest_forward")
-                  and not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, self.weight, self.bias)))):
+                  and (not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, self.weight, self.bias)))
+                       or (hasattr(torch.ops.converse2d, "_training_path")
+                           and torch.ops.converse2d._training_path() != "full"))):
                 out = torch.ops.converse2d._nearest_forward(
                     x, self.weight, self.bias, int(self.scale), float(self.eps), self.variant)
             else:
