@@ -351,6 +351,11 @@ class Converse2D(nn.Module):
                 # only this caller establishes the exact nearest-prior contract.
                 out = torch.ops.converse2d._nearest_k2_s2(
                     x, self.weight, self.bias, float(self.eps), self.variant)
+            elif (type(self.scale) is int and self.scale in (2, 3) and self.variant == "v7"
+                  and hasattr(torch.ops.converse2d, "_nearest_forward")
+                  and not (torch.is_grad_enabled() and any(t.requires_grad for t in (x, self.weight, self.bias)))):
+                out = torch.ops.converse2d._nearest_forward(
+                    x, self.weight, self.bias, int(self.scale), float(self.eps), self.variant)
             else:
                 x0 = x if self.scale == 1 else F.interpolate(x, scale_factor=self.scale, mode='nearest')
                 out = torch.ops.converse2d.forward(

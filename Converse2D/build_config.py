@@ -25,6 +25,7 @@ CUDA_SOURCES = (
     'inference/inference_prepare.cu', 'inference/inference_dispatch.cu',
     'inference/inference_scale1.cu', 'inference/inference_scale2.cu',
     'inference/inference_scale3.cu', 'inference/inference_generic.cu',
+    'inference/inference_alias_taps.cu',
     'inference/nearest_k2_s2.cu',
     'inference/fixed_filter_transfer.cu', 'inference/fixed_filter_fused.cu',
     'inference/fixed_filter_column.cu', 'inference/fixed_filter_alias.cu',

@@ -1,5 +1,5 @@
 #include "inference_pipeline.h"
-#include "fixed_filter.h"
+#include "fixed_filter_launch.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -13,9 +13,12 @@
 #include <cuda_runtime.h>
 #include <cufftXt.h>
 
+#include <algorithm>
+#include <cmath>
 #include <exception>
 #include <map>
 #include <mutex>
+#include <tuple>
 #include <vector>
 #endif
 
@@ -25,9 +28,9 @@ constexpr const char *kPathNames[] = {"legacy", "folded", "fixed"};
 std::atomic<int> selected{-1};
 
 int parse(const std::string &name) {
-    for (int path = 0; path < 3; ++path)
-        if (name == kPathNames[path])
-            return path;
+    for (int p = 0; p < 3; ++p)
+        if (name == kPathNames[p])
+            return p;
     TORCH_CHECK(false, "inference path must be fixed, folded or legacy, got '", name, "'");
     return -1;
 }
@@ -55,7 +58,20 @@ std::string set_path(const std::string &name) {
 
 #ifdef CONVERSE2D_WITH_CUDA
 namespace {
-enum Kind : int64_t { InverseHalf = 1, RowsForward = 2, RowsInverse = 3 };
+constexpr int kMaxL2Devices = 64;
+std::mutex g_hw_mutex;
+std::mutex g_l2_mutex;
+HardwareProfile g_hw_cache[kMaxL2Devices];
+std::atomic<bool> g_hw_ready[kMaxL2Devices];
+std::atomic<size_t> g_l2_set_aside[kMaxL2Devices];
+
+enum Kind : int64_t {
+    InverseHalf = 1,
+    RowsForward = 2,
+    RowsInverse = 3,
+    R2C = 4,
+    C2RPlain = 5,
+};
 
 struct Plan {
     bool ok = false;
@@ -66,20 +82,28 @@ struct Plan {
 std::mutex mutex;
 std::map<std::vector<int64_t>, Plan> plans;
 
+void bind_plan(Plan &plan, cudaStream_t stream, void *ws_ptr) {
+    TORCH_CHECK(cufftSetStream(plan.handle, stream) == CUFFT_SUCCESS &&
+                    (!plan.workspace ||
+                     cufftSetWorkArea(plan.handle, ws_ptr) == CUFFT_SUCCESS),
+                "Converse2D inference cuFFT plan bind failed");
+}
+
+void execute_bound(Plan &plan, const void *in, void *out, int direction) {
+    TORCH_CHECK(cufftXtExec(plan.handle, const_cast<void *>(in), out,
+                            direction) == CUFFT_SUCCESS,
+                "Converse2D inference cuFFT transform failed");
+}
+
 void execute(Plan &plan, const void *in, void *out, int direction,
              const at::Tensor &like) {
     auto workspace = plan.workspace
                          ? at::empty({static_cast<int64_t>(plan.workspace)},
                                      like.options().dtype(at::kByte))
                          : at::Tensor();
-    TORCH_CHECK(cufftSetStream(plan.handle, at::cuda::getCurrentCUDAStream()) ==
-                        CUFFT_SUCCESS &&
-                    (!plan.workspace ||
-                     cufftSetWorkArea(plan.handle, workspace.data_ptr()) ==
-                         CUFFT_SUCCESS) &&
-                    cufftXtExec(plan.handle, const_cast<void *>(in), out,
-                                direction) == CUFFT_SUCCESS,
-                "Converse2D inference cuFFT transform failed");
+    bind_plan(plan, at::cuda::getCurrentCUDAStream(),
+              plan.workspace ? workspace.data_ptr() : nullptr);
+    execute_bound(plan, in, out, direction);
 }
 
 // An own plan may pick a different FFT algorithm from ATen's. Admit it only
@@ -125,13 +149,20 @@ Plan &plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
     Plan plan;
     bool ok = cufftCreate(&plan.handle) == CUFFT_SUCCESS &&
               cufftSetAutoAllocation(plan.handle, 0) == CUFFT_SUCCESS;
-    if (ok && kind == InverseHalf) {
+    if (ok && (kind == InverseHalf || kind == C2RPlain)) {
         // ATen's simple-layout plan: null embeds, unit stride, dense batch.
         long long n[2] = {h, w};
         ok = cufftXtMakePlanMany(plan.handle, 2, n, nullptr, 1, h * (w / 2 + 1),
                                  CUDA_C_32F, nullptr, 1, h * w, CUDA_R_32F, batch,
-                                 &plan.workspace, CUDA_C_32F) == CUFFT_SUCCESS &&
-             reproduces_irfft2(plan, device, batch, h, w);
+                                 &plan.workspace, CUDA_C_32F) == CUFFT_SUCCESS;
+        if (ok && kind == InverseHalf)
+            ok = reproduces_irfft2(plan, device, batch, h, w);
+    } else if (ok && kind == R2C) {
+        long long n[2] = {h, w};
+        ok = cufftXtMakePlanMany(plan.handle, 2, n, nullptr, 1, h * w,
+                                 CUDA_R_32F, nullptr, 1, h * (w / 2 + 1),
+                                 CUDA_C_32F, batch, &plan.workspace,
+                                 CUDA_C_32F) == CUFFT_SUCCESS;
     } else if (ok) {
         long long n[1] = {w}, real[1] = {w}, complex[1] = {pitch};
         ok = kind == RowsForward
@@ -153,6 +184,183 @@ Plan &plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
 }
 } // namespace
 
+HardwareProfile query_hardware(int dev) {
+    const bool cacheable = dev >= 0 && dev < kMaxL2Devices;
+    if (cacheable && g_hw_ready[dev].load(std::memory_order_acquire))
+        return g_hw_cache[dev];
+    std::lock_guard<std::mutex> lock(g_hw_mutex);
+    if (cacheable && g_hw_ready[dev].load(std::memory_order_relaxed))
+        return g_hw_cache[dev];
+    HardwareProfile hw;
+    cudaDeviceGetAttribute(&hw.max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    cudaDeviceGetAttribute(&hw.l2_bytes, cudaDevAttrL2CacheSize, dev);
+    cudaDeviceGetAttribute(&hw.sm_count, cudaDevAttrMultiProcessorCount, dev);
+    cudaDeviceGetAttribute(&hw.max_threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, dev);
+    cudaDeviceGetAttribute(&hw.win_max, cudaDevAttrMaxAccessPolicyWindowSize, dev);
+    cudaDeviceGetAttribute(&hw.persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev);
+    hw.l2_per_sm = hw.sm_count > 0 ? static_cast<int64_t>(hw.l2_bytes) / hw.sm_count : 0;
+    if (cacheable) {
+        g_hw_cache[dev] = hw;
+        g_hw_ready[dev].store(true, std::memory_order_release);
+    }
+    return hw;
+}
+
+void reset_l2_persistence_dev(int dev) {
+    if (dev < 0 || dev >= kMaxL2Devices)
+        return;
+    if (g_l2_set_aside[dev].load(std::memory_order_acquire) == 0)
+        return;
+    std::lock_guard<std::mutex> lock(g_l2_mutex);
+    if (g_l2_set_aside[dev].load(std::memory_order_relaxed) == 0)
+        return;
+    c10::cuda::CUDAGuard guard(at::Device(at::kCUDA, dev));
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+        c10::cuda::CaptureStatus::None)
+        return;
+    // Release any persisting L2 set-aside: on A100, leaving a persisting
+    // set-aside active slows subsequent non-persisting kernels even after
+    // clearing the stream accessPolicyWindow.
+    cudaCtxResetPersistingL2Cache();
+    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+    cudaGetLastError();
+    g_l2_set_aside[dev].store(0, std::memory_order_release);
+}
+
+void reset_l2_persistence() {
+    for (int dev = 0; dev < kMaxL2Devices; ++dev) {
+        if (g_l2_set_aside[dev].load(std::memory_order_acquire) != 0)
+            reset_l2_persistence_dev(dev);
+    }
+}
+
+L2TilePlan plan_l2_tiling(int dev, int64_t planes, int64_t plane_bytes,
+                          int64_t persist_plane_bytes, int64_t groups_per_plane) {
+    L2TilePlan p{planes, false, 0};
+    if (persist_plane_bytes <= 0)
+        persist_plane_bytes = plane_bytes;
+    const HardwareProfile hw = query_hardware(dev);
+    const int l2_bytes = hw.l2_bytes, win_max = hw.win_max,
+              persist_max = hw.persist_max;
+    if (l2_bytes <= 0 || plane_bytes <= 0)
+        return p;
+    // The whole intermediate fits in normal L2 without extra chunk launches or
+    // a persistence window.
+    const auto whole_budget = static_cast<int64_t>(0.80 * static_cast<double>(l2_bytes));
+    if (planes <= whole_budget / plane_bytes)
+        return p;
+
+    int64_t budget = static_cast<int64_t>(0.55 * static_cast<double>(l2_bytes));
+    if (persist_max > 0 && budget > persist_max)
+        budget = persist_max;
+    if (win_max > 0 && budget > win_max)
+        budget = win_max;
+    const int64_t max_chunk =
+        std::min(converse2d::fixed_filter::kMaxGridY, budget / plane_bytes);
+    if (max_chunk < 1)
+        return p;
+    const int64_t nchunks = (planes + max_chunk - 1) / max_chunk;
+    const int64_t balanced = (planes + nchunks - 1) / nchunks;
+    p.chunk = balanced;
+    if (max_chunk >= 2 && groups_per_plane > 0 && hw.sm_count > 0) {
+        const auto waves = [&](int64_t count) {
+            return (count * groups_per_plane + hw.sm_count - 1) / hw.sm_count;
+        };
+        // Account for both full chunks and the tail launch; break ties with
+        // fewer launches and proximity to the balanced chunk size.
+        const auto score = [&](int64_t chunk) {
+            const int64_t full = planes / chunk, tail = planes % chunk;
+            const int64_t total_waves = full * waves(chunk) + waves(tail);
+            return std::make_tuple(total_waves, full + (tail != 0),
+                                   std::abs(chunk - balanced));
+        };
+        auto best = score(balanced);
+        const int64_t low = std::max<int64_t>(1, (planes + nchunks) / (nchunks + 1));
+        for (int64_t chunk = low; chunk <= max_chunk; ++chunk) {
+            const auto candidate = score(chunk);
+            if (candidate < best) {
+                p.chunk = chunk;
+                best = candidate;
+            }
+        }
+    }
+    const size_t z_bytes =
+        static_cast<size_t>(p.chunk) * static_cast<size_t>(persist_plane_bytes);
+    if (persist_max > 0 && win_max > 0 && z_bytes > 0) {
+        p.use_persist = true;
+        p.window_bytes = std::min(z_bytes, static_cast<size_t>(win_max));
+    }
+    return p;
+}
+
+L2PersistGuard::L2PersistGuard(int dev, cudaStream_t s, void *ptr,
+                               const L2TilePlan &plan)
+    : stream(s) {
+    if (!plan.use_persist || !ptr || plan.window_bytes == 0)
+        return;
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+        c10::cuda::CaptureStatus::None)
+        return;
+    if (dev >= 0 && dev < kMaxL2Devices) {
+        const HardwareProfile hw = query_hardware(dev);
+        std::lock_guard<std::mutex> lock(g_l2_mutex);
+        size_t cur = g_l2_set_aside[dev].load(std::memory_order_relaxed);
+        const size_t cap =
+            static_cast<size_t>(0.56 * static_cast<double>(hw.l2_bytes));
+        if (cur > cap) {
+            cudaCtxResetPersistingL2Cache();
+            cudaGetLastError();
+            g_l2_set_aside[dev].store(0, std::memory_order_release);
+            cur = 0;
+        }
+        if (cur < plan.window_bytes && hw.persist_max > 0) {
+            const size_t want = std::min<size_t>(
+                static_cast<size_t>(hw.persist_max),
+                std::max(cur, plan.window_bytes));
+            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want) == cudaSuccess)
+                g_l2_set_aside[dev].store(want, std::memory_order_release);
+            else
+                cudaGetLastError();
+        }
+    }
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = ptr;
+    attr.accessPolicyWindow.num_bytes = plan.window_bytes;
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) ==
+        cudaSuccess) {
+        active = true;
+    } else {
+        cudaGetLastError();
+    }
+}
+
+L2PersistGuard::~L2PersistGuard() {
+    if (!active)
+        return;
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.num_bytes = 0;
+    cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    cudaGetLastError();
+}
+
+at::Tensor own_rfft2(const at::Tensor &x) {
+    c10::cuda::CUDAGuard guard(x.device());
+    auto source = x.resolve_neg().contiguous();
+    const int64_t h = source.size(2), w = source.size(3);
+    auto out = at::empty({source.size(0), source.size(1), h, w / 2 + 1},
+                         source.options().dtype(at::kComplexFloat));
+    std::lock_guard<std::mutex> lock(mutex);
+    auto &plan = plan_for(R2C, source.get_device(),
+                          source.size(0) * source.size(1), h, w, 0);
+    if (!plan.ok)
+        return at::fft_rfft2(x).contiguous();
+    execute(plan, source.data_ptr(), out.data_ptr(), CUFFT_FORWARD, source);
+    return out;
+}
+
 at::Tensor irfft2_unnormalized(at::Tensor z, int64_t h, int64_t w) {
     if (z.is_contiguous() && z.scalar_type() == at::kComplexFloat && z.dim() == 4 &&
         z.size(2) == h && z.size(3) == w / 2 + 1) {
@@ -167,6 +375,26 @@ at::Tensor irfft2_unnormalized(at::Tensor z, int64_t h, int64_t w) {
         }
     }
     return at::fft_irfft2(z, at::IntArrayRef({h, w}), at::IntArrayRef({-2, -1}),
+                          "forward");
+}
+
+at::Tensor direct_irfft2_unscaled(at::Tensor z, int64_t w) {
+    c10::cuda::CUDAGuard guard(z.device());
+    auto zc = z.is_contiguous() ? z : z.contiguous();
+    const int64_t h = zc.size(2);
+    if (zc.scalar_type() == at::kComplexFloat && zc.dim() == 4 &&
+        zc.size(3) == w / 2 + 1) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto &plan = plan_for(C2RPlain, zc.get_device(),
+                              zc.size(0) * zc.size(1), h, w, 0);
+        if (plan.ok) {
+            auto out = at::empty({zc.size(0), zc.size(1), h, w},
+                                 zc.options().dtype(at::kFloat));
+            execute(plan, zc.data_ptr(), out.data_ptr(), CUFFT_INVERSE, zc);
+            return out;
+        }
+    }
+    return at::fft_irfft2(zc, at::IntArrayRef({h, w}), at::IntArrayRef({-2, -1}),
                           "forward");
 }
 
@@ -205,6 +433,171 @@ void rows_inverse_ptr(void *z, float *out, int device, int64_t rows, int64_t w,
     auto &plan = plan_for(RowsInverse, device, rows, 1, w, pitch);
     TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
     execute(plan, z, out, CUFFT_INVERSE, like);
+}
+
+bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
+                             int64_t chunk, const L2TilePlan &l2plan,
+                             const FixedColumnPass &col_cb) {
+    const int dev = x.get_device();
+    const auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t planes = x.size(0) * x.size(1), H = x.size(2), W = x.size(3);
+    const int64_t pitch = converse2d::fixed_filter::pitch(W);
+    const int64_t count_main = std::min(chunk, planes);
+    const int64_t count_tail = (planes - 1) % chunk + 1;
+
+    std::lock_guard<std::mutex> lock(mutex);
+    auto &fwd_main = plan_for(RowsForward, dev, count_main * H, 1, W, pitch);
+    auto &inv_main = plan_for(RowsInverse, dev, count_main * H, 1, W, pitch);
+    if (!fwd_main.ok || !inv_main.ok)
+        return false;
+    Plan *fwd_tail = &fwd_main, *inv_tail = &inv_main;
+    size_t max_ws = std::max(fwd_main.workspace, inv_main.workspace);
+    if (count_tail != count_main) {
+        fwd_tail = &plan_for(RowsForward, dev, count_tail * H, 1, W, pitch);
+        inv_tail = &plan_for(RowsInverse, dev, count_tail * H, 1, W, pitch);
+        if (!fwd_tail->ok || !inv_tail->ok)
+            return false;
+        max_ws = std::max(max_ws, std::max(fwd_tail->workspace, inv_tail->workspace));
+    }
+    auto ws = max_ws ? at::empty({static_cast<int64_t>(max_ws)},
+                                 x.options().dtype(at::kByte))
+                     : at::Tensor();
+    void *ws_ptr = max_ws ? ws.data_ptr() : nullptr;
+    bind_plan(fwd_main, stream, ws_ptr);
+    bind_plan(inv_main, stream, ws_ptr);
+    if (count_tail != count_main) {
+        bind_plan(*fwd_tail, stream, ws_ptr);
+        bind_plan(*inv_tail, stream, ws_ptr);
+    }
+
+    auto z = at::empty({chunk, H, pitch}, x.options().dtype(at::kComplexFloat));
+    L2TilePlan clamped = l2plan;
+    clamped.window_bytes = std::min(clamped.window_bytes, static_cast<size_t>(z.nbytes()));
+    if (!clamped.use_persist)
+        reset_l2_persistence_dev(dev);
+    L2PersistGuard persist_guard(dev, stream, z.data_ptr(), clamped);
+    const float *source = x.const_data_ptr<float>();
+    float *target = out.data_ptr<float>();
+    for (int64_t first = 0; first < planes; first += chunk) {
+        const int64_t count = std::min(chunk, planes - first);
+        Plan &forward = (count == count_main) ? fwd_main : *fwd_tail;
+        Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
+        execute_bound(forward, source + first * H * W, z.data_ptr(), CUFFT_FORWARD);
+        col_cb(z.data_ptr(), count, first, stream);
+        // C2R overwrites z, this call's own temporary.
+        execute_bound(inverse, z.data_ptr(), target + first * H * W, CUFFT_INVERSE);
+    }
+    return true;
+}
+
+bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
+                                at::Tensor &out, int64_t chunk,
+                                const L2TilePlan &l2plan,
+                                const FixedAliasColumnPass &col_cb) {
+    const bool nearest = !x0.defined();
+    const int dev = x.get_device();
+    const auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t planes = x.size(0) * x.size(1);
+    const int64_t H = x.size(2), W = x.size(3);
+    const int64_t Hs = out.size(2), Ws = out.size(3);
+    const int64_t pitch = converse2d::fixed_filter::pitch(Ws);
+    const int64_t lr_half = W / 2 + 1;
+    const int64_t count_main = std::min(chunk, planes);
+    const int64_t count_tail = (planes - 1) % chunk + 1;
+
+    at::Tensor fy_whole;
+    at::Tensor fy_chunk;
+    if (chunk >= planes) {
+        fy_whole = own_rfft2(x);
+        if (!fy_whole.is_contiguous())
+            fy_whole = fy_whole.contiguous();
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    Plan *fwd_main = nearest ? nullptr
+                             : &plan_for(RowsForward, dev, count_main * Hs, 1, Ws, pitch);
+    auto &inv_main = plan_for(RowsInverse, dev, count_main * Hs, 1, Ws, pitch);
+    if ((fwd_main && !fwd_main->ok) || !inv_main.ok)
+        return false;
+    Plan *r2c_main = nullptr, *r2c_tail = nullptr;
+    if (chunk < planes) {
+        r2c_main = &plan_for(R2C, dev, count_main, H, W, 0);
+        if (!r2c_main->ok)
+            return false;
+        r2c_tail = r2c_main;
+    }
+    Plan *fwd_tail = fwd_main, *inv_tail = &inv_main;
+    size_t max_ws = inv_main.workspace;
+    if (fwd_main)
+        max_ws = std::max(max_ws, fwd_main->workspace);
+    if (r2c_main)
+        max_ws = std::max(max_ws, r2c_main->workspace);
+    if (count_tail != count_main) {
+        if (!nearest)
+            fwd_tail = &plan_for(RowsForward, dev, count_tail * Hs, 1, Ws, pitch);
+        inv_tail = &plan_for(RowsInverse, dev, count_tail * Hs, 1, Ws, pitch);
+        if ((fwd_tail && !fwd_tail->ok) || !inv_tail->ok)
+            return false;
+        max_ws = std::max(max_ws, inv_tail->workspace);
+        if (fwd_tail)
+            max_ws = std::max(max_ws, fwd_tail->workspace);
+        if (chunk < planes) {
+            r2c_tail = &plan_for(R2C, dev, count_tail, H, W, 0);
+            if (!r2c_tail->ok)
+                return false;
+            max_ws = std::max(max_ws, r2c_tail->workspace);
+        }
+    }
+
+    auto ws = max_ws ? at::empty({static_cast<int64_t>(max_ws)},
+                                 x.options().dtype(at::kByte))
+                     : at::Tensor();
+    void *ws_ptr = max_ws ? ws.data_ptr() : nullptr;
+    if (fwd_main)
+        bind_plan(*fwd_main, stream, ws_ptr);
+    bind_plan(inv_main, stream, ws_ptr);
+    if (r2c_main)
+        bind_plan(*r2c_main, stream, ws_ptr);
+    if (count_tail != count_main) {
+        if (fwd_tail)
+            bind_plan(*fwd_tail, stream, ws_ptr);
+        bind_plan(*inv_tail, stream, ws_ptr);
+        if (r2c_tail)
+            bind_plan(*r2c_tail, stream, ws_ptr);
+    }
+
+    if (chunk < planes)
+        fy_chunk = at::empty({chunk, H, lr_half}, x.options().dtype(at::kComplexFloat));
+    auto z = at::empty({chunk, Hs, pitch}, x.options().dtype(at::kComplexFloat));
+    L2TilePlan clamped = l2plan;
+    clamped.window_bytes = std::min(clamped.window_bytes, static_cast<size_t>(z.nbytes()));
+    if (!clamped.use_persist)
+        reset_l2_persistence_dev(dev);
+    L2PersistGuard persist_guard(dev, stream, z.data_ptr(), clamped);
+
+    const float *x_ptr = x.const_data_ptr<float>();
+    const float *source = nearest ? nullptr : x0.const_data_ptr<float>();
+    float *target = out.data_ptr<float>();
+    for (int64_t first = 0; first < planes; first += chunk) {
+        const int64_t count = std::min(chunk, planes - first);
+        Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
+        const void *fy_ptr = nullptr;
+        if (chunk < planes) {
+            Plan &r2c = (count == count_main) ? *r2c_main : *r2c_tail;
+            execute_bound(r2c, x_ptr + first * H * W, fy_chunk.data_ptr(), CUFFT_FORWARD);
+            fy_ptr = fy_chunk.const_data_ptr();
+        } else {
+            fy_ptr = static_cast<const float2 *>(fy_whole.const_data_ptr()) +
+                     first * H * lr_half;
+        }
+        if (!nearest) {
+            Plan &forward = (count == count_main) ? *fwd_main : *fwd_tail;
+            execute_bound(forward, source + first * Hs * Ws, z.data_ptr(), CUFFT_FORWARD);
+        }
+        col_cb(z.data_ptr(), fy_ptr, count, first, stream);
+        execute_bound(inverse, z.data_ptr(), target + first * Hs * Ws, CUFFT_INVERSE);
+    }
+    return true;
 }
 #endif
 } // namespace converse2d::inference

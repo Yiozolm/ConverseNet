@@ -143,9 +143,9 @@ class FixedFilterCUDA(CUDATestCase):
         kind = torch.ops.converse2d._fixed_filter_kind
         for plane in FUSED:
             self.assertEqual(kind(*plane), 1, plane)
-        for plane in COLUMN + ((1024, 2048),):
+        for plane in COLUMN + ((100, 99), (1024, 2048), (2048, 64)):
             self.assertEqual(kind(*plane), 2, plane)
-        for plane in ((100, 99), (50, 50), (128, 1), (132, 132), (2048, 64)):
+        for plane in ((37, 37), (50, 50), (128, 1), (132, 132), (4096, 64)):
             self.assertEqual(kind(*plane), 0, plane)
 
     def test_budgets_over_planes_broadcasts_and_regimes(self):

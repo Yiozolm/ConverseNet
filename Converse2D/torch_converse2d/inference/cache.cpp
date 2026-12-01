@@ -1,6 +1,7 @@
 #include "cache.h"
 #include "cache_state.h"
 #include "fixed_filter.h"
+#include "inference_pipeline.h"
 namespace converse2d::inference_state {
 std::list<CacheEntry> cache;
 std::list<TransferEntry> transfers;
@@ -59,6 +60,8 @@ std::vector<Tensor> end_graph_cache() {
             owned.push_back(entry.twid);
         if (entry.lambda.defined())
             owned.push_back(entry.lambda);
+        if (entry.uz.defined())
+            owned.push_back(entry.uz);
     }
     graph_cache.clear();
     graph_transfers.clear();

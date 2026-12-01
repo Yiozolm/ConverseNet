@@ -11,6 +11,8 @@
 TORCH_LIBRARY(converse2d, m) {
     m.def("forward(Tensor x, Tensor x0, Tensor weight, Tensor bias, int scale, "
           "float eps=1e-5, str variant='v7') -> Tensor");
+    m.def("_nearest_forward(Tensor x, Tensor weight, Tensor bias, int scale, "
+          "float eps=1e-5, str variant='v7') -> Tensor");
     m.def("_nearest_k2_s2(Tensor x, Tensor weight, Tensor bias, float eps=1e-5, "
           "str variant='v7') -> Tensor");
     m.def("_alpha_residual(Tensor alpha, Tensor branch, Tensor residual) -> "
@@ -61,6 +63,7 @@ TORCH_LIBRARY(converse2d, m) {
 }
 TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
     m.impl("forward", TORCH_FN(converse2d_forward));
+    m.impl("_nearest_forward", TORCH_FN(converse2d_nearest_forward));
     m.impl("_nearest_k2_s2", TORCH_FN(converse2d_nearest_k2_s2));
     m.impl("_alpha_residual", TORCH_FN(converse2d::peripheral::alpha_residual));
     m.impl("_alpha_residual_fused",

@@ -17,9 +17,8 @@ using at::Tensor;
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #endif
-Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
-                          int64_t scale, double eps,
-                          const std::string &variant) {
+static void check_problem(const Tensor &x, const Tensor &weight, const Tensor &bias,
+                          int64_t scale, double eps, const std::string &variant) {
     TORCH_CHECK(variant == "v7", "FP32 release supports only variant v7");
     TORCH_CHECK(scale >= 1 && std::isfinite(eps) && eps > 0,
                 "scale >= 1 and finite eps > 0 required");
@@ -28,8 +27,6 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     TORCH_CHECK(H <= INT64_MAX / scale && W <= INT64_MAX / scale,
                 "output size overflow");
     const int64_t Hs = H * scale, Ws = W * scale;
-    TORCH_CHECK(x0.sizes() == at::IntArrayRef({B, C, Hs, Ws}),
-                "x0 must be (B,C,H*scale,W*scale)");
     TORCH_CHECK(weight.dim() == 4 &&
                     (weight.size(0) == 1 || weight.size(0) == B) &&
                     (weight.size(1) == 1 || weight.size(1) == C) &&
@@ -40,11 +37,23 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
                 "bias must be (1,C,1,1)");
     TORCH_CHECK(x.scalar_type() == at::kFloat,
                 "Converse2D requires FP32 tensors");
-    for (const auto &t : {x0, weight, bias}) {
+    for (const auto &t : {weight, bias}) {
         TORCH_CHECK(t.device() == x.device() &&
                         t.scalar_type() == x.scalar_type(),
                     "all tensors must have the same device and dtype");
     }
+}
+
+Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
+                          int64_t scale, double eps,
+                          const std::string &variant) {
+    check_problem(x, weight, bias, scale, eps, variant);
+    auto B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    const int64_t Hs = H * scale, Ws = W * scale;
+    TORCH_CHECK(x0.sizes() == at::IntArrayRef({B, C, Hs, Ws}),
+                "x0 must be (B,C,H*scale,W*scale)");
+    TORCH_CHECK(x0.device() == x.device() && x0.scalar_type() == x.scalar_type(),
+                "all tensors must have the same device and dtype");
 #ifdef CONVERSE2D_WITH_CUDA
     c10::cuda::OptionalCUDAGuard device_guard;
     if (x.is_cuda())
@@ -129,6 +138,34 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     auto out = real_fft ? at::fft_irfft2(fx, at::IntArrayRef({Hs, Ws}))
                         : at::real(at::fft_ifft2(fx));
     return out;
+}
+
+// Explicit nearest-prior API for s in {2, 3} with odd kh in {3, 5, 7}:
+// avoids materializing upsample_nearest2d(x) and its HR row R2C on CUDA.
+Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
+                                  int64_t scale, double eps,
+                                  const std::string &variant) {
+    check_problem(x, weight, bias, scale, eps, variant);
+#ifdef CONVERSE2D_WITH_CUDA
+    const bool differentiable = at::GradMode::is_enabled() &&
+        (x.requires_grad() || weight.requires_grad() || bias.requires_grad());
+    const auto kh = weight.size(2);
+    if (x.is_cuda() && !differentiable && !at::GradMode::is_enabled() &&
+        converse2d::inference::path() == converse2d::inference::Path::Fixed &&
+        x.layout() == c10::kStrided && weight.layout() == c10::kStrided &&
+        bias.layout() == c10::kStrided &&
+        !at::autocast::is_autocast_enabled(at::kCUDA) &&
+        (scale == 2 || scale == 3) && (kh == 3 || kh == 5 || kh == 7)) {
+        c10::cuda::CUDAGuard device_guard(x.device());
+        auto out = converse2d::inference::fixed_filter_alias_nearest(
+            x.resolve_neg().contiguous(), weight, bias, scale, eps);
+        if (out.defined())
+            return out;
+    }
+#endif
+    auto prior = at::upsample_nearest2d(
+        x, at::IntArrayRef({scale * x.size(2), scale * x.size(3)}));
+    return converse2d_forward(x, prior, weight, bias, scale, eps, variant);
 }
 
 // An explicit nearest-prior API: ordinary forward(x, x0, ...) never guesses

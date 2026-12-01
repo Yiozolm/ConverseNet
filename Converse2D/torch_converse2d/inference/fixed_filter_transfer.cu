@@ -198,7 +198,10 @@ __global__ void transfer(const float4 *__restrict__ r, const float4 *__restrict_
 //   twid[u] = exp(-2 pi i u / H).
 __global__ void tap_tables_kernel(const float *__restrict__ weight,
                                   float2 *__restrict__ tab,
-                                  float2 *__restrict__ twid, long long total,
+                                  float2 *__restrict__ twid,
+                                  float2 *__restrict__ uz,
+                                  long long nearest_scale,
+                                  long long total,
                                   long long channels, long long kernel_channels,
                                   long long kh, long long kw, long long H,
                                   long long W, long long half) {
@@ -206,6 +209,14 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
     if (i < H) {
         const Complex t = twiddle(i, H);
         twid[i] = make_float2(rounded(t.re), rounded(t.im));
+    }
+    if (uz && i < half) {
+        Complex sum{{1.f, 0.f}, {0.f, 0.f}};
+        for (long long r = 1; r < nearest_scale; ++r) {
+            const Complex t = twiddle((i * r) % W, W);
+            sum = {add(sum.re, t.re), add(sum.im, t.im)};
+        }
+        uz[i] = make_float2(rounded(sum.re), rounded(sum.im));
     }
     if (i >= total)
         return;
@@ -240,8 +251,9 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
 
 namespace converse2d::inference {
 void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
-                                    at::Tensor &twid, int64_t H, int64_t W,
-                                    int64_t channels) {
+                                    at::Tensor &twid, at::Tensor &uz,
+                                    int64_t H, int64_t W, int64_t channels,
+                                    int64_t nearest_scale) {
     const int64_t kh = weight.size(2), kw = weight.size(3), half = W / 2 + 1;
     TORCH_CHECK(kh == 3 || kh == 5 || kh == 7,
                 "separable tap tables require odd kh in {3, 5, 7}");
@@ -250,8 +262,9 @@ void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
     auto stream = c10::cuda::getCurrentCUDAStream(weight.get_device());
     tap_tables_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
         weight.const_data_ptr<float>(), reinterpret_cast<float2 *>(tab.data_ptr()),
-        reinterpret_cast<float2 *>(twid.data_ptr()), total, channels,
-        weight.size(1), kh, kw, H, W, half);
+        reinterpret_cast<float2 *>(twid.data_ptr()),
+        uz.defined() ? reinterpret_cast<float2 *>(uz.data_ptr()) : nullptr,
+        nearest_scale, total, channels, weight.size(1), kh, kw, H, W, half);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

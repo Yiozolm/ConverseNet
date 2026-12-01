@@ -49,10 +49,10 @@ struct Snapshot {
 // odd kh in {3, 5, 7}) is populated.
 struct TransferEntry {
     // Holding the sources prevents TensorImpl address reuse.
-    Tensor weight, bias, transfer, tab, twid, lambda;
+    Tensor weight, bias, transfer, tab, twid, lambda, uz;
     Snapshot weight_state, bias_state;
     double eps;
-    int64_t h, w, stream;
+    int64_t h, w, stream, nearest_scale;
     bool inference, is_taps;
     size_t bytes;
     uint64_t last_used; // transfer_clock of the latest lookup that used it

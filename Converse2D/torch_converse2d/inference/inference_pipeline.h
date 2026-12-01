@@ -1,14 +1,21 @@
 #pragma once
 #include <ATen/ATen.h>
 #include <cstdint>
+#include <functional>
 #include <string>
 
-// CUDA half-spectrum inference pipeline selection and its own cuFFT plans.
+#ifdef CONVERSE2D_WITH_CUDA
+#include <cuda_runtime.h>
+#endif
+
+// CUDA half-spectrum inference pipeline selection, hardware Roofline / L2
+// persistence helpers, and own cuFFT plans.
 namespace converse2d::inference {
 // CONVERSE2D_INFERENCE_PATH (read at first use; `_set_inference_path`
 // overrides it for diagnosis):
-//   fixed  (default) s=1 with the prior equal to x through the cuFFTDx fixed
-//          filter where a kernel is compiled for the plane, otherwise folded;
+//   fixed  (default) s=1 with the prior equal to x and s in {2,3} alias-coupled
+//          through cuFFTDx kernels / separable-tap fusion where eligible,
+//          otherwise folded;
 //   folded s=1 forms |FB|^2 in its correction kernel, inverts through an own,
 //          probe-admitted C2R plan (no ATen input copy) and, on power-of-two
 //          planes, folds the inverse FFT's 1/N into the correction (exact);
@@ -20,15 +27,65 @@ Path path();
 std::string set_path(const std::string &name); // returns the previous name
 
 #ifdef CONVERSE2D_WITH_CUDA
+// Analytical hardware-parameter Roofline dispatch (no GPU-name hardcoding):
+// L2_per_SM >= 512 KiB/SM separates high-L2/SM GDDR GPUs (e.g. RTX 5060 Ti,
+// RTX 4090) where L2-resident chunking cuts DRAM traffic with full SM wave
+// saturation, from HBM datacenter GPUs (e.g. A100, H100) where whole-tensor
+// 3-pass avoids multi-chunk wave starvation.
+constexpr int64_t kHighL2PerSmThreshold = 512ll << 10;
+
+struct HardwareProfile {
+    int max_smem = 0;
+    int l2_bytes = 0;
+    int sm_count = 1;
+    int max_threads_per_sm = 0;
+    int win_max = 0;
+    int persist_max = 0;
+    int64_t l2_per_sm = 0;
+};
+
+struct L2TilePlan {
+    int64_t chunk = 1;
+    bool use_persist = false;
+    size_t window_bytes = 0;
+};
+
+HardwareProfile query_hardware(int dev);
+
+// Wave-aware L2-resident chunking: bypasses chunking if the whole working set
+// fits in 0.80 * M_L2; otherwise searches chunk sizes <= 0.55 * M_L2 to minimize
+// total SM waves across full + tail chunks.
+L2TilePlan plan_l2_tiling(int dev, int64_t planes, int64_t plane_bytes,
+                          int64_t persist_plane_bytes = 0,
+                          int64_t groups_per_plane = 0);
+
+// Release persisting L2 set-aside so non-persisting kernels are never slowed.
+void reset_l2_persistence();
+void reset_l2_persistence_dev(int dev);
+
+struct L2PersistGuard {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+    L2PersistGuard(int dev, cudaStream_t s, void *ptr, const L2TilePlan &plan);
+    ~L2PersistGuard();
+    L2PersistGuard(const L2PersistGuard &) = delete;
+    L2PersistGuard &operator=(const L2PersistGuard &) = delete;
+};
+
+// Own 2D R2C forward FFT (falls back to ATen rfft2 if plan unavailable).
+at::Tensor own_rfft2(const at::Tensor &x);
+
 // Unnormalized irfft2 of this call's own contiguous complex64 half spectrum
 // (B, C, h, w/2+1), consumed in place. An own plan is used only if a random
 // probe reproduced ATen's irfft2(norm="forward") bit for bit on this device
 // and shape; otherwise (or during capture without a cached plan) ATen runs.
 at::Tensor irfft2_unnormalized(at::Tensor z, int64_t h, int64_t w);
 
+// Direct unprobed unnormalized 2D C2R inverse FFT (used by non-bitwise paths).
+at::Tensor direct_irfft2_unscaled(at::Tensor z, int64_t w);
+
 // Batched 1D row transforms of the fixed filter's three-pass path between
 // dense real rows of length w and half-spectrum rows with a pitch (complex).
-// rows_ready creates both plans (never during stream capture).
 bool rows_ready(int device, int64_t rows, int64_t w, int64_t pitch);
 void rows_forward(const at::Tensor &x, at::Tensor &z, int64_t w, int64_t pitch);
 void rows_inverse(at::Tensor &z, at::Tensor &out, int64_t w, int64_t pitch);
@@ -36,5 +93,23 @@ void rows_forward_ptr(const float *x, void *z, int device, int64_t rows,
                       int64_t w, int64_t pitch, const at::Tensor &like);
 void rows_inverse_ptr(void *z, float *out, int device, int64_t rows, int64_t w,
                       int64_t pitch, const at::Tensor &like);
+
+// Chunked three-pass s=1 and s in {2,3} inference runners: pre-bind main/tail
+// cuFFT plans and a single shared workspace outside the chunk loop, and pin
+// the intermediate HR spectrum `z` in L2 via L2PersistGuard.
+using FixedColumnPass = std::function<void(void *z, int64_t count, int64_t first,
+                                           cudaStream_t stream)>;
+using FixedAliasColumnPass = std::function<void(void *z, const void *fy,
+                                                int64_t count, int64_t first,
+                                                cudaStream_t stream)>;
+
+bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
+                             int64_t chunk, const L2TilePlan &l2plan,
+                             const FixedColumnPass &col_cb);
+
+bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
+                                at::Tensor &out, int64_t chunk,
+                                const L2TilePlan &l2plan,
+                                const FixedAliasColumnPass &col_cb);
 #endif
 } // namespace converse2d::inference

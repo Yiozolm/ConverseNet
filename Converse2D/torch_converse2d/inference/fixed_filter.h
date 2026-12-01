@@ -3,18 +3,19 @@
 #include <cstdint>
 
 // cuFFTDx inference acceleration for s=1 (fixed filter) and s in {2, 3}
-// (alias-coupled three-pass column fusion):
+// (alias-coupled three-pass column fusion and separable-tap spectral fallback):
 //   - s=1 with prior == x: out = irfft2(rfft2(x) * G),
 //       G = (lambda + conj FB) / (|FB|^2 + lambda) / (H W).
 //     Odd kh in {3, 5, 7} evaluate G on chip from separable tap tables (zero
-//     G^T DRAM stream, two-component FP32 table build, 90-degree twid symmetry);
+//     G^T DRAM stream, two-component FP32 table build, 90/180-deg twid symmetry);
 //     other small kernels (kh * kw <= 64) use cached G^T in two-component FP32.
 //   - s in {2, 3} with odd kh in {3, 5, 7}: alias-coupled three-pass cuFFTDx
-//     column fusion with on-chip separable taps, reducing HR DRAM traffic from
-//     6-7 passes to 3 passes.
-//   - Hardware-parameter Roofline dispatch (M_SMEM, M_L2, SMs -> L2_per_SM)
-//     selects single-pass SMEM fusion vs three-pass and enables L2-resident
-//     tiling with safe persistence cleanup on high-L2/SM GPUs.
+//     column fusion with on-chip separable taps (explicit x0 or implicit
+//     nearest prior via uz factor), or 1-pass separable-tap spectral fusion for
+//     heights outside cuFFTDx dispatch.
+//   - Hardware-parameter Roofline dispatch (M_SMEM, M_L2, SMs, max_threads_per_sm)
+//     selects single-pass SMEM fusion vs three-pass and enables wave-aware
+//     L2-resident tiling with safe persistence cleanup on high-L2/SM GPUs.
 // Not bit-identical to the legacy path; admitted by the release FP64 budgets.
 namespace converse2d::inference {
 #ifdef CONVERSE2D_WITH_CUDA
@@ -24,11 +25,19 @@ namespace converse2d::inference {
 at::Tensor fixed_filter(const at::Tensor &x, const at::Tensor &weight,
                         const at::Tensor &bias, double eps);
 
-// s in {2, 3} alias-coupled three-pass cuFFTDx inference. Returns an undefined
-// tensor (caller keeps the bitwise folded s>1 path) unless eligible.
+// s in {2, 3} alias-coupled inference with explicit prior x0. Returns an
+// undefined tensor (caller keeps the bitwise folded s>1 path) unless eligible.
 at::Tensor fixed_filter_alias(const at::Tensor &x, const at::Tensor &x0,
                               const at::Tensor &weight, const at::Tensor &bias,
                               int64_t scale, double eps);
+
+// s in {2, 3} alias-coupled inference with implicit nearest-neighbor prior
+// (no HR x0 materialization or HR row R2C). Returns an undefined tensor if
+// ineligible.
+at::Tensor fixed_filter_alias_nearest(const at::Tensor &x,
+                                      const at::Tensor &weight,
+                                      const at::Tensor &bias, int64_t scale,
+                                      double eps);
 
 // 0: no kernel, 1: fused single pass, 2: row cuFFT + cuFFTDx column pass.
 int64_t fixed_filter_kind(int64_t h, int64_t w);
@@ -38,11 +47,8 @@ void launch_fixed_filter_transfer(const at::Tensor &weight,
                                   const at::Tensor &lambda, at::Tensor &gt,
                                   int64_t H, int64_t W);
 void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
-                                    at::Tensor &twid, int64_t H, int64_t W,
-                                    int64_t channels);
-
-// Release any persisting L2 cache set-aside acquired by L2-resident tiling so
-// non-persisting paths are never slowed down.
-void reset_l2_persistence();
+                                    at::Tensor &twid, at::Tensor &uz,
+                                    int64_t H, int64_t W, int64_t channels,
+                                    int64_t nearest_scale = 1);
 #endif
 } // namespace converse2d::inference
