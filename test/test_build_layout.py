@@ -36,11 +36,11 @@ class BuildLayout(unittest.TestCase):
                 shutil.copyfile(ROOT/'Converse2D'/name,root/'Converse2D'/name)
             copied = config_at(root)
             before = copied.source_hashes()
-            header = copied.PACKAGE/'inference/detail/math.cuh'
+            header = copied.PACKAGE/'core/fp32_math.cuh'
             header.write_text(header.read_text()+'\n// dependency probe\n')
             after = copied.source_hashes()
             self.assertNotEqual(before, after)
-            self.assertEqual([p for p in before if before[p] != after[p]], ['inference/detail/math.cuh'])
+            self.assertEqual([p for p in before if before[p] != after[p]], ['core/fp32_math.cuh'])
 
     def test_fixed_filter_sm_picks_lowest_arch_in_multi_arch_list(self):
         config = config_at(ROOT)

@@ -1,0 +1,83 @@
+#pragma once
+#include <ATen/ATen.h>
+#include <cstdint>
+#include <list>
+#include <mutex>
+#include <vector>
+
+void clear_fb_cache();
+bool supports_cuda_graphs();
+void begin_graph_cache();
+std::vector<at::Tensor> end_graph_cache();
+
+namespace converse2d::cache {
+using at::Tensor;
+
+struct CacheEntry {
+    // Holding the source prevents TensorImpl address reuse by a new weight.
+    Tensor source, fb, invw;
+    const void *data;
+    uint32_t version;
+    int64_t h, w, scale, stream;
+    bool real_fft, inference;
+    size_t bytes;
+    // Value snapshots: source aliases the caller's TensorImpl, so reading its
+    // current metadata cannot detect a layout replacement through .data.
+    std::vector<int64_t> sizes, strides;
+    int64_t storage_offset;
+    bool negative, conjugate;
+};
+
+// Value snapshot of a cached source tensor: identity alone cannot detect
+// in-place updates, .data replacement or lazy neg/conj flips.
+struct Snapshot {
+    const void *data;
+    uint32_t version;
+    std::vector<int64_t> sizes, strides;
+    int64_t storage_offset;
+    bool negative, conjugate;
+    explicit Snapshot(const Tensor &t)
+        : data(t.const_data_ptr()), version(t._version()),
+          sizes(t.sizes().vec()), strides(t.strides().vec()),
+          storage_offset(t.storage_offset()), negative(t.is_neg()),
+          conjugate(t.is_conj()) {}
+    bool matches(const Tensor &t) const {
+        return data == t.const_data_ptr() && version == t._version() &&
+               t.sizes() == at::IntArrayRef(sizes) &&
+               t.strides() == at::IntArrayRef(strides) &&
+               storage_offset == t.storage_offset() &&
+               negative == t.is_neg() && conjugate == t.is_conj();
+    }
+};
+
+// Fixed-filter cached representations (fixed_filter.cpp), keyed on weight and
+// bias; they share the mutex and graph scope of the spectra but have their
+// own budget and admission (fixed_filter.cpp). Either `transfer` (G^T for
+// general small kernels) or separable tap tables (`tab`, `twid`, `lambda` for
+// odd kh in {3, 5, 7}) is populated.
+struct TransferEntry {
+    // Holding the sources prevents TensorImpl address reuse.
+    Tensor weight, bias, transfer, tab, twid, lambda, uz;
+    Snapshot weight_state, bias_state;
+    double eps;
+    int64_t h, w, stream, nearest_scale;
+    bool inference, is_taps;
+    size_t bytes;
+    uint64_t last_used; // transfer_clock of the latest lookup that used it
+};
+
+extern std::list<CacheEntry> cache;
+extern std::list<TransferEntry> transfers;
+extern std::mutex cache_mutex;
+extern size_t cache_bytes, transfer_bytes;
+extern uint64_t transfer_clock; // eager fixed-filter lookups
+extern thread_local bool graph_cache_active;
+extern thread_local std::list<CacheEntry> graph_cache;
+extern thread_local std::list<TransferEntry> graph_transfers;
+constexpr size_t CACHE_BYTES_LIMIT = 256 * 1024 * 1024;
+constexpr size_t CACHE_ENTRIES_LIMIT = 64;
+constexpr size_t TRANSFER_BYTES_LIMIT = 256 * 1024 * 1024;
+constexpr size_t TRANSFER_ENTRIES_LIMIT = 64;
+// An eager transfer entry used within this many lookups is never evicted.
+constexpr uint64_t TRANSFER_IDLE_LOOKUPS = 256;
+} // namespace converse2d::cache
