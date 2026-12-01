@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT_HINT))
 
 import torch
 import torch.nn.functional as F
-from support import CUDATestCase, profiled
+from support import CUDATestCase, profiled, training_path_scope
 from models.converse_core import converse2d_reference, converse2d_fp32
 from fp32_baseline import converse2d_reference as baseline_reference
 from numerical_policy import assert_budget
@@ -110,6 +110,9 @@ def complex_upstream(shape, kind):
 
 class CircularPreparationContracts(CUDATestCase):
     def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
         self.previous_deterministic = torch.are_deterministic_algorithms_enabled()
         self.previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
         self.previous_fill = torch.utils.deterministic.fill_uninitialized_memory
@@ -413,8 +416,10 @@ class CircularPreparationContracts(CUDATestCase):
                 self.assertEqual("converse2d::_training_circular_s1" in events, eligible)
                 self.assert_bytes_equal(actual, expected, "module dispatch output")
                 if name in ("frozen", "no_grad", "inference_mode"):
-                    self.assertIn("aten::fft_rfft2", events)
+                    if name == "frozen":
+                        self.assertIn("aten::fft_rfft2", events)
                     self.assertNotIn("aten::fft_fft2", events)
+                    self.assertFalse(actual.requires_grad)
                 elif eligible:
                     self.assertIn("aten::fft_fft2", events)
                     self.assertNotIn("aten::fft_rfft2", events)

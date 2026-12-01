@@ -3,13 +3,18 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, fixture, leaves, check_operator_results
+from support import CUDATestCase, fixture, leaves, check_operator_results, training_path_scope
 from models.converse_core import converse2d_reference
 from fp32_baseline import converse2d_reference as baseline_reference
 from numerical_policy import assert_budget
 
 
 class PSFPreparationCUDA(CUDATestCase):
+    def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
     def test_kernel_layouts_and_padding_boundaries_meet_budget(self):
         cases = ((1, 1, 1, 1, 1), (1, 3, 5, 3, 5), (1, 3, 6, 3, 2),
                  (1, 4, 5, 2, 5), (2, 2, 3, 4, 6), (3, 3, 4, 2, 3), (4, 2, 3, 3, 4))
@@ -92,10 +97,26 @@ class PSFPreparationCUDA(CUDATestCase):
         raw, up = fixture(1)
         data = leaves(raw, "cuda")
         gradient = up.cuda()
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
-            for _ in range(2):
-                output = torch.ops.converse2d.forward(*data, 1)
-                torch.autograd.grad(output, data, gradient)
+        with training_path_scope("half"):
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as half_trace:
+                for _ in range(2):
+                    output_half = torch.ops.converse2d.forward(*data, 1)
+                    torch.autograd.grad(output_half, data, gradient)
+            half_counts = {event.key: event.count for event in half_trace.key_averages()}
+            self.assertNotIn("aten::fft_fft2", half_counts)
+            self.assertNotIn("aten::constant_pad_nd", half_counts)
+            self.assertNotIn("aten::roll", half_counts)
+            before = output_half.detach().clone()
+            with torch.no_grad():
+                data[2].add_(.02)
+            self.assertFalse(torch.equal(torch.ops.converse2d.forward(*data, 1), before))
+
+        data = leaves(raw, "cuda")
+        with training_path_scope("full"):
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+                for _ in range(2):
+                    output = torch.ops.converse2d.forward(*data, 1)
+                    torch.autograd.grad(output, data, gradient)
         counts = {event.key: event.count for event in trace.key_averages()}
         self.assertEqual(counts.get("aten::fft_fft2"), 6, "kernel/input/prior FFT every call")
         self.assertNotIn("aten::constant_pad_nd", counts)

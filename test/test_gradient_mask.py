@@ -3,11 +3,16 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, fixture, leaves, check_operator_results
+from support import CUDATestCase, compare_spatial, fixture, leaves, check_operator_results, training_path_scope
 from models.converse_core import converse2d_reference
 
 
 class GradientMaskCUDA(CUDATestCase):
+    def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
     def test_all_nonempty_gradient_subsets_and_kernel_broadcasts(self):
         for scale in (1, 2, 3):
             for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):

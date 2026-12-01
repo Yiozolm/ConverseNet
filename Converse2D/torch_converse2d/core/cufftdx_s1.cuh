@@ -309,8 +309,11 @@ __device__ __forceinline__ void apply_taps_column(C *reg, const float2 *ctab,
         ctab_local[k] = ctab[k];
     auto apply_one = [&](unsigned idx, float2 tw) {
         const float2 fb = eval_taps<KH>(ctab_local, tw);
-        const float r = __fdividef(inv_hw, fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, lam)));
-        reg[idx] = cmul(reg[idx], C{(lam + fb.x) * r, -fb.y * r});
+        const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
+        const float inv_den = __fdiv_rn(1.0f, power + lam);
+        const float gr = fmaf(fb.x - power, inv_den, 1.0f) * inv_hw;
+        const float gi = (-fb.y * inv_den) * inv_hw;
+        reg[idx] = cmul(reg[idx], C{gr, gi});
     };
     if constexpr (EPT % 4 == 0 && H % 4 == 0) {
         constexpr unsigned Q = EPT / 4;

@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, leaves, check_operator_results
+from support import CUDATestCase, compare_spatial, leaves, check_operator_results, training_path_scope
 from models.converse_core import converse2d_reference
 from fp32_baseline import converse2d_reference as baseline_reference
 from numerical_policy import assert_budget
@@ -28,6 +28,11 @@ def fixture(batch, *, channels=3, height=5, width=7, kb=1, kc=None, weak=None):
 
 
 class BatchReduceCUDA(CUDATestCase):
+    def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
     def test_all_independent_masks_and_shared_masks_meet_fp64_budget(self):
         for batch in (2, 4):
             raw, upstream = fixture(batch)

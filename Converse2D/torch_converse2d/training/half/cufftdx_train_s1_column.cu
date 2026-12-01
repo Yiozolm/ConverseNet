@@ -358,7 +358,7 @@ Result visit_height(int64_t H, Result fallback, Visitor visit) {
     case 33: return visit(Shape<33, 33, 32>{});
     case 48: return visit(Shape<48, 6, 16>{});
     case 64: return visit(Shape<64, 8, 16>{});
-    case 96: return visit(Shape<96, 24, 16>{});
+    case 96: return visit(Shape<96, 6, 8>{});
     case 100: return visit(Shape<100, 10, 8>{});
     case 128: return visit(Shape<128, 8, 8>{});
     case 132: return visit(Shape<132, 12, 8>{});

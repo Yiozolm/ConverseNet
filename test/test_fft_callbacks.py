@@ -12,7 +12,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from support import CUDATestCase, compare_spatial
+from support import CUDATestCase, compare_spatial, training_path_scope
 from fp32_baseline import converse2d_reference as baseline_reference
 from models.converse_core import converse2d_reference
 from numerical_policy import assert_budget
@@ -56,6 +56,11 @@ def run(fn, raw, upstream, dtype, *args):
 
 
 class FFTCallbacksCUDA(CUDATestCase):
+    def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
     def test_callback_transforms_are_selected_only_at_and_above_side_16(self):
         # Admission is per GPU: on the A100 only one of the three 64x64 sites passes the
         # bit-identity probe, so only "some callback at >= 16" is device independent.

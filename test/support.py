@@ -58,6 +58,45 @@ def has_full_solve(output):
     return False
 
 
+HALF_TRAINING_NODES = (
+    "ZSplitS1Train",
+    "ColumnS1Train",
+    "TapsS1SharedTrain",
+    "AliasNearestTrain",
+    "AliasIndepTrain",
+    "SpatialSelfOrNearestTrain",
+    "SpatialIndepTrain",
+    "HalfSolve",
+)
+
+
+def has_half_training_node(output):
+    pending = [output.grad_fn] if output.grad_fn is not None else []
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        name = node.name()
+        if any(token in name for token in HALF_TRAINING_NODES):
+            return True
+        pending.extend(parent for parent, _ in node.next_functions if parent is not None)
+    return False
+
+
+class training_path_scope:
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        self.previous = torch.ops.converse2d._set_training_path(self.name)
+        return self
+
+    def __exit__(self, *exc):
+        torch.ops.converse2d._set_training_path(self.previous)
+
+
 def profiled(call):
     """Inspect CPU dispatcher events for routing, never performance timing."""
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:

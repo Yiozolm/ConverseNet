@@ -2,11 +2,12 @@
 import os
 import unittest
 import torch
-from support import CUDATestCase, fixture, leaves, profiled
+from support import CUDATestCase, fixture, leaves, profiled, training_path_scope
 from models.converse_core import converse2d_reference, converse2d_fp32
 from fp32_baseline import converse2d_fp32 as baseline_fp32
 from numerical_cases import numerical_cases, evaluate
-from numerical_policy import comparison, denominator_statistics, write_report
+from numerical_policy import (SEEDED_MIN_SEEDS, comparison, denominator_statistics,
+                              seeded_comparison, write_report)
 
 
 def check_numerical_matrix(test, candidate, device, level):
@@ -83,8 +84,46 @@ class PortableFP32(unittest.TestCase):
 
 class ReleaseContracts(CUDATestCase):
     def test_independent_fp64_error_noninferiority(self):
-        check_numerical_matrix(self, torch.ops.converse2d.forward, 'cuda',
-                               os.environ.get('CONVERSE2D_NUMERICAL_LEVEL', 'full'))
+        with training_path_scope('full'):
+            check_numerical_matrix(self, torch.ops.converse2d.forward, 'cuda',
+                                   os.environ.get('CONVERSE2D_NUMERICAL_LEVEL', 'full'))
+
+    def test_default_half_training_seeded_fp64_noninferiority(self):
+        self.assertEqual(torch.ops.converse2d._training_path(), 'half')
+        for scale in (1, 2, 3, 4):
+            for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
+                for weak in (None, 1e-6):
+                    regime = 'weak' if weak is not None else 'normal'
+                    eps = 1e-8 if weak is not None else 1e-5
+                    per_tensor = {k: [] for k in ('output', 'dx', 'dprior', 'dweight', 'dbias')}
+                    for seed in range(SEEDED_MIN_SEEDS):
+                        g = torch.Generator(device='cpu').manual_seed(81000 + seed * 97 + scale * 13 + kb * 5 + kc)
+                        raw = [torch.randn(2, 3, 5, 7, generator=g),
+                               torch.randn(2, 3, 5 * scale, 7 * scale, generator=g),
+                               torch.rand(kb, kc, 3, 3, generator=g) / 9,
+                               torch.randn(1, 3, 1, 1, generator=g)]
+                        up = torch.randn(raw[1].shape, generator=g)
+                        if weak is not None:
+                            raw[0].mul_(1e-5)
+                            raw[1].mul_(1e-5)
+                            raw[2].mul_(weak)
+                            raw[3].fill_(-40)
+                            up.mul_(1e-5)
+
+                        def run_eval(fn, dtype):
+                            vals = leaves([v.to(dtype) for v in raw], 'cuda')
+                            out = fn(*vals, scale, eps)
+                            return (out, *torch.autograd.grad(out, vals, up.to(device='cuda', dtype=dtype)))
+
+                        actual = run_eval(torch.ops.converse2d.forward, torch.float32)
+                        base = run_eval(baseline_fp32, torch.float32)
+                        high = run_eval(converse2d_reference, torch.float64)
+                        for label, a, b, r in zip(per_tensor, actual, base, high):
+                            per_tensor[label].append(comparison(a, b, r, regime=regime))
+                    for label, rows in per_tensor.items():
+                        with self.subTest(scale=scale, kb=kb, kc=kc, regime=regime, tensor=label):
+                            verdict = seeded_comparison(rows, regime=regime)
+                            self.assertTrue(verdict['passed'], verdict)
 
     def test_higher_order_matches_python_fp32(self):
         for s in (1, 2, 3):

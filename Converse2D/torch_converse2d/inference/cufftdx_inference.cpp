@@ -285,7 +285,7 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const int64_t alias_need = ff::alias_smem(Hs, Ws, scale, nearest);
     if (alias_need <= 0 ||
         (hw.max_smem > 0 && alias_need > static_cast<int64_t>(hw.max_smem)))
-        return spectral_fallback();
+        return nearest ? spectral_fallback() : Tensor();
 
     const int64_t planes = B * C, pitch = ff::pitch(Ws);
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=

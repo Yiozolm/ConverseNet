@@ -6,12 +6,18 @@ FP64 reference checks and higher-order comparisons live in test_fp32_release.py.
 Run from the checkout with ``python -m unittest discover -s test
 -p test_full_spectrum_default.py -v``. CPU-only builds skip all CUDA cases.
 """
+import os
 import unittest
+from unittest.mock import patch
 import torch
+import torch.nn.functional as F
 
-from support import (ExtensionTestCase, CUDATestCase, fixture, leaves,
-                     has_full_solve, profiled, compare_spatial, check_operator_results)
+from support import (ExtensionTestCase, CUDATestCase, capture, fixture, leaves,
+                     has_full_solve, has_half_training_node, training_path_scope,
+                     profiled, compare_spatial, check_operator_results)
 from models.converse_core import converse2d_reference
+from fp32_baseline import converse2d_reference as baseline_reference
+from numerical_policy import SEEDED_MIN_SEEDS, comparison, seeded_comparison
 
 
 class PublicModule(torch.nn.Module):
@@ -37,7 +43,27 @@ class DefaultFullSpectrumCPU(ExtensionTestCase):
         for actual, expected in zip((output, *gradients), (reference, *reference_gradients)):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+class TrainingPathCPU(ExtensionTestCase):
+    def test_training_path_default_round_trip_and_validation(self):
+        self.assertEqual(torch.ops.converse2d._training_path(), "half")
+        previous = torch.ops.converse2d._set_training_path("half_h1")
+        try:
+            self.assertEqual(previous, "half")
+            self.assertEqual(torch.ops.converse2d._training_path(), "half_h1")
+            self.assertEqual(torch.ops.converse2d._set_training_path("full"), "half_h1")
+            self.assertEqual(torch.ops.converse2d._training_path(), "full")
+            with self.assertRaisesRegex(RuntimeError, "training path"):
+                torch.ops.converse2d._set_training_path("invalid")
+        finally:
+            torch.ops.converse2d._set_training_path(previous)
+
+
 class DefaultFullSpectrumCUDA(CUDATestCase):
+    def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
     def check_python_budget(self, scale, *, shared=False, strided=False, kb=1, kc=3, weak=None):
         raw, upstream = fixture(scale, kb=kb, kc=kc, weak=weak)
         eps = 1e-8 if weak is not None else 1e-5
@@ -284,6 +310,149 @@ class DefaultFullSpectrumCUDA(CUDATestCase):
                 self.assertTrue(has_full_solve(actual))
                 self.assertEqual(actual.stride(), expected.stride())
                 check_operator_results(self, (actual, *actual_grads), data, upstream, scale)
+
+
+class DefaultHalfSpectrumCUDA(CUDATestCase):
+    def test_default_grad_enabled_uses_half_spectrum_training(self):
+        self.assertEqual(torch.ops.converse2d._training_path(), "half")
+        raw, _ = fixture(2)
+        for index in range(4):
+            with self.subTest(trainable_argument=index):
+                data = leaves(raw, "cuda", needs=tuple(i == index for i in range(4)))
+                output, events = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
+                self.assertTrue(output.requires_grad)
+                self.assertTrue(has_half_training_node(output))
+                self.assertFalse(has_full_solve(output))
+                self.assertNotIn("aten::fft_fft2", events)
+                self.assertNotIn("aten::fft_ifft2", events)
+
+        data = leaves(raw, "cuda")
+        model = PublicModule().eval()
+        eval_out = model(*data)
+        self.assertTrue(has_half_training_node(eval_out))
+        self.assertFalse(has_full_solve(eval_out))
+        model.train()
+        for mode in (torch.no_grad, torch.inference_mode):
+            with self.subTest(mode=mode.__name__), mode():
+                output = model(*data)
+                self.assertFalse(output.requires_grad)
+                self.assertFalse(has_half_training_node(output))
+
+    def _check_seeded_spatial(self, scale, *, kb=1, kc=3, shared=False,
+                              strided=False, transpose=False, weak=None,
+                              height=16, width=20):
+        regime = "weak" if weak is not None else "normal"
+        eps = 1e-8 if weak is not None else 1e-5
+        n_out = 4 if shared else 5
+        rows = [[] for _ in range(n_out)]
+        for seed in range(SEEDED_MIN_SEEDS):
+            g = torch.Generator(device="cpu").manual_seed(91000 + seed * 89 + scale * 17 + kb * 7 + kc)
+            raw = [torch.randn(2, 3, height, width, generator=g),
+                   torch.randn(2, 3, height * scale, width * scale, generator=g),
+                   torch.rand(kb, kc, 3, 3, generator=g) / 9,
+                   torch.randn(1, 3, 1, 1, generator=g)]
+            up = torch.randn(raw[1].shape, generator=g)
+            if weak is not None:
+                raw[0].mul_(1e-5)
+                raw[1].mul_(1e-5)
+                raw[2].mul_(weak)
+                raw[3].fill_(-40)
+                up.mul_(1e-5)
+            kw = dict(scale=scale, shared=shared, strided=strided, transpose=transpose, eps=eps)
+            actual = capture(torch.ops.converse2d.forward, raw, up, **kw)
+            expected = capture(baseline_reference, raw, up, **kw)
+            high = capture(converse2d_reference, raw, up, dtype=torch.float64, **kw)
+            if seed == 0:
+                self.assertTrue(has_half_training_node(actual[0]))
+                self.assertFalse(has_full_solve(actual[0]))
+            for idx, (a, b, r) in enumerate(zip(actual, expected, high)):
+                rows[idx].append(comparison(a, b, r, regime=regime))
+        for idx, tensor_rows in enumerate(rows):
+            verdict = seeded_comparison(tensor_rows, regime=regime)
+            self.assertTrue(verdict["passed"], f"output/VJP {idx}: {verdict}")
+
+    def test_half_and_half_h1_meet_fp64_budgets_across_scales_and_layouts(self):
+        for path_name in ("half", "half_h1"):
+            with training_path_scope(path_name):
+                for scale in (1, 2, 3, 4):
+                    for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
+                        with self.subTest(path=path_name, scale=scale, kb=kb, kc=kc):
+                            self._check_seeded_spatial(scale, kb=kb, kc=kc)
+                for scale in (1, 2, 3):
+                    with self.subTest(path=path_name, scale=scale, layout="strided"):
+                        self._check_seeded_spatial(scale, strided=True)
+                    with self.subTest(path=path_name, scale=scale, layout="transpose"):
+                        self._check_seeded_spatial(scale, transpose=True)
+                    with self.subTest(path=path_name, scale=scale, regime="weak"):
+                        self._check_seeded_spatial(scale, weak=1e-6)
+                with self.subTest(path=path_name, scale=1, shared=True):
+                    self._check_seeded_spatial(1, shared=True, height=32, width=40)
+
+    def test_alias_column_threshold_is_decoupled_from_inference_path(self):
+        prev_inf = torch.ops.converse2d._set_inference_path("fixed")
+        try:
+            for inf_name in ("fixed", "folded", "legacy"):
+                torch.ops.converse2d._set_inference_path(inf_name)
+                xs = torch.randn(1, 2, 48, 48, device="cuda", requires_grad=True)
+                ps = torch.randn(1, 2, 96, 96, device="cuda", requires_grad=True)
+                xl = torch.randn(1, 2, 128, 128, device="cuda", requires_grad=True)
+                pl = torch.randn(1, 2, 256, 256, device="cuda", requires_grad=True)
+                w = (0.05 * torch.randn(1, 2, 3, 3, device="cuda")).requires_grad_(True)
+                b = torch.zeros(1, 2, 1, 1, device="cuda", requires_grad=True)
+                with self.subTest(inference_path=inf_name):
+                    out_ns = torch.ops.converse2d._nearest_forward(xs, w, b, 2, 1e-5, "v7")
+                    out_is = torch.ops.converse2d.forward(xs, ps, w, b, 2, 1e-5, "v7")
+                    self.assertIn("SpatialSelfOrNearestTrain", out_ns.grad_fn.name())
+                    self.assertIn("SpatialIndepTrain", out_is.grad_fn.name())
+                    if torch.ops.converse2d._fixed_filter_kind(100, 100):
+                        out_nl = torch.ops.converse2d._nearest_forward(xl, w, b, 2, 1e-5, "v7")
+                        out_il = torch.ops.converse2d.forward(xl, pl, w, b, 2, 1e-5, "v7")
+                        self.assertIn("AliasNearestTrain", out_nl.grad_fn.name())
+                        self.assertIn("AliasIndepTrain", out_il.grad_fn.name())
+                        with patch.dict(os.environ, {"CONVERSE2D_ALIAS_COLUMN_TRAIN": "1"}):
+                            forced = torch.ops.converse2d._nearest_forward(xs, w, b, 2, 1e-5, "v7")
+                            self.assertIn("AliasNearestTrain", forced.grad_fn.name())
+                        with patch.dict(os.environ, {"CONVERSE2D_ALIAS_COLUMN_TRAIN": "0"}):
+                            disabled = torch.ops.converse2d._nearest_forward(xl, w, b, 2, 1e-5, "v7")
+                            self.assertIn("SpatialSelfOrNearestTrain", disabled.grad_fn.name())
+        finally:
+            torch.ops.converse2d._set_inference_path(prev_inf)
+
+    def test_module_padded_s1_and_nearest_dispatch_under_default_half(self):
+        from models.util_converse import Converse2D
+        for mode in ("circular", "replicate", "reflect", "constant"):
+            with self.subTest(padding_mode=mode), patch.dict(os.environ, {"CONVERSE2D_BACKEND": ""}):
+                rows = [[] for _ in range(4)]
+                for seed in range(SEEDED_MIN_SEEDS):
+                    g = torch.Generator().manual_seed(98801 + seed * 53)
+                    torch.manual_seed(98901 + seed * 53)
+                    x_raw = torch.randn(2, 3, 16, 20, generator=g)
+                    layer = Converse2D(3, 3, 3, scale=1, padding=2, padding_mode=mode, backend="cuda").cuda()
+                    x = x_raw.cuda().requires_grad_(True)
+                    actual, events = profiled(lambda: layer(x))
+                    if seed == 0:
+                        expected_op = ("converse2d::_training_circular_s1"
+                                       if mode == "circular" else "converse2d::_training_padded_s1")
+                        self.assertIn(expected_op, events)
+                        self.assertNotIn("aten::fft_fft2", events)
+                    up = torch.randn(actual.shape, generator=g).cuda()
+                    grads = torch.autograd.grad(actual, (x, layer.weight, layer.bias), up)
+
+                    def run_ref(solver, dtype):
+                        xr = x_raw.to(device="cuda", dtype=dtype).requires_grad_(True)
+                        wr = layer.weight.detach().to(dtype).requires_grad_(True)
+                        br = layer.bias.detach().to(dtype).requires_grad_(True)
+                        xp = F.pad(xr, (2, 2, 2, 2), mode=mode, value=0)
+                        out = solver(xp, xp, wr, br, 1, float(layer.eps))[..., 2:-2, 2:-2]
+                        return (out, *torch.autograd.grad(out, (xr, wr, br), up.to(dtype)))
+
+                    expected = run_ref(baseline_reference, torch.float32)
+                    high = run_ref(converse2d_reference, torch.float64)
+                    for idx, (a, b, r) in enumerate(zip((actual, *grads), expected, high)):
+                        rows[idx].append(comparison(a, b, r))
+                for idx, tensor_rows in enumerate(rows):
+                    verdict = seeded_comparison(tensor_rows)
+                    self.assertTrue(verdict["passed"], f"padded({mode}) output/VJP {idx}: {verdict}")
 
 
 if __name__ == '__main__':

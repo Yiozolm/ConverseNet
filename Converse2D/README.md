@@ -4,27 +4,41 @@ Production inputs, weights, regularization parameters and outputs are `torch.flo
 FFT spectra are `complex64`. Other tensor dtypes and historical v2–v6 variants
 are rejected; `variant="v7"` remains for checkpoint/configuration compatibility.
 
-With gradients enabled and at least one differentiable input, CUDA uses the
-full-spectrum fused first-order solver. Kernel pad/roll/FFT, input FFT,
-regularization and output IFFT remain differentiable FP32 operations. Every
-call prepares its own kernel spectrum. Higher derivatives use differentiable
-ATen operations. CPU training uses the full-spectrum ATen fallback.
-CUDA training combines PSF padding/centering and its first-order adjoint into
-direct indexed copies. Eligible s2 kernels without batch/channel broadcast
-also form their kernel gradient in the fused VJP, preserving the existing
-FP32 operation boundaries and broadcast fallback.
+With gradients enabled and at least one differentiable input, CUDA defaults to
+the half-spectrum training solver (`CONVERSE2D_TRAINING_PATH=half`), combining
+Tier H1 general half-spectrum CUDA kernels with Tier H2 cuFFTDx single-pass SMEM
+(`ZSplitS1Train`), three-pass column (`ColumnS1Train`), and alias-coupled column
+(`AliasIndepTrain` / `AliasNearestTrain`, engaged when the HR half-spectrum plane
+exceeds 96 KiB) training kernels, plus separable 1D PSF synthesis/adjoints and
+in-kernel spatial padding/folding across all four padding modes. Higher
+derivatives use differentiable ATen reference fallbacks, and CPU training uses
+the full-spectrum ATen fallback.
 
-The fused kernels reproduce ATen's FP32 complex multiply, which rounds each
-component once as a single FMA; which of the two products the SASS fuses
-differs by architecture (sm_120 fuses `ai*br` in the imaginary part, sm_80
-`ar*bi`). At the first differentiable call on a device the extension compares
-`at::mul` with both roundings on 65536 random pairs and makes the kernels
-follow the matching one; `torch.ops.converse2d._training_product_pattern()`
-reports the measurement and `CONVERSE2D_PRODUCT_PATTERN=0..3` forces a pattern
-for diagnosis. The measurement cannot run inside CUDA graph capture.
+`CONVERSE2D_TRAINING_PATH=half|half_h1|full` (default `half`, read at first use)
+selects the CUDA training path, and `torch.ops.converse2d._set_training_path(name)`
+/ `torch.ops.converse2d._training_path()` switch or inspect it at run time:
+- `half` (default): Tier H1 + Tier H2 cuFFTDx half-spectrum training (`CONVERSE2D_ALIAS_COLUMN_TRAIN=1|0` overrides the 96 KiB `s in {2,3}` column threshold for diagnosis);
+- `half_h1`: Tier H1 general half-spectrum CUDA kernels only;
+- `full`: legacy v4.0.0 full-spectrum fused first-order solver (`training/legacy_full/`).
 
-Some CUDA training FFTs do their adjacent copies inside the transform, through
-cuFFT LTO callbacks compiled at run time with NVRTC:
+In `ConverseBlockAlphaVariant`, NHWC peripheral fusion and Roofline-gated L2
+batch slabbing are controlled by:
+- `CONVERSE2D_PERIPHERAL_FUSION=1|0` (default `1`): zero-transpose NHWC LayerNorm, 1×1 GEMM, exact GELU layout bridges, and fused alpha-residual forward/VJP;
+- `CONVERSE2D_PERIPHERAL_RECOMPUTE=none|ffn|full` (default `none`, or per-module `block.recompute_peripheral`): selective peripheral activation recomputation;
+- `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on memory-bandwidth-bound GPUs.
+
+When `CONVERSE2D_TRAINING_PATH=full` is selected, the legacy full-spectrum
+kernels reproduce ATen's FP32 complex multiply, which rounds each component once
+as a single FMA; which of the two products the SASS fuses differs by architecture
+(sm_120 fuses `ai*br` in the imaginary part, sm_80 `ar*bi`). At the first
+legacy full-spectrum call on a device the extension compares `at::mul` with both
+roundings on 65536 random pairs and makes the kernels follow the matching one;
+`torch.ops.converse2d._training_product_pattern()` reports the measurement and
+`CONVERSE2D_PRODUCT_PATTERN=0..3` forces a pattern for diagnosis. The measurement
+cannot run inside CUDA graph capture.
+
+Under `CONVERSE2D_TRAINING_PATH=full`, eligible CUDA training FFTs also fuse
+adjacent copies through cuFFT LTO callbacks compiled at run time with NVRTC:
 - the input FFT reads real or circularly padded `x` as `(x, +0)`;
 - the output IFFT applies ATen's `1/N` scaling at its store;
 - the real/crop VJP reads the gradient straight into the padded spectrum.
@@ -166,10 +180,10 @@ import torch_converse2d
 x = torch.randn(2, 3, 32, 32, device="cuda", requires_grad=True)
 kernel = torch.rand(1, 3, 3, 3, device="cuda", requires_grad=True)
 bias = torch.zeros(1, 3, 1, 1, device="cuda", requires_grad=True)
-y = torch.ops.converse2d.forward(x, x, kernel, bias, 1)  # full spectrum
+y = torch.ops.converse2d.forward(x, x, kernel, bias, 1)  # half-spectrum training (default)
 y.square().mean().backward()
 with torch.inference_mode():
-    prediction = torch.ops.converse2d.forward(x, x, kernel, bias, 1)  # half spectrum
+    prediction = torch.ops.converse2d.forward(x, x, kernel, bias, 1)  # half-spectrum inference
 ```
 
 The original `models.converse_core.converse2d_reference` and explicit

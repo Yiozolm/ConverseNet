@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, leaves, check_operator_results
+from support import CUDATestCase, compare_spatial, leaves, check_operator_results, training_path_scope
 
 
 def spectral_reference(y, prior, kernel, regularizer):
@@ -18,6 +18,11 @@ def spectral_reference(y, prior, kernel, regularizer):
 
 
 class Scale2KernelFusionCUDA(CUDATestCase):
+    def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
     def test_no_broadcast_spatial_vjps_meet_fp64_budget(self):
         for batch, channels, height, width in ((1, 1, 7, 9), (1, 5, 8, 10), (3, 5, 9, 7)):
             for weak in (None, 0.0, 1e-6):

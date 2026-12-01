@@ -256,15 +256,20 @@ class MixedPrecisionBoundaryCUDA(unittest.TestCase):
                             torch.testing.assert_close(a, b, atol=0, rtol=0)
 
     def test_checked_modes_and_autocast_boundary(self):
-        from support import has_full_solve
+        from support import has_full_solve, has_half_training_node, training_path_scope
         for dtype in (torch.float16, torch.bfloat16):
             for needed in range(4):
                 data = fixture(dtype, scale=3, device='cuda', needs=tuple(i == needed for i in range(4)))
                 with torch.autocast('cuda', dtype=dtype):
                     actual = mixed_converse2d(*data, 3)
                     self.assertTrue(torch.is_autocast_enabled('cuda'))
-                self.assertTrue(has_full_solve(actual))
+                self.assertTrue(has_half_training_node(actual))
+                self.assertFalse(has_full_solve(actual))
                 self.assertEqual(actual.dtype, torch.float32)
+                with training_path_scope('full'), torch.autocast('cuda', dtype=dtype):
+                    actual_full = mixed_converse2d(*data, 3)
+                self.assertTrue(has_full_solve(actual_full))
+                self.assertEqual(actual_full.dtype, torch.float32)
             for context in (torch.no_grad, torch.inference_mode, torch.enable_grad):
                 needs = (False,) * 4 if context is torch.enable_grad else (True,) * 4
                 data = fixture(dtype, scale=2, device='cuda', needs=needs)

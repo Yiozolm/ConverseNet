@@ -6,7 +6,8 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
-from support import ROOT, CUDATestCase, ExtensionTestCase, has_full_solve
+from support import (ROOT, CUDATestCase, ExtensionTestCase, has_full_solve,
+                     has_half_training_node, training_path_scope)
 from fp32_baseline import converse2d_fp32 as frozen_half
 from fp32_baseline import converse2d_reference as frozen_full
 from models.converse_core import converse2d_reference as reference64
@@ -103,20 +104,35 @@ class NearestK2CUDA(CUDATestCase):
                 layer.bias.requires_grad_(requested == 2)
                 x = data()[0].requires_grad_(requested == 0)
                 values = x, layer.weight, layer.bias
-                actual, counts = traced(lambda: layer(x))
-                self.assertEqual(counts.get(OP, 0), 0)
-                self.assertTrue(has_full_solve(actual))
-                direct = production(values)
-                self.assertTrue(has_full_solve(direct))
-                baseline = solve(torch.ops.converse2d.forward, values)
+                actual_half, counts_half = traced(lambda: layer(x))
+                self.assertEqual(counts_half.get(OP, 0), 0)
+                self.assertTrue(has_half_training_node(actual_half))
+                self.assertFalse(has_full_solve(actual_half))
+                direct_half = production(values)
+                self.assertTrue(has_half_training_node(direct_half))
+                baseline_half = solve(torch.ops.converse2d.forward, values)
                 targets = [value for value in values if value.requires_grad]
-                upstream = torch.ones_like(actual)
-                for result in (actual, direct):
-                    torch.testing.assert_close(result, baseline, atol=0, rtol=0)
+                upstream = torch.ones_like(actual_half)
+                for result in (actual_half, direct_half):
+                    torch.testing.assert_close(result, baseline_half, atol=3e-5, rtol=3e-5)
                     gradients = torch.autograd.grad(result, targets, upstream)
-                    control = torch.autograd.grad(baseline, targets, upstream, retain_graph=True)
+                    control = torch.autograd.grad(baseline_half, targets, upstream, retain_graph=True)
                     for a, b in zip(gradients, control):
                         torch.testing.assert_close(a, b, atol=3e-5, rtol=3e-5)
+
+                with training_path_scope('full'):
+                    actual, counts = traced(lambda: layer(x))
+                    self.assertEqual(counts.get(OP, 0), 0)
+                    self.assertTrue(has_full_solve(actual))
+                    direct = production(values)
+                    self.assertTrue(has_full_solve(direct))
+                    baseline = solve(torch.ops.converse2d.forward, values)
+                    for result in (actual, direct):
+                        torch.testing.assert_close(result, baseline, atol=0, rtol=0)
+                        gradients = torch.autograd.grad(result, targets, upstream)
+                        control = torch.autograd.grad(baseline, targets, upstream, retain_graph=True)
+                        for a, b in zip(gradients, control):
+                            torch.testing.assert_close(a, b, atol=3e-5, rtol=3e-5)
 
     def test_layouts_negative_metadata_and_padding(self):
         from models.util_converse import Converse2D

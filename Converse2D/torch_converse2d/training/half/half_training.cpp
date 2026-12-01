@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <torch/csrc/autograd/autograd.h>
 #include <torch/csrc/autograd/custom_function.h>
 
@@ -15,6 +16,16 @@ namespace converse2d::half_training {
 namespace {
 
 using at::Tensor;
+
+bool prefer_alias_column_train(int64_t Hs, int64_t Ws) {
+    if (const char *env = std::getenv("CONVERSE2D_ALIAS_COLUMN_TRAIN")) {
+        if (env[0] == '1' && env[1] == '\0')
+            return true;
+        if (env[0] == '0' && env[1] == '\0')
+            return false;
+    }
+    return Hs * (Ws / 2 + 1) * static_cast<int64_t>(sizeof(float2)) > 96 * 1024;
+}
 
 const char *pad_mode_name(int64_t pad_mode) {
     switch (pad_mode) {
@@ -968,9 +979,7 @@ at::Tensor spatial(at::Tensor x, at::Tensor prior, at::Tensor weight,
                                                     /*nearest=*/false);
         }
         const int64_t Hs = H * scale, Ws = W * scale;
-        const bool prefer_alias_col =
-            (converse2d::runtime::path() == converse2d::runtime::Path::Fixed) ||
-            Hs * (Ws / 2 + 1) * static_cast<int64_t>(sizeof(float2)) > 96 * 1024;
+        const bool prefer_alias_col = prefer_alias_column_train(Hs, Ws);
         if (dx_train && (scale == 2 || scale == 3) &&
             prefer_alias_col &&
             dx_col_alias_train_supported(Hs, Ws, scale, kh, false, dev)) {
@@ -1002,9 +1011,7 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
         H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
         KB * C <= 65535 && B <= INT32_MAX) {
         const int64_t Hs = H * scale, Ws = W * scale;
-        const bool prefer_alias_col =
-            (converse2d::runtime::path() == converse2d::runtime::Path::Fixed) ||
-            Hs * (Ws / 2 + 1) * static_cast<int64_t>(sizeof(float2)) > 96 * 1024;
+        const bool prefer_alias_col = prefer_alias_column_train(Hs, Ws);
         if (dx_train && prefer_alias_col &&
             dx_col_alias_train_supported(Hs, Ws, scale, weight.size(2),
                                          true, x.get_device())) {

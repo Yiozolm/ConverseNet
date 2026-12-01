@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, fixture, leaves
+from support import CUDATestCase, compare_spatial, fixture, leaves, training_path_scope
 from numerical_policy import assert_budget
 
 
@@ -19,6 +19,11 @@ def spectral_reference(y, prior, kernel, regularizer):
 
 
 class Scale3FusionCUDA(CUDATestCase):
+    def setUp(self):
+        scope = training_path_scope("full")
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
+
     def test_all_gradient_masks_and_broadcasts_meet_fp64_budget(self):
         for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
             raw, upstream = fixture(3, kb=kb, kc=kc)

@@ -3,7 +3,8 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, ExtensionTestCase, compare_spatial, fixture, leaves, profiled
+from support import (CUDATestCase, ExtensionTestCase, compare_spatial, fixture,
+                     has_half_training_node, leaves, profiled, training_path_scope)
 from models.converse_core import converse2d_reference
 from fp32_baseline import converse2d_fp32
 from numerical_policy import assert_budget
@@ -88,9 +89,20 @@ class InferenceP0(CUDATestCase):
             data[2].requires_grad_()
             output, events = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
             self.assertTrue(output.requires_grad)
-            self.assertIn("aten::fft_fft2", events)
+            self.assertTrue(has_half_training_node(output))
+            self.assertNotIn("aten::fft_fft2", events)
             self.assertNotIn("aten::fft_rfft2", events)
-        compare_spatial(self, raw, upstream, scale=2, needs=(False, False, True, False))
+            with training_path_scope("full"):
+                output_full, events_full = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
+            self.assertTrue(output_full.requires_grad)
+            self.assertIn("aten::fft_fft2", events_full)
+            self.assertNotIn("aten::fft_rfft2", events_full)
+            dw_half = torch.autograd.grad(output, data[2], upstream.cuda())[0]
+            ref_data = leaves(raw, "cuda", needs=(False, False, True, False))
+            dw_ref = torch.autograd.grad(converse2d_reference(*ref_data, 2), ref_data[2], upstream.cuda())[0]
+            torch.testing.assert_close(dw_half, dw_ref, atol=3e-5, rtol=3e-5)
+        with training_path_scope("full"):
+            compare_spatial(self, raw, upstream, scale=2, needs=(False, False, True, False))
 
     def test_cache_invalidates_layout_without_version_change(self):
         for context in (torch.no_grad, torch.enable_grad):

@@ -13,7 +13,7 @@ while build checks, the CPU extension and the portable Python fallback still run
 | File | Coverage |
 | --- | --- |
 | `test_build_layout.py` | Source selection and transitive fingerprints; no Torch/compiler required |
-| `test_full_spectrum_default.py` | Full/half routing; budgeted FP32 output/VJP; shared/broadcast kernels, gradient masks, weak regularization and strided layouts |
+| `test_full_spectrum_default.py` | Default `half` / `half_h1` / legacy `full` training path routing, 96 KiB alias-column threshold decoupling, module padded-s1 dispatch, and budgeted FP32 output/VJP across broadcasts, masks, weak regularization and strided layouts |
 | `test_fp32_release.py` | Frozen FP32 baseline, independent FP64 budgets, denominator statistics, training and three inference contexts, higher derivatives, cache/streams and dtype contracts |
 | `test_numerical_policy.py` | Budget boundaries, improved-but-different candidates, nonfinite rejection, zero baseline, outliers and report preservation |
 | `test_pointwise_wgrad.py` | Split-K pointwise weight VJP for C64-to-128 and C128-to-64: FP64 budgets against deterministic cuDNN over all gradient masks, B1/B4 and other geometries, raw-operator tails/bounds/determinism and contracts, native higher-order fallback, checkpoint compatibility and backend isolation |
@@ -35,6 +35,7 @@ while build checks, the CPU extension and the portable Python fallback still run
 | `test_peripheral_policy.py` | CPU-only automatic dispatch boundaries for large inference tensors, frozen/differentiable inputs and all three GradMode contexts |
 | `test_cuda_graph.py` | Graph ownership, replay, invalidation and training transitions |
 | `test_product_pattern.py` | The fused training kernels follow the complex-product FMA rounding of ATen on this device: unambiguous measurement, byte identity with the Python FP32 expression on small-plane training cases |
+| `test_peripheral_nhwc_fusion.py` | Zero-transpose NHWC LayerNorm/GELU/alpha-residual fusion, `_into` zero-copy ops, selective peripheral recomputation (`none`/`ffn`/`full`), Roofline L2 batch slabbing, training CUDA Graphs, and large-batch `dx_train_finalize` budgets |
 | `test_pretrained_fp32.py` | DnCNN/SRResNet/USRNet pretrained outputs and three-seed, three-step USRNet/Adam regression |
 
 `support.py` owns shared fixtures, byte comparisons and CPU/CUDA policy.
