@@ -3,6 +3,7 @@
 #include "inference/inference_pipeline.h"
 #include "operator.h"
 #include "peripheral/alpha_residual.h"
+#include "peripheral/fused_gelu.h"
 #include "peripheral/layernorm.h"
 #include "peripheral/pointwise_wgrad.h"
 #include "training/full_spectrum/full_fusion.h"
@@ -14,6 +15,13 @@ TORCH_LIBRARY(converse2d, m) {
           "str variant='v7') -> Tensor");
     m.def("_alpha_residual(Tensor alpha, Tensor branch, Tensor residual) -> "
           "Tensor");
+    m.def("_alpha_residual_fused(Tensor alpha, Tensor branch, Tensor residual) -> "
+          "Tensor");
+    m.def("_alpha_residual_nhwc_forward(Tensor alpha, Tensor branch_nhwc, "
+          "Tensor residual) -> Tensor");
+    m.def("_alpha_residual_nhwc_backward(Tensor grad_output, Tensor alpha, "
+          "Tensor branch_nhwc, bool needs_alpha, bool needs_branch, "
+          "bool needs_bias) -> (Tensor, Tensor, Tensor)");
     m.def("_channel_affine(Tensor scale, Tensor input, Tensor bias) -> Tensor");
     m.def("_channel_layernorm(Tensor input, Tensor weight, Tensor bias, float "
           "eps=1e-5) -> Tensor");
@@ -22,6 +30,19 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_channel_layernorm_backward(Tensor grad_output, Tensor input, Tensor mean, "
           "Tensor denominator, Tensor weight, bool needs_input, bool needs_weight, "
           "bool needs_bias) -> (Tensor, Tensor, Tensor)");
+    m.def("_channel_layernorm_nhwc_forward_stats(Tensor input, Tensor weight, "
+          "Tensor bias, float eps) -> (Tensor, Tensor, Tensor)");
+    m.def("_channel_layernorm_nhwc_backward(Tensor grad_nhwc, Tensor input, "
+          "Tensor mean, Tensor denominator, Tensor weight, Tensor? residual_grad, "
+          "bool needs_input, bool needs_weight, bool needs_bias) -> "
+          "(Tensor, Tensor, Tensor)");
+    m.def("_fused_gelu_nhwc_bwd_bias(Tensor dy_nhwc, Tensor x_nhwc, "
+          "bool needs_bias) -> (Tensor, Tensor)");
+    m.def("_fused_gelu_nhwc_to_nchw_fwd(Tensor x_nhwc, int B, int H, int W) -> Tensor");
+    m.def("_fused_gelu_nhwc_to_nchw_bwd(Tensor dy_nchw, Tensor x_nhwc, "
+          "bool needs_bias) -> (Tensor, Tensor)");
+    m.def("_fused_gelu_nchw_to_nhwc_fwd(Tensor x_nchw) -> Tensor");
+    m.def("_fused_gelu_nchw_to_nhwc_bwd(Tensor dy_nhwc, Tensor x_nchw) -> Tensor");
     m.def("_pointwise_wgrad(Tensor grad_output, Tensor input) -> Tensor");
 #ifdef CONVERSE2D_WITH_CUDA
     m.def("_training_full_spectral(Tensor y, Tensor p, Tensor k, Tensor "
@@ -42,6 +63,12 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
     m.impl("forward", TORCH_FN(converse2d_forward));
     m.impl("_nearest_k2_s2", TORCH_FN(converse2d_nearest_k2_s2));
     m.impl("_alpha_residual", TORCH_FN(converse2d::peripheral::alpha_residual));
+    m.impl("_alpha_residual_fused",
+           TORCH_FN(converse2d::peripheral::alpha_residual_fused));
+    m.impl("_alpha_residual_nhwc_forward",
+           TORCH_FN(converse2d::peripheral::alpha_residual_nhwc_forward));
+    m.impl("_alpha_residual_nhwc_backward",
+           TORCH_FN(converse2d::peripheral::alpha_residual_nhwc_backward));
     m.impl("_channel_affine", TORCH_FN(converse2d::peripheral::channel_affine));
     m.impl("_channel_layernorm",
            TORCH_FN(converse2d::peripheral::channel_layernorm));
@@ -49,6 +76,20 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
            TORCH_FN(converse2d::peripheral::channel_layernorm_forward_stats));
     m.impl("_channel_layernorm_backward",
            TORCH_FN(converse2d::peripheral::channel_layernorm_backward));
+    m.impl("_channel_layernorm_nhwc_forward_stats",
+           TORCH_FN(converse2d::peripheral::channel_layernorm_nhwc_forward_stats));
+    m.impl("_channel_layernorm_nhwc_backward",
+           TORCH_FN(converse2d::peripheral::channel_layernorm_nhwc_backward));
+    m.impl("_fused_gelu_nhwc_bwd_bias",
+           TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_bwd_bias));
+    m.impl("_fused_gelu_nhwc_to_nchw_fwd",
+           TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_to_nchw_fwd));
+    m.impl("_fused_gelu_nhwc_to_nchw_bwd",
+           TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_to_nchw_bwd));
+    m.impl("_fused_gelu_nchw_to_nhwc_fwd",
+           TORCH_FN(converse2d::peripheral::fused_gelu_nchw_to_nhwc_fwd));
+    m.impl("_fused_gelu_nchw_to_nhwc_bwd",
+           TORCH_FN(converse2d::peripheral::fused_gelu_nchw_to_nhwc_bwd));
     m.impl("_pointwise_wgrad", TORCH_FN(converse2d::peripheral::pointwise_wgrad));
 #ifdef CONVERSE2D_WITH_CUDA
     m.impl("_training_full_spectral",

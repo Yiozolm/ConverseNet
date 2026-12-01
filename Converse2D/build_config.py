@@ -17,6 +17,7 @@ HOST_SOURCES = (
     'training/full_spectrum/production.cpp',
     'training/full_spectrum/fft_callbacks.cpp',
     'peripheral/alpha_residual.cpp',
+    'peripheral/fused_gelu.cpp',
     'peripheral/layernorm.cpp',
     'peripheral/pointwise_wgrad.cpp',
 )
@@ -29,6 +30,7 @@ CUDA_SOURCES = (
     'inference/fixed_filter_column.cu', 'inference/fixed_filter_alias.cu',
     'training/full_spectrum/full_fusion.cu',
     'peripheral/alpha_residual.cu',
+    'peripheral/fused_gelu.cu',
     'peripheral/layernorm.cu',
     'peripheral/pointwise_wgrad.cu',
 )

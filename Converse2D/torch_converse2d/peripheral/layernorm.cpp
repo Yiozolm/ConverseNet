@@ -36,8 +36,11 @@ bool plain_cuda(const at::Tensor& t) {
 // Shared CUDA domain of the fused inference forward, the training forward
 // with statistics and the fused backward.
 bool fused_domain(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias) {
+    // These specializations only need ATen reduction strides 1, 4 and 8.
+    const auto channels = input.size(1);
     return plain_cuda(input) && plain_cuda(weight) && plain_cuda(bias) &&
-        (input.size(1) == 64 || input.size(1) == 128) && input.size(2) * input.size(3) > 1 &&
+        (channels == 32 || channels == 48 || channels == 64 || channels == 96 ||
+         channels == 128 || channels == 192) && input.size(2) * input.size(3) > 1 &&
         input.numel() > 0 && input.numel() <= INT_MAX / int64_t(sizeof(float));
 }
 #endif
@@ -60,10 +63,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_forward_stats(
     check_contract(input, weight, bias, eps);
 #ifdef CONVERSE2D_WITH_CUDA
     TORCH_CHECK(fused_domain(input, weight, bias),
-                "channel LayerNorm training statistics require contiguous CUDA FP32 NCHW with 64 or 128 channels");
+                "channel LayerNorm training statistics require contiguous CUDA FP32 NCHW with 32, 48, 64, 96, 128 or 192 channels");
     c10::cuda::CUDAGuard guard(input.device());
     at::Tensor mean, denominator;
-    auto output = channel_layernorm_cuda(input, weight, bias, eps, &mean, &denominator);
+    auto output = channel_layernorm_cuda(input, weight, bias, eps, &mean, &denominator, false);
     return {output, mean, denominator};
 #else
     TORCH_CHECK(false, "channel LayerNorm training statistics require the CUDA build");
@@ -86,9 +89,54 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_backward(
     if (!needs_input && !needs_weight && !needs_bias) return {};
     c10::cuda::CUDAGuard guard(input.device());
     return channel_layernorm_backward_cuda(grad_output, input, mean, denominator, weight,
-                                           needs_input, needs_weight, needs_bias);
+                                           needs_input, needs_weight, needs_bias, false, nullptr);
 #else
     TORCH_CHECK(false, "channel LayerNorm backward requires the CUDA build");
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_nhwc_forward_stats(
+    const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, double eps) {
+    check_contract(input, weight, bias, eps);
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(fused_domain(input, weight, bias),
+                "channel LayerNorm NHWC forward requires contiguous CUDA FP32 NCHW with 32, 48, 64, 96, 128 or 192 channels");
+    c10::cuda::CUDAGuard guard(input.device());
+    at::Tensor mean, denominator;
+    auto output = channel_layernorm_cuda(input, weight, bias, eps, &mean, &denominator, true);
+    return {output, mean, denominator};
+#else
+    TORCH_CHECK(false, "channel LayerNorm NHWC forward requires the CUDA build");
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_nhwc_backward(
+    const at::Tensor& grad_nhwc, const at::Tensor& input, const at::Tensor& mean,
+    const at::Tensor& denominator, const at::Tensor& weight,
+    const c10::optional<at::Tensor>& residual_grad,
+    bool needs_input, bool needs_weight, bool needs_bias) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const int64_t pixels = input.size(0) * input.size(2) * input.size(3);
+    TORCH_CHECK(fused_domain(input, weight, weight) && plain_cuda(grad_nhwc) &&
+                plain_cuda(mean) && plain_cuda(denominator) &&
+                grad_nhwc.dim() == 2 && grad_nhwc.size(0) == pixels && grad_nhwc.size(1) == input.size(1) &&
+                mean.numel() == pixels && denominator.sizes() == mean.sizes() &&
+                grad_nhwc.device() == input.device() && mean.device() == input.device() &&
+                denominator.device() == input.device() && weight.device() == input.device(),
+                "channel LayerNorm NHWC backward requires [pixels, C] grad and forward stats");
+    const at::Tensor* res_ptr = nullptr;
+    if (residual_grad.has_value() && residual_grad->defined()) {
+        TORCH_CHECK(plain_cuda(*residual_grad) && residual_grad->sizes() == input.sizes() &&
+                    residual_grad->device() == input.device(),
+                    "channel LayerNorm NHWC backward residual_grad must match input NCHW tensor");
+        res_ptr = &residual_grad.value();
+    }
+    if (!needs_input && !needs_weight && !needs_bias) return {};
+    c10::cuda::CUDAGuard guard(input.device());
+    return channel_layernorm_backward_cuda(grad_nhwc, input, mean, denominator, weight,
+                                           needs_input, needs_weight, needs_bias, true, res_ptr);
+#else
+    TORCH_CHECK(false, "channel LayerNorm NHWC backward requires the CUDA build");
 #endif
 }
 

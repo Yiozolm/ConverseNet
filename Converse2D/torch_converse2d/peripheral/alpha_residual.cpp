@@ -15,6 +15,11 @@ at::Tensor reference(const at::Tensor& alpha, const at::Tensor& branch,
 }
 
 #ifdef CONVERSE2D_WITH_CUDA
+bool plain_cuda(const at::Tensor& t) {
+    return t.is_cuda() && t.layout() == c10::kStrided && t.is_contiguous() &&
+           !t.is_neg() && !t.is_conj() && t.scalar_type() == at::kFloat;
+}
+
 bool supported(const at::Tensor& alpha, const at::Tensor& branch,
                const at::Tensor& residual) {
     if (!branch.is_cuda() || branch.layout() != c10::kStrided ||
@@ -39,7 +44,8 @@ bool supported(const at::Tensor& alpha, const at::Tensor& branch,
 class AlphaResidual : public torch::autograd::Function<AlphaResidual> {
 public:
     static at::Tensor forward(torch::autograd::AutogradContext* ctx,
-                              at::Tensor alpha, at::Tensor branch, at::Tensor residual, bool channel_bias) {
+                              at::Tensor alpha, at::Tensor branch, at::Tensor residual,
+                              bool channel_bias, bool fused_vjp) {
         // Save only operands actually needed by a derivative. In particular,
         // residual-only differentiation must not introduce extra version checks
         // for frozen alpha/branch values that the original AddBackward did not save.
@@ -49,6 +55,7 @@ public:
         ctx->saved_data["branch_shape"] = branch.sizes().vec();
         ctx->saved_data["residual_shape"] = residual.sizes().vec();
         ctx->saved_data["channel_bias"] = channel_bias;
+        ctx->saved_data["fused_vjp"] = fused_vjp;
         ctx->set_materialize_grads(false);
         return channel_bias ? channel_affine_cuda(alpha, branch, residual)
                             : alpha_residual_cuda(alpha, branch, residual);
@@ -57,25 +64,36 @@ public:
     static torch::autograd::variable_list backward(
         torch::autograd::AutogradContext* ctx, torch::autograd::variable_list incoming) {
         const auto& g = incoming[0];
-        if (!g.defined()) return {at::Tensor(), at::Tensor(), at::Tensor(), at::Tensor()};
+        if (!g.defined()) return {at::Tensor(), at::Tensor(), at::Tensor(), at::Tensor(), at::Tensor()};
         c10::cuda::CUDAGuard guard(g.device());
+        const bool channel_bias = ctx->saved_data["channel_bias"].toBool();
+        const bool fused_vjp = ctx->saved_data["fused_vjp"].toBool();
         // autograd.grad can request only residual even when all inputs require
         // grad. The original engine then never executes MulBackward at all.
         at::Tensor gr;
-        if (ctx->needs_input_grad(2)) gr = ctx->saved_data["channel_bias"].toBool()
+        if (ctx->needs_input_grad(2)) gr = channel_bias
             ? at::sum_to(g, ctx->saved_data["residual_shape"].toIntVector()) : g;
-        if (!ctx->needs_input_grad(0) && !ctx->needs_input_grad(1))
-            return {at::Tensor(), at::Tensor(), gr, at::Tensor()};
+        const bool need_a = ctx->needs_input_grad(0);
+        const bool need_b = ctx->needs_input_grad(1);
+        if (!need_a && !need_b)
+            return {at::Tensor(), at::Tensor(), gr, at::Tensor(), at::Tensor()};
         const auto saved = ctx->get_saved_variables();
+
+        // Fused single-pass CUDA VJP for first-order differentiation when opted in.
+        // Default _alpha_residual and higher-order graphs keep exact ATen MulBackward + sum_to.
+        if (fused_vjp && !channel_bias && !at::GradMode::is_enabled() &&
+            plain_cuda(g) && g.dim() == 4 &&
+            (!need_b || plain_cuda(saved[0])) && (!need_a || plain_cuda(saved[1]))) {
+            auto [ga, gb] = alpha_residual_backward_cuda(g, saved[0], saved[1], need_a, need_b);
+            return {ga, gb, gr, at::Tensor(), at::Tensor()};
+        }
+
         at::Tensor ga, gb;
-        // Deliberately keep ATen MulBackward's arithmetic and sum_to reduction.
-        // These same differentiable ATen expressions are the higher-order
-        // fallback; no handwritten reduction, atomic add or fused VJP is used.
-        if (ctx->needs_input_grad(0))
+        if (need_a)
             ga = at::sum_to(at::mul(g, saved[1]), ctx->saved_data["alpha_shape"].toIntVector());
-        if (ctx->needs_input_grad(1))
+        if (need_b)
             gb = at::sum_to(at::mul(g, saved[0]), ctx->saved_data["branch_shape"].toIntVector());
-        return {ga, gb, gr, at::Tensor()};
+        return {ga, gb, gr, at::Tensor(), at::Tensor()};
     }
 };
 #endif
@@ -93,11 +111,71 @@ at::Tensor alpha_residual(const at::Tensor& alpha, const at::Tensor& branch,
         c10::cuda::CUDAGuard guard(branch.device());
         if (at::GradMode::is_enabled() &&
             (alpha.requires_grad() || branch.requires_grad() || residual.requires_grad()))
-            return AlphaResidual::apply(alpha, branch, residual, false);
+            return AlphaResidual::apply(alpha, branch, residual, false, false);
         return alpha_residual_cuda(alpha, branch, residual);
     }
 #endif
     return reference(alpha, branch, residual);
+}
+
+at::Tensor alpha_residual_fused(const at::Tensor& alpha, const at::Tensor& branch,
+                                const at::Tensor& residual) {
+    TORCH_CHECK(alpha.scalar_type() == at::kFloat && branch.scalar_type() == at::kFloat &&
+                residual.scalar_type() == at::kFloat, "alpha_residual_fused requires FP32 tensors");
+    TORCH_CHECK(alpha.device() == branch.device() && residual.device() == branch.device(),
+                "alpha_residual_fused inputs must be on the same device");
+#ifdef CONVERSE2D_WITH_CUDA
+    if (supported(alpha, branch, residual)) {
+        c10::cuda::CUDAGuard guard(branch.device());
+        if (at::GradMode::is_enabled() &&
+            (alpha.requires_grad() || branch.requires_grad() || residual.requires_grad()))
+            return AlphaResidual::apply(alpha, branch, residual, false, true);
+        return alpha_residual_cuda(alpha, branch, residual);
+    }
+#endif
+    return reference(alpha, branch, residual);
+}
+
+at::Tensor alpha_residual_nhwc_forward(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+                                       const at::Tensor& residual) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const int64_t b = residual.size(0), c = residual.size(1), hw = residual.size(2) * residual.size(3);
+    TORCH_CHECK(plain_cuda(alpha) && plain_cuda(branch_nhwc) && plain_cuda(residual) &&
+                residual.dim() == 4 && branch_nhwc.dim() == 2 &&
+                branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c &&
+                alpha.numel() == c && alpha.device() == residual.device() &&
+                branch_nhwc.device() == residual.device(),
+                "alpha_residual_nhwc_forward expects contiguous CUDA FP32 [1,C,1,1], [B*H*W,C], [B,C,H,W]");
+    c10::cuda::CUDAGuard guard(residual.device());
+    return alpha_residual_nhwc_forward_cuda(alpha, branch_nhwc, residual);
+#else
+    TORCH_CHECK(false, "alpha_residual_nhwc_forward requires the CUDA build");
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward(
+    const at::Tensor& grad_output, const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+    bool needs_alpha, bool needs_branch, bool needs_bias) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const int64_t b = grad_output.size(0), c = grad_output.size(1);
+    const int64_t hw = grad_output.size(2) * grad_output.size(3);
+    TORCH_CHECK(plain_cuda(grad_output) && plain_cuda(alpha) &&
+                grad_output.dim() == 4 && alpha.numel() == c &&
+                alpha.device() == grad_output.device(),
+                "alpha_residual_nhwc_backward expects contiguous CUDA FP32 NCHW grad and alpha");
+    if (needs_alpha) {
+        TORCH_CHECK(plain_cuda(branch_nhwc) && branch_nhwc.dim() == 2 &&
+                    branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c &&
+                    branch_nhwc.device() == grad_output.device(),
+                    "alpha_residual_nhwc_backward expects [B*H*W, C] branch_nhwc");
+    }
+    if (!needs_alpha && !needs_branch && !needs_bias) return {};
+    c10::cuda::CUDAGuard guard(grad_output.device());
+    return alpha_residual_nhwc_backward_cuda(grad_output, alpha, branch_nhwc,
+                                             needs_alpha, needs_branch, needs_bias);
+#else
+    TORCH_CHECK(false, "alpha_residual_nhwc_backward requires the CUDA build");
+#endif
 }
 
 at::Tensor channel_affine(const at::Tensor& scale, const at::Tensor& input,
@@ -116,7 +194,7 @@ at::Tensor channel_affine(const at::Tensor& scale, const at::Tensor& input,
     if (eligible) {
         c10::cuda::CUDAGuard guard(input.device());
         if (at::GradMode::is_enabled() && (scale.requires_grad() || input.requires_grad() || bias.requires_grad()))
-            return AlphaResidual::apply(scale, input, bias, true);
+            return AlphaResidual::apply(scale, input, bias, true, false);
         return channel_affine_cuda(scale, input, bias);
     }
 #endif
