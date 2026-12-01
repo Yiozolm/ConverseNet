@@ -69,7 +69,7 @@ def _channel_layernorm(value, weight, bias, eps, backend="auto"):
         return None
     tensors = (value, weight, bias)
     if (any(t.dtype != torch.float32 or t.layout != torch.strided for t in tensors)
-            or value.ndim != 4 or value.shape[1] not in (64, 128)
+            or value.ndim != 4 or value.shape[1] not in (32, 48, 64, 96, 128, 192)
             or weight.shape != (value.shape[1],) or bias.shape != weight.shape
             or weight.device != value.device or bias.device != value.device
             or value.shape[2] * value.shape[3] <= 1
@@ -91,7 +91,7 @@ def _channel_layernorm_domain(value, weight, bias, eps):
     """Shape/layout/dtype domain shared by the fused inference and training paths."""
     tensors = (value, weight, bias)
     if (any(t.dtype != torch.float32 or t.layout != torch.strided for t in tensors)
-            or value.ndim != 4 or value.shape[1] not in (64, 128)
+            or value.ndim != 4 or value.shape[1] not in (32, 48, 64, 96, 128, 192)
             or weight.shape != (value.shape[1],) or bias.shape != weight.shape
             or weight.device != value.device or bias.device != value.device
             or value.shape[2] * value.shape[3] <= 1
@@ -501,20 +501,6 @@ def _plain_fp32_cuda(t):
             and not t.is_neg() and not t.is_conj())
 
 
-def _channel_layernorm_nhwc_domain(value, weight, bias, eps):
-    tensors = (value, weight, bias)
-    if (any(t.dtype != torch.float32 or t.layout != torch.strided for t in tensors)
-            or value.ndim != 4 or value.shape[1] not in (32, 48, 64, 96, 128, 192)
-            or weight.shape != (value.shape[1],) or bias.shape != weight.shape
-            or weight.device != value.device or bias.device != value.device
-            or value.shape[2] * value.shape[3] <= 1
-            or not 0 < value.numel() * 4 <= 2**31 - 1
-            or not all(t.is_contiguous() for t in tensors)
-            or not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps <= 0):
-        return False
-    return not any(t.is_neg() or t.is_conj() for t in tensors)
-
-
 def _is_standard_pw1x1(mod, cin, cout, device):
     return (isinstance(mod, nn.Conv2d)
             and mod.stride == (1, 1) and mod.padding == (0, 0)
@@ -558,8 +544,8 @@ def _nhwc_block_eligible(x, block):
     if C not in (32, 48, 64, 96, 128, 192) or H * W <= 1 or not (0 < x.numel() * 4 <= 2**31 - 1):
         return False
     dev = x.device
-    if not (_channel_layernorm_nhwc_domain(x, ln1.weight, ln1.bias, ln1.eps)
-            and _channel_layernorm_nhwc_domain(x, ln2.weight, ln2.bias, ln2.eps)
+    if not (_channel_layernorm_domain(x, ln1.weight, ln1.bias, ln1.eps)
+            and _channel_layernorm_domain(x, ln2.weight, ln2.bias, ln2.eps)
             and ln1.data_format == "channels_first" and ln2.data_format == "channels_first"):
         return False
     if not (_is_standard_pw1x1(pw1_1, C, 2 * C, dev)
@@ -593,16 +579,12 @@ def _aten_channels_first_ln(x, w, b, eps):
 
 
 _AMPERE_NN_CAP_CACHE = {}
+_L2_CACHE_BYTES_CACHE = {}
+_RIDGE_POINT_CACHE = {}
 
 
-def _use_nn_weight_transpose(x):
-    # On sm_8x (Ampere) with large M (>= 16384), cuBLAS's TN heuristic for tall-skinny
-    # FP32 F.linear selects ampere_sgemm_32x128_tn (~3.1x slower than NN dgrad).
-    # Materializing the tiny (<=32 KiB) [Cin, Cout] transpose switches cuBLAS to NN
-    # while avoiding extra transpose launches on small-M B=1 or sm_120 where TN is optimal.
-    if x.shape[0] < 16384:
-        return False
-    idx = x.device.index
+def _is_ampere_device(device):
+    idx = device.index
     flag = _AMPERE_NN_CAP_CACHE.get(idx)
     if flag is None:
         flag = (torch.cuda.get_device_capability(idx)[0] == 8)
@@ -610,30 +592,154 @@ def _use_nn_weight_transpose(x):
     return flag
 
 
-def _nhwc_linear(x, w2, bias):
+def _device_l2_bytes(device):
+    idx = device.index
+    val = _L2_CACHE_BYTES_CACHE.get(idx)
+    if val is None:
+        val = int(torch.cuda.get_device_properties(idx).L2_cache_size)
+        _L2_CACHE_BYTES_CACHE[idx] = val
+    return val
+
+
+def _device_fp32_ridge_point(device):
+    idx = device.index
+    val = _RIDGE_POINT_CACHE.get(idx)
+    if val is None:
+        ops = torch.ops.converse2d
+        val = float(ops._device_fp32_ridge_point(idx)) if hasattr(ops, "_device_fp32_ridge_point") else 0.0
+        _RIDGE_POINT_CACHE[idx] = val
+    return val
+
+
+def _batch_slab_ranges(B, C, H, W, device, live_planes=3):
+    """Derive balanced L2-resident batch slabs via Roofline bandwidth gating + hardware L2 size.
+
+    Batch slabbing activates when the GPU's FP32 DRAM ridge point exceeds the
+    pointwise 1x1 arithmetic intensity (C/3 FLOP/Byte), i.e. GDDR bandwidth-bound
+    GPUs (e.g. RTX 5060 Ti, L4, T4) rather than HBM compute-bound GPUs (A100/H100).
+    Override via CONVERSE2D_L2_SLAB_BUDGET (default 0.85; <= 0 disables).
+
+    `live_planes` is the number of C-channel FP32 planes simultaneously live in L2:
+      - Training sub-blocks (Pre/Post/FFN): 3 planes (base C + expanded 2C).
+      - Inference full block (Conv1+Converse2D+FFN): 5 planes (2C + 2C + C residual).
+    """
+    if B <= 1:
+        return ((0, B),)
+    env_budget = os.environ.get("CONVERSE2D_L2_SLAB_BUDGET")
+    if env_budget is not None and env_budget.strip() != "":
+        budget_frac = float(env_budget)
+        if budget_frac <= 0.0:
+            return ((0, B),)
+    else:
+        ridge = _device_fp32_ridge_point(device)
+        # Pointwise 1x1 (C <-> 2C) arithmetic intensity: (2*C*2C) / (3*C*4) = C / 3 FLOP/Byte.
+        if ridge > 0.0 and ridge <= (C / 3.0):
+            return ((0, B),)
+        budget_frac = 0.85
+    ops = torch.ops.converse2d
+    if not (hasattr(ops, "_alpha_residual_nhwc_forward_into")
+            and hasattr(ops, "_fused_gelu_nhwc_to_nchw_fwd_into")
+            and hasattr(ops, "_fused_gelu_nchw_to_nhwc_bwd_into")
+            and hasattr(ops, "_channel_layernorm_nhwc_backward_into")):
+        return ((0, B),)
+    l2_bytes = _device_l2_bytes(device)
+    if l2_bytes <= 0:
+        return ((0, B),)
+    sample_working_bytes = live_planes * C * H * W * 4
+    max_slab = max(1, int((budget_frac * l2_bytes) // sample_working_bytes))
+    if B <= max_slab:
+        return ((0, B),)
+    n_slabs = (B + max_slab - 1) // max_slab
+    base, rem = divmod(B, n_slabs)
+    ranges = []
+    pos = 0
+    for i in range(n_slabs):
+        sz = base + (1 if i < rem else 0)
+        ranges.append((pos, pos + sz))
+        pos += sz
+    return tuple(ranges)
+
+
+def _use_nn_weight_transpose(x):
+    # On sm_8x (Ampere) with large M (>= 16384), cuBLAS's TN heuristic for tall-skinny
+    # FP32 F.linear selects ampere_sgemm_32x128_tn (~3.1x slower than NN dgrad).
+    # Materializing the tiny (<=32 KiB) [Cin, Cout] transpose switches cuBLAS to NN
+    # while avoiding extra transpose launches on small-M B=1 or sm_120 where TN is optimal.
+    return x.shape[0] >= 16384 and _is_ampere_device(x.device)
+
+
+def _prep_nn_weight(w2, m_rows, device):
+    if m_rows >= 16384 and _is_ampere_device(device):
+        return w2.t().contiguous()
+    return None
+
+
+def _nhwc_linear(x, w2, bias, wt=None):
+    # On sm_8x (Ampere), torch.addmm(bias, x, wt) with beta=1 triggers ampere_sgemm_64x64_nn
+    # (~3.1x slower on [M, 128] @ [128, 64]) whereas beta=0 torch.mm selects ampere_sgemm_32x128_nn.
+    if wt is not None:
+        out = torch.mm(x, wt)
+        if bias is not None:
+            out.add_(bias)
+        return out
     if _use_nn_weight_transpose(x):
-        wt = w2.t().contiguous()
-        return torch.addmm(bias, x, wt) if bias is not None else torch.mm(x, wt)
+        out = torch.mm(x, w2.t().contiguous())
+        if bias is not None:
+            out.add_(bias)
+        return out
     return F.linear(x, w2, bias)
 
 
+def _acc_param(acc, val):
+    if acc is None:
+        return val
+    acc.add_(val)
+    return acc
+
+
+def _acc_wgrad(acc, dy_nhwc, x_nhwc):
+    if acc is None:
+        return torch.matmul(dy_nhwc.t(), x_nhwc)
+    acc.addmm_(dy_nhwc.t(), x_nhwc)
+    return acc
+
+
 class _NHWCConv1Pre(torch.autograd.Function):
-    """Fused LN1 -> PW1_1 (NHWC cuBLAS SGEMM) -> GELU1_1 (NHWC->NCHW) with optional recompute."""
+    """Fused LN1 -> PW1_1 (NHWC cuBLAS SGEMM) -> GELU1_1 (NHWC->NCHW) with L2 slabbing & optional recompute."""
 
     @staticmethod
     def forward(ctx, x, ln_w, ln_b, pw_w, pw_b, eps, recompute):
         B, C, H, W = x.shape
-        ln_nhwc, mean, den = torch.ops.converse2d._channel_layernorm_nhwc_forward_stats(
-            x, ln_w, ln_b, eps)
+        ops = torch.ops.converse2d
         w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
-        pw_nhwc = _nhwc_linear(ln_nhwc, w2, pw_b)
-        out_nchw = torch.ops.converse2d._fused_gelu_nhwc_to_nchw_fwd(pw_nhwc, B, H, W)
-        if recompute:
-            ctx.save_for_backward(x, ln_w, ln_b, pw_w, pw_b)
+        ranges = _batch_slab_ranges(B, C, H, W, x.device)
+        if len(ranges) == 1:
+            ln_nhwc, mean, den = ops._channel_layernorm_nhwc_forward_stats(x, ln_w, ln_b, eps)
+            pw_nhwc = _nhwc_linear(ln_nhwc, w2, pw_b)
+            out_nchw = ops._fused_gelu_nhwc_to_nchw_fwd(pw_nhwc, B, H, W)
+            if recompute:
+                ctx.save_for_backward(x, ln_w, ln_b, pw_w, pw_b)
+            else:
+                ctx.save_for_backward(x, ln_w, ln_b, pw_w, pw_b, mean, den, ln_nhwc, pw_nhwc)
         else:
-            ctx.save_for_backward(x, ln_w, ln_b, pw_w, pw_b, mean, den, ln_nhwc, pw_nhwc)
+            out_nchw = torch.empty((B, pw_w.shape[0], H, W), device=x.device, dtype=x.dtype)
+            max_bs = max(b1 - b0 for b0, b1 in ranges)
+            wt = _prep_nn_weight(w2, max_bs * H * W, x.device)
+            saved = []
+            for b0, b1 in ranges:
+                xs = x[b0:b1]
+                ln_s, mean_s, den_s = ops._channel_layernorm_nhwc_forward_stats(xs, ln_w, ln_b, eps)
+                pw_s = _nhwc_linear(ln_s, w2, pw_b, wt)
+                ops._fused_gelu_nhwc_to_nchw_fwd_into(pw_s, b1 - b0, H, W, out_nchw[b0:b1])
+                if not recompute:
+                    saved.extend((mean_s, den_s, ln_s, pw_s))
+            if recompute:
+                ctx.save_for_backward(x, ln_w, ln_b, pw_w, pw_b)
+            else:
+                ctx.save_for_backward(x, ln_w, ln_b, pw_w, pw_b, *saved)
         ctx.eps = eps
         ctx.recompute = recompute
+        ctx.ranges = ranges
         ctx.set_materialize_grads(False)
         return out_nchw
 
@@ -654,32 +760,70 @@ class _NHWCConv1Pre(torch.autograd.Function):
         grad_out = grad_out.resolve_neg().resolve_conj().contiguous()
         need_x, need_lnw, need_lnb, need_pww, need_pwb = needs
         need_ln_any = need_x or need_lnw or need_lnb
-        if ctx.recompute:
-            x, ln_w, ln_b, pw_w, pw_b = ctx.saved_tensors
-            w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
-            ln_nhwc, mean, den = torch.ops.converse2d._channel_layernorm_nhwc_forward_stats(
-                x, ln_w, ln_b, ctx.eps)
-            pw_nhwc = _nhwc_linear(ln_nhwc, w2, pw_b)
-        else:
-            x, ln_w, ln_b, pw_w, pw_b, mean, den, ln_nhwc, pw_nhwc = ctx.saved_tensors
-            w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
+        ops = torch.ops.converse2d
+        ranges = ctx.ranges
+        if len(ranges) == 1:
+            if ctx.recompute:
+                x, ln_w, ln_b, pw_w, pw_b = ctx.saved_tensors
+                w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
+                ln_nhwc, mean, den = ops._channel_layernorm_nhwc_forward_stats(x, ln_w, ln_b, ctx.eps)
+                pw_nhwc = _nhwc_linear(ln_nhwc, w2, pw_b)
+            else:
+                x, ln_w, ln_b, pw_w, pw_b, mean, den, ln_nhwc, pw_nhwc = ctx.saved_tensors
+                w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
 
-        dpw_nhwc, dpw_b = torch.ops.converse2d._fused_gelu_nhwc_to_nchw_bwd(grad_out, pw_nhwc, need_pwb)
-        if not need_pwb:
-            dpw_b = None
-        dpw_w = torch.matmul(dpw_nhwc.t(), ln_nhwc).view_as(pw_w) if need_pww else None
-        dln_nhwc = torch.matmul(dpw_nhwc, w2) if need_ln_any else None
-        if need_ln_any:
-            dx, dln_w, dln_b = torch.ops.converse2d._channel_layernorm_nhwc_backward(
-                dln_nhwc, x, mean, den, ln_w, None, need_x, need_lnw, need_lnb)
-            if not need_x:
-                dx = None
-            if not need_lnw:
-                dln_w = None
-            if not need_lnb:
-                dln_b = None
-        else:
-            dx = dln_w = dln_b = None
+            dpw_nhwc, dpw_b = ops._fused_gelu_nhwc_to_nchw_bwd(grad_out, pw_nhwc, need_pwb)
+            if not need_pwb:
+                dpw_b = None
+            dpw_w = torch.matmul(dpw_nhwc.t(), ln_nhwc).view_as(pw_w) if need_pww else None
+            dln_nhwc = torch.matmul(dpw_nhwc, w2) if need_ln_any else None
+            if need_ln_any:
+                dx, dln_w, dln_b = ops._channel_layernorm_nhwc_backward(
+                    dln_nhwc, x, mean, den, ln_w, None, need_x, need_lnw, need_lnb)
+                if not need_x:
+                    dx = None
+                if not need_lnw:
+                    dln_w = None
+                if not need_lnb:
+                    dln_b = None
+            else:
+                dx = dln_w = dln_b = None
+            return dx, dln_w, dln_b, dpw_w, dpw_b, None, None
+
+        x, ln_w, ln_b, pw_w, pw_b = ctx.saved_tensors[:5]
+        saved_slabs = ctx.saved_tensors[5:]
+        w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
+        H, W = x.shape[2], x.shape[3]
+        max_bs = max(b1 - b0 for b0, b1 in ranges)
+        wt = _prep_nn_weight(w2, max_bs * H * W, x.device) if ctx.recompute else None
+        dx = torch.empty_like(x) if need_x else None
+        dln_w = dln_b = dpw_w2 = dpw_b = None
+
+        for idx, (b0, b1) in enumerate(ranges):
+            xs = x[b0:b1]
+            gs = grad_out[b0:b1]
+            if ctx.recompute:
+                ln_s, mean_s, den_s = ops._channel_layernorm_nhwc_forward_stats(xs, ln_w, ln_b, ctx.eps)
+                pw_s = _nhwc_linear(ln_s, w2, pw_b, wt)
+            else:
+                off = idx * 4
+                mean_s, den_s, ln_s, pw_s = saved_slabs[off:off + 4]
+            dpw_s, dpw_bs = ops._fused_gelu_nhwc_to_nchw_bwd(gs, pw_s, need_pwb)
+            if need_pwb:
+                dpw_b = _acc_param(dpw_b, dpw_bs)
+            if need_pww:
+                dpw_w2 = _acc_wgrad(dpw_w2, dpw_s, ln_s)
+            if need_ln_any:
+                dln_s = torch.matmul(dpw_s, w2)
+                dln_ws, dln_bs = ops._channel_layernorm_nhwc_backward_into(
+                    dln_s, xs, mean_s, den_s, ln_w, None,
+                    dx[b0:b1] if need_x else None, need_x, need_lnw, need_lnb)
+                if need_lnw:
+                    dln_w = _acc_param(dln_w, dln_ws)
+                if need_lnb:
+                    dln_b = _acc_param(dln_b, dln_bs)
+
+        dpw_w = dpw_w2.view_as(pw_w) if need_pww else None
         return dx, dln_w, dln_b, dpw_w, dpw_b, None, None
 
 
@@ -689,15 +833,35 @@ class _NHWCConv1Post(torch.autograd.Function):
     @staticmethod
     def forward(ctx, c_out, residual, alpha, pw_w, pw_b, recompute):
         c_out_c = c_out.resolve_neg().resolve_conj().contiguous()
-        gelu_nhwc = torch.ops.converse2d._fused_gelu_nchw_to_nhwc_fwd(c_out_c)
+        B, C, H, W = residual.shape
+        ops = torch.ops.converse2d
         w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
-        pw_nhwc = _nhwc_linear(gelu_nhwc, w2, pw_b)
-        out = torch.ops.converse2d._alpha_residual_nhwc_forward(alpha, pw_nhwc, residual)
-        if recompute:
-            ctx.save_for_backward(c_out, alpha, pw_w, pw_b)
+        ranges = _batch_slab_ranges(B, C, H, W, residual.device)
+        if len(ranges) == 1:
+            gelu_nhwc = ops._fused_gelu_nchw_to_nhwc_fwd(c_out_c)
+            pw_nhwc = _nhwc_linear(gelu_nhwc, w2, pw_b)
+            out = ops._alpha_residual_nhwc_forward(alpha, pw_nhwc, residual)
+            if recompute:
+                ctx.save_for_backward(c_out, alpha, pw_w, pw_b)
+            else:
+                ctx.save_for_backward(c_out, alpha, pw_w, pw_b, gelu_nhwc, pw_nhwc)
         else:
-            ctx.save_for_backward(c_out, alpha, pw_w, pw_b, gelu_nhwc, pw_nhwc)
+            out = torch.empty_like(residual)
+            max_bs = max(b1 - b0 for b0, b1 in ranges)
+            wt = _prep_nn_weight(w2, max_bs * H * W, residual.device)
+            saved = []
+            for b0, b1 in ranges:
+                gelu_s = ops._fused_gelu_nchw_to_nhwc_fwd(c_out_c[b0:b1])
+                pw_s = _nhwc_linear(gelu_s, w2, pw_b, wt)
+                ops._alpha_residual_nhwc_forward_into(alpha, pw_s, residual[b0:b1], out[b0:b1])
+                if not recompute:
+                    saved.extend((gelu_s, pw_s))
+            if recompute:
+                ctx.save_for_backward(c_out, alpha, pw_w, pw_b)
+            else:
+                ctx.save_for_backward(c_out, alpha, pw_w, pw_b, *saved)
         ctx.recompute = recompute
+        ctx.ranges = ranges
         ctx.set_materialize_grads(False)
         return out
 
@@ -726,54 +890,115 @@ class _NHWCConv1Post(torch.autograd.Function):
         if not (need_c or need_a or need_pww or need_pwb):
             return None, d_res, None, None, None, None
 
-        if ctx.recompute:
-            c_out, alpha, pw_w, pw_b = ctx.saved_tensors
-            c_out_c = c_out.resolve_neg().resolve_conj().contiguous()
-            w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
-            gelu_nhwc = torch.ops.converse2d._fused_gelu_nchw_to_nhwc_fwd(c_out_c) if (need_a or need_pww) else None
-            pw_nhwc = _nhwc_linear(gelu_nhwc, w2, pw_b) if need_a else torch.empty((0, 0), device=c_out.device)
-        else:
-            c_out, alpha, pw_w, pw_b, gelu_nhwc, pw_nhwc = ctx.saved_tensors
-            c_out_c = c_out.resolve_neg().resolve_conj().contiguous()
-            w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
-
+        ops = torch.ops.converse2d
+        ranges = ctx.ranges
         need_branch = need_c or need_pww
-        d_alpha, dpw_nhwc, dpw_b = torch.ops.converse2d._alpha_residual_nhwc_backward(
-            grad_out, alpha, pw_nhwc, need_a, need_branch, need_pwb)
-        if not need_a:
-            d_alpha = None
-        if not need_pwb:
-            dpw_b = None
-        dpw_w = torch.matmul(dpw_nhwc.t(), gelu_nhwc).view_as(pw_w) if need_pww else None
-        dgelu_nhwc = torch.matmul(dpw_nhwc, w2) if need_c else None
-        dc_out = torch.ops.converse2d._fused_gelu_nchw_to_nhwc_bwd(dgelu_nhwc, c_out_c) if need_c else None
+        if len(ranges) == 1:
+            if ctx.recompute:
+                c_out, alpha, pw_w, pw_b = ctx.saved_tensors
+                c_out_c = c_out.resolve_neg().resolve_conj().contiguous()
+                w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
+                gelu_nhwc = ops._fused_gelu_nchw_to_nhwc_fwd(c_out_c) if (need_a or need_pww) else None
+                pw_nhwc = _nhwc_linear(gelu_nhwc, w2, pw_b) if need_a else torch.empty((0, 0), device=c_out.device)
+            else:
+                c_out, alpha, pw_w, pw_b, gelu_nhwc, pw_nhwc = ctx.saved_tensors
+                c_out_c = c_out.resolve_neg().resolve_conj().contiguous()
+                w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
+
+            d_alpha, dpw_nhwc, dpw_b = ops._alpha_residual_nhwc_backward(
+                grad_out, alpha, pw_nhwc, need_a, need_branch, need_pwb)
+            if not need_a:
+                d_alpha = None
+            if not need_pwb:
+                dpw_b = None
+            dpw_w = torch.matmul(dpw_nhwc.t(), gelu_nhwc).view_as(pw_w) if need_pww else None
+            dgelu_nhwc = torch.matmul(dpw_nhwc, w2) if need_c else None
+            dc_out = ops._fused_gelu_nchw_to_nhwc_bwd(dgelu_nhwc, c_out_c) if need_c else None
+            return dc_out, d_res, d_alpha, dpw_w, dpw_b, None
+
+        c_out, alpha, pw_w, pw_b = ctx.saved_tensors[:4]
+        saved_slabs = ctx.saved_tensors[4:]
+        c_out_c = c_out.resolve_neg().resolve_conj().contiguous()
+        w2 = pw_w.view(pw_w.shape[0], pw_w.shape[1])
+        H, W = c_out_c.shape[2], c_out_c.shape[3]
+        max_bs = max(b1 - b0 for b0, b1 in ranges)
+        wt = _prep_nn_weight(w2, max_bs * H * W, c_out_c.device) if (ctx.recompute and need_a) else None
+        empty_00 = torch.empty((0, 0), device=c_out_c.device) if (ctx.recompute and not need_a) else None
+        dc_out = torch.empty_like(c_out_c) if need_c else None
+        d_alpha = dpw_w2 = dpw_b = None
+
+        for idx, (b0, b1) in enumerate(ranges):
+            cs = c_out_c[b0:b1]
+            gs = grad_out[b0:b1]
+            if ctx.recompute:
+                gelu_s = ops._fused_gelu_nchw_to_nhwc_fwd(cs) if (need_a or need_pww) else None
+                pw_s = _nhwc_linear(gelu_s, w2, pw_b, wt) if need_a else empty_00
+            else:
+                off = idx * 2
+                gelu_s, pw_s = saved_slabs[off:off + 2]
+            da_s, dpw_s, db_s = ops._alpha_residual_nhwc_backward(
+                gs, alpha, pw_s, need_a, need_branch, need_pwb)
+            if need_a:
+                d_alpha = _acc_param(d_alpha, da_s)
+            if need_pwb:
+                dpw_b = _acc_param(dpw_b, db_s)
+            if need_pww:
+                dpw_w2 = _acc_wgrad(dpw_w2, dpw_s, gelu_s)
+            if need_c:
+                dgelu_s = torch.matmul(dpw_s, w2)
+                ops._fused_gelu_nchw_to_nhwc_bwd_into(dgelu_s, cs, dc_out[b0:b1])
+
+        dpw_w = dpw_w2.view_as(pw_w) if need_pww else None
         return dc_out, d_res, d_alpha, dpw_w, dpw_b, None
 
 
 class _NHWCConv2FFN(torch.autograd.Function):
     """Pure-channel FFN: LN2 -> PW2_1 -> GELU2_1 -> PW2_2 -> alpha2 * out + x1.
 
-    Executes entirely in contiguous NHWC cuBLAS SGEMM with fused residual gradient
-    accumulation in LN2 backward and optional single-tensor selective recomputation.
+    Executes entirely in contiguous NHWC cuBLAS SGEMM with L2-resident batch slabbing,
+    fused residual gradient accumulation in LN2 backward, and optional recomputation.
     """
 
     @staticmethod
     def forward(ctx, x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b, eps, recompute):
-        ln_nhwc, mean, den = torch.ops.converse2d._channel_layernorm_nhwc_forward_stats(
-            x1, ln_w, ln_b, eps)
+        B, C, H, W = x1.shape
+        ops = torch.ops.converse2d
         w1 = pw1_w.view(pw1_w.shape[0], pw1_w.shape[1])
         w2 = pw2_w.view(pw2_w.shape[0], pw2_w.shape[1])
-        h1_nhwc = _nhwc_linear(ln_nhwc, w1, pw1_b)
-        g1_nhwc = F.gelu(h1_nhwc)
-        h2_nhwc = _nhwc_linear(g1_nhwc, w2, pw2_b)
-        out = torch.ops.converse2d._alpha_residual_nhwc_forward(alpha, h2_nhwc, x1)
-        if recompute:
-            ctx.save_for_backward(x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b)
+        ranges = _batch_slab_ranges(B, C, H, W, x1.device)
+        if len(ranges) == 1:
+            ln_nhwc, mean, den = ops._channel_layernorm_nhwc_forward_stats(x1, ln_w, ln_b, eps)
+            h1_nhwc = _nhwc_linear(ln_nhwc, w1, pw1_b)
+            g1_nhwc = F.gelu(h1_nhwc)
+            h2_nhwc = _nhwc_linear(g1_nhwc, w2, pw2_b)
+            out = ops._alpha_residual_nhwc_forward(alpha, h2_nhwc, x1)
+            if recompute:
+                ctx.save_for_backward(x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b)
+            else:
+                ctx.save_for_backward(x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b,
+                                      mean, den, ln_nhwc, h1_nhwc, g1_nhwc, h2_nhwc)
         else:
-            ctx.save_for_backward(x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b,
-                                  mean, den, ln_nhwc, h1_nhwc, g1_nhwc, h2_nhwc)
+            out = torch.empty_like(x1)
+            max_bs = max(b1 - b0 for b0, b1 in ranges)
+            wt1 = _prep_nn_weight(w1, max_bs * H * W, x1.device)
+            wt2 = _prep_nn_weight(w2, max_bs * H * W, x1.device)
+            saved = []
+            for b0, b1 in ranges:
+                xs = x1[b0:b1]
+                ln_s, mean_s, den_s = ops._channel_layernorm_nhwc_forward_stats(xs, ln_w, ln_b, eps)
+                h1_s = _nhwc_linear(ln_s, w1, pw1_b, wt1)
+                g1_s = F.gelu(h1_s)
+                h2_s = _nhwc_linear(g1_s, w2, pw2_b, wt2)
+                ops._alpha_residual_nhwc_forward_into(alpha, h2_s, xs, out[b0:b1])
+                if not recompute:
+                    saved.extend((mean_s, den_s, ln_s, h1_s, g1_s, h2_s))
+            if recompute:
+                ctx.save_for_backward(x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b)
+            else:
+                ctx.save_for_backward(x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b, *saved)
         ctx.eps = eps
         ctx.recompute = recompute
+        ctx.ranges = ranges
         ctx.set_materialize_grads(False)
         return out
 
@@ -798,50 +1023,106 @@ class _NHWCConv2FFN(torch.autograd.Function):
         need_ln_any = need_x or need_lnw or need_lnb
         need_pw1_any = need_ln_any or need_w1 or need_b1
         need_pw2_branch = need_pw1_any or need_w2
+        if not (need_pw2_branch or need_a or need_b2):
+            return (None,) * 10
 
-        if ctx.recompute:
-            x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b = ctx.saved_tensors
-            w1 = pw1_w.view(pw1_w.shape[0], pw1_w.shape[1])
-            w2 = pw2_w.view(pw2_w.shape[0], pw2_w.shape[1])
-            ln_nhwc, mean, den = torch.ops.converse2d._channel_layernorm_nhwc_forward_stats(
-                x1, ln_w, ln_b, ctx.eps)
-            h1_nhwc = _nhwc_linear(ln_nhwc, w1, pw1_b)
-            g1_nhwc = F.gelu(h1_nhwc) if (need_a or need_w2) else None
-            h2_nhwc = _nhwc_linear(g1_nhwc, w2, pw2_b) if need_a else torch.empty((0, 0), device=x1.device)
-        else:
-            (x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b,
-             mean, den, ln_nhwc, h1_nhwc, g1_nhwc, h2_nhwc) = ctx.saved_tensors
-            w1 = pw1_w.view(pw1_w.shape[0], pw1_w.shape[1])
-            w2 = pw2_w.view(pw2_w.shape[0], pw2_w.shape[1])
+        ops = torch.ops.converse2d
+        ranges = ctx.ranges
+        if len(ranges) == 1:
+            if ctx.recompute:
+                x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b = ctx.saved_tensors
+                w1 = pw1_w.view(pw1_w.shape[0], pw1_w.shape[1])
+                w2 = pw2_w.view(pw2_w.shape[0], pw2_w.shape[1])
+                ln_nhwc, mean, den = ops._channel_layernorm_nhwc_forward_stats(x1, ln_w, ln_b, ctx.eps)
+                h1_nhwc = _nhwc_linear(ln_nhwc, w1, pw1_b)
+                g1_nhwc = F.gelu(h1_nhwc) if (need_a or need_w2) else None
+                h2_nhwc = _nhwc_linear(g1_nhwc, w2, pw2_b) if need_a else torch.empty((0, 0), device=x1.device)
+            else:
+                (x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b,
+                 mean, den, ln_nhwc, h1_nhwc, g1_nhwc, h2_nhwc) = ctx.saved_tensors
+                w1 = pw1_w.view(pw1_w.shape[0], pw1_w.shape[1])
+                w2 = pw2_w.view(pw2_w.shape[0], pw2_w.shape[1])
 
-        d_alpha, dh2_nhwc, db2 = torch.ops.converse2d._alpha_residual_nhwc_backward(
-            grad_out, alpha, h2_nhwc, need_a, need_pw2_branch, need_b2)
-        if not need_a:
-            d_alpha = None
-        if not need_b2:
-            db2 = None
-        dw2 = torch.matmul(dh2_nhwc.t(), g1_nhwc).view_as(pw2_w) if need_w2 else None
-        dg1_nhwc = torch.matmul(dh2_nhwc, w2) if need_pw1_any else None
-        if need_pw1_any:
-            dh1_nhwc, db1 = torch.ops.converse2d._fused_gelu_nhwc_bwd_bias(dg1_nhwc, h1_nhwc, need_b1)
-            if not need_b1:
-                db1 = None
-        else:
-            dh1_nhwc = db1 = None
-        dw1 = torch.matmul(dh1_nhwc.t(), ln_nhwc).view_as(pw1_w) if need_w1 else None
-        dln_nhwc = torch.matmul(dh1_nhwc, w1) if need_ln_any else None
-        if need_ln_any:
-            dx1, dln_w, dln_b = torch.ops.converse2d._channel_layernorm_nhwc_backward(
-                dln_nhwc, x1, mean, den, ln_w, grad_out if need_x else None,
-                need_x, need_lnw, need_lnb)
-            if not need_x:
-                dx1 = None
-            if not need_lnw:
-                dln_w = None
-            if not need_lnb:
-                dln_b = None
-        else:
-            dx1 = dln_w = dln_b = None
+            d_alpha, dh2_nhwc, db2 = ops._alpha_residual_nhwc_backward(
+                grad_out, alpha, h2_nhwc, need_a, need_pw2_branch, need_b2)
+            if not need_a:
+                d_alpha = None
+            if not need_b2:
+                db2 = None
+            dw2 = torch.matmul(dh2_nhwc.t(), g1_nhwc).view_as(pw2_w) if need_w2 else None
+            dg1_nhwc = torch.matmul(dh2_nhwc, w2) if need_pw1_any else None
+            if need_pw1_any:
+                dh1_nhwc, db1 = ops._fused_gelu_nhwc_bwd_bias(dg1_nhwc, h1_nhwc, need_b1)
+                if not need_b1:
+                    db1 = None
+            else:
+                dh1_nhwc = db1 = None
+            dw1 = torch.matmul(dh1_nhwc.t(), ln_nhwc).view_as(pw1_w) if need_w1 else None
+            dln_nhwc = torch.matmul(dh1_nhwc, w1) if need_ln_any else None
+            if need_ln_any:
+                dx1, dln_w, dln_b = ops._channel_layernorm_nhwc_backward(
+                    dln_nhwc, x1, mean, den, ln_w, grad_out if need_x else None,
+                    need_x, need_lnw, need_lnb)
+                if not need_x:
+                    dx1 = None
+                if not need_lnw:
+                    dln_w = None
+                if not need_lnb:
+                    dln_b = None
+            else:
+                dx1 = dln_w = dln_b = None
+            return dx1, d_alpha, dln_w, dln_b, dw1, db1, dw2, db2, None, None
+
+        x1, alpha, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b = ctx.saved_tensors[:8]
+        saved_slabs = ctx.saved_tensors[8:]
+        w1 = pw1_w.view(pw1_w.shape[0], pw1_w.shape[1])
+        w2 = pw2_w.view(pw2_w.shape[0], pw2_w.shape[1])
+        H, W = x1.shape[2], x1.shape[3]
+        max_bs = max(b1 - b0 for b0, b1 in ranges)
+        wt1 = _prep_nn_weight(w1, max_bs * H * W, x1.device) if ctx.recompute else None
+        wt2 = _prep_nn_weight(w2, max_bs * H * W, x1.device) if (ctx.recompute and need_a) else None
+        empty_00 = torch.empty((0, 0), device=x1.device) if (ctx.recompute and not need_a) else None
+        dx1 = torch.empty_like(x1) if need_x else None
+        d_alpha = dln_w = dln_b = dw1_2 = db1 = dw2_2 = db2 = None
+
+        for idx, (b0, b1) in enumerate(ranges):
+            xs = x1[b0:b1]
+            gs = grad_out[b0:b1]
+            if ctx.recompute:
+                ln_s, mean_s, den_s = ops._channel_layernorm_nhwc_forward_stats(xs, ln_w, ln_b, ctx.eps)
+                h1_s = _nhwc_linear(ln_s, w1, pw1_b, wt1)
+                g1_s = F.gelu(h1_s) if (need_a or need_w2) else None
+                h2_s = _nhwc_linear(g1_s, w2, pw2_b, wt2) if need_a else empty_00
+            else:
+                off = idx * 6
+                mean_s, den_s, ln_s, h1_s, g1_s, h2_s = saved_slabs[off:off + 6]
+            da_s, dh2_s, db2_s = ops._alpha_residual_nhwc_backward(
+                gs, alpha, h2_s, need_a, need_pw2_branch, need_b2)
+            if need_a:
+                d_alpha = _acc_param(d_alpha, da_s)
+            if need_b2:
+                db2 = _acc_param(db2, db2_s)
+            if need_w2:
+                dw2_2 = _acc_wgrad(dw2_2, dh2_s, g1_s)
+            if need_pw1_any:
+                dg1_s = torch.matmul(dh2_s, w2)
+                dh1_s, db1_s = ops._fused_gelu_nhwc_bwd_bias(dg1_s, h1_s, need_b1)
+                if need_b1:
+                    db1 = _acc_param(db1, db1_s)
+                if need_w1:
+                    dw1_2 = _acc_wgrad(dw1_2, dh1_s, ln_s)
+                if need_ln_any:
+                    dln_s = torch.matmul(dh1_s, w1)
+                    dln_ws, dln_bs = ops._channel_layernorm_nhwc_backward_into(
+                        dln_s, xs, mean_s, den_s, ln_w, gs if need_x else None,
+                        dx1[b0:b1] if need_x else None, need_x, need_lnw, need_lnb)
+                    if need_lnw:
+                        dln_w = _acc_param(dln_w, dln_ws)
+                    if need_lnb:
+                        dln_b = _acc_param(dln_b, dln_bs)
+
+        dw1 = dw1_2.view_as(pw1_w) if need_w1 else None
+        dw2 = dw2_2.view_as(pw2_w) if need_w2 else None
         return dx1, d_alpha, dln_w, dln_b, dw1, db1, dw2, db2, None, None
 
 
@@ -875,21 +1156,56 @@ class ConverseBlockAlphaVariant(nn.Module):
             ln2, pw2_1, _, pw2_2 = self.conv2
             if not torch.is_grad_enabled():
                 B, C, H, W = x.shape
-                h, _, _ = torch.ops.converse2d._channel_layernorm_nhwc_forward_stats(
-                    x, ln1.weight, ln1.bias, float(ln1.eps))
-                h = _nhwc_linear(h, pw1_1.weight.view(2 * C, C), pw1_1.bias)
-                h = torch.ops.converse2d._fused_gelu_nhwc_to_nchw_fwd(h, B, H, W)
-                h = conv2d_op(h)
-                h = torch.ops.converse2d._fused_gelu_nchw_to_nhwc_fwd(
-                    h.resolve_neg().resolve_conj().contiguous())
-                h = _nhwc_linear(h, pw1_2.weight.view(C, 2 * C), pw1_2.bias)
-                x = torch.ops.converse2d._alpha_residual_nhwc_forward(self.alpha1, h, x)
-                h, _, _ = torch.ops.converse2d._channel_layernorm_nhwc_forward_stats(
-                    x, ln2.weight, ln2.bias, float(ln2.eps))
-                h = _nhwc_linear(h, pw2_1.weight.view(2 * C, C), pw2_1.bias)
-                h = F.gelu(h)
-                h = _nhwc_linear(h, pw2_2.weight.view(C, 2 * C), pw2_2.bias)
-                return torch.ops.converse2d._alpha_residual_nhwc_forward(self.alpha2, h, x)
+                ops = torch.ops.converse2d
+                w1_1 = pw1_1.weight.view(2 * C, C)
+                w1_2 = pw1_2.weight.view(C, 2 * C)
+                w2_1 = pw2_1.weight.view(2 * C, C)
+                w2_2 = pw2_2.weight.view(C, 2 * C)
+                can_slab_conv = isinstance(conv2d_op, Converse2D) and conv2d_op.weight.shape[0] == 1
+                ranges = _batch_slab_ranges(B, C, H, W, x.device, live_planes=5) if can_slab_conv else ((0, B),)
+                if len(ranges) == 1:
+                    h, _, _ = ops._channel_layernorm_nhwc_forward_stats(
+                        x, ln1.weight, ln1.bias, float(ln1.eps))
+                    h = _nhwc_linear(h, w1_1, pw1_1.bias)
+                    h = ops._fused_gelu_nhwc_to_nchw_fwd(h, B, H, W)
+                    h = conv2d_op(h)
+                    h = ops._fused_gelu_nchw_to_nhwc_fwd(
+                        h.resolve_neg().resolve_conj().contiguous())
+                    h = _nhwc_linear(h, w1_2, pw1_2.bias)
+                    x = ops._alpha_residual_nhwc_forward(self.alpha1, h, x)
+                    h, _, _ = ops._channel_layernorm_nhwc_forward_stats(
+                        x, ln2.weight, ln2.bias, float(ln2.eps))
+                    h = _nhwc_linear(h, w2_1, pw2_1.bias)
+                    h = F.gelu(h)
+                    h = _nhwc_linear(h, w2_2, pw2_2.bias)
+                    return ops._alpha_residual_nhwc_forward(self.alpha2, h, x)
+
+                out = torch.empty_like(x)
+                max_bs = max(b1 - b0 for b0, b1 in ranges)
+                slab_m = max_bs * H * W
+                wt1_1 = _prep_nn_weight(w1_1, slab_m, x.device)
+                wt1_2 = _prep_nn_weight(w1_2, slab_m, x.device)
+                wt2_1 = _prep_nn_weight(w2_1, slab_m, x.device)
+                wt2_2 = _prep_nn_weight(w2_2, slab_m, x.device)
+                for b0, b1 in ranges:
+                    xs = x[b0:b1]
+                    bs = b1 - b0
+                    h, _, _ = ops._channel_layernorm_nhwc_forward_stats(
+                        xs, ln1.weight, ln1.bias, float(ln1.eps))
+                    h = _nhwc_linear(h, w1_1, pw1_1.bias, wt1_1)
+                    h = ops._fused_gelu_nhwc_to_nchw_fwd(h, bs, H, W)
+                    h = conv2d_op(h)
+                    h = ops._fused_gelu_nchw_to_nhwc_fwd(
+                        h.resolve_neg().resolve_conj().contiguous())
+                    h = _nhwc_linear(h, w1_2, pw1_2.bias, wt1_2)
+                    x1s = ops._alpha_residual_nhwc_forward(self.alpha1, h, xs)
+                    h, _, _ = ops._channel_layernorm_nhwc_forward_stats(
+                        x1s, ln2.weight, ln2.bias, float(ln2.eps))
+                    h = _nhwc_linear(h, w2_1, pw2_1.bias, wt2_1)
+                    h = F.gelu(h)
+                    h = _nhwc_linear(h, w2_2, pw2_2.bias, wt2_2)
+                    ops._alpha_residual_nhwc_forward_into(self.alpha2, h, x1s, out[b0:b1])
+                return out
 
             recompute_mode = _periph_recompute_mode(self)
             recompute_pre_post = recompute_mode == "full"

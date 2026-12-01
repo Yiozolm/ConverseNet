@@ -29,6 +29,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_nhwc_backward(
     const at::Tensor& denominator, const at::Tensor& weight,
     const c10::optional<at::Tensor>& residual_grad,
     bool needs_input, bool needs_weight, bool needs_bias);
+std::tuple<at::Tensor, at::Tensor> channel_layernorm_nhwc_backward_into(
+    const at::Tensor& grad_nhwc, const at::Tensor& input, const at::Tensor& mean,
+    const at::Tensor& denominator, const at::Tensor& weight,
+    const c10::optional<at::Tensor>& residual_grad,
+    const c10::optional<at::Tensor>& out_dx,
+    bool needs_input, bool needs_weight, bool needs_bias);
 
 #ifdef CONVERSE2D_WITH_CUDA
 at::Tensor channel_layernorm_cuda(const at::Tensor& input, const at::Tensor& weight,
@@ -40,7 +46,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_backward_cuda(
     const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& mean,
     const at::Tensor& denominator, const at::Tensor& weight,
     bool needs_input, bool needs_weight, bool needs_bias,
-    bool grad_nhwc = false, const at::Tensor* residual_grad = nullptr);
+    bool grad_nhwc = false, const at::Tensor* residual_grad = nullptr,
+    at::Tensor* out_dx_opt = nullptr);
 #endif
 
 } // namespace converse2d::peripheral

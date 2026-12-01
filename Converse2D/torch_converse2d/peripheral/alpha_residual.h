@@ -20,6 +20,8 @@ at::Tensor channel_affine(const at::Tensor& scale, const at::Tensor& input,
 // Backward simultaneously produces (d_alpha [1, C, 1, 1], d_branch_nhwc [B*H*W, C], d_bias_pw [C]).
 at::Tensor alpha_residual_nhwc_forward(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
                                        const at::Tensor& residual);
+void alpha_residual_nhwc_forward_into(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+                                      const at::Tensor& residual, at::Tensor out);
 std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward(
     const at::Tensor& grad_output, const at::Tensor& alpha, const at::Tensor& branch_nhwc,
     bool needs_alpha, bool needs_branch, bool needs_bias);
@@ -31,7 +33,7 @@ std::tuple<at::Tensor, at::Tensor> alpha_residual_backward_cuda(
     const at::Tensor& grad_output, const at::Tensor& alpha, const at::Tensor& branch,
     bool needs_alpha, bool needs_branch);
 at::Tensor alpha_residual_nhwc_forward_cuda(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
-                                            const at::Tensor& residual);
+                                            const at::Tensor& residual, at::Tensor* out_opt = nullptr);
 std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward_cuda(
     const at::Tensor& grad_output, const at::Tensor& alpha, const at::Tensor& branch_nhwc,
     bool needs_alpha, bool needs_branch, bool needs_bias);

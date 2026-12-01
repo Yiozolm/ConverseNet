@@ -40,6 +40,21 @@ at::Tensor fused_gelu_nhwc_to_nchw_fwd(
 #endif
 }
 
+void fused_gelu_nhwc_to_nchw_fwd_into(
+    const at::Tensor& x_nhwc, int64_t B, int64_t H, int64_t W, at::Tensor out) {
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(plain_cuda(x_nhwc) && plain_cuda(out) && x_nhwc.dim() == 2 &&
+                B > 0 && H > 0 && W > 0 && x_nhwc.size(0) == B * H * W &&
+                out.sizes() == at::IntArrayRef({B, x_nhwc.size(1), H, W}) &&
+                out.device() == x_nhwc.device(),
+                "fused_gelu_nhwc_to_nchw_fwd_into requires matching contiguous CUDA FP32 out buffer");
+    c10::cuda::CUDAGuard guard(x_nhwc.device());
+    fused_gelu_nhwc_to_nchw_fwd_cuda(x_nhwc, B, H, W, &out);
+#else
+    TORCH_CHECK(false, "fused_gelu_nhwc_to_nchw_fwd_into requires the CUDA build");
+#endif
+}
+
 std::tuple<at::Tensor, at::Tensor> fused_gelu_nhwc_to_nchw_bwd(
     const at::Tensor& dy_nchw, const at::Tensor& x_nhwc, bool needs_bias) {
 #ifdef CONVERSE2D_WITH_CUDA
@@ -80,6 +95,23 @@ at::Tensor fused_gelu_nchw_to_nhwc_bwd(
     return fused_gelu_nchw_to_nhwc_bwd_cuda(dy_nhwc, x_nchw);
 #else
     TORCH_CHECK(false, "fused_gelu_nchw_to_nhwc_bwd requires the CUDA build");
+#endif
+}
+
+void fused_gelu_nchw_to_nhwc_bwd_into(
+    const at::Tensor& dy_nhwc, const at::Tensor& x_nchw, at::Tensor out) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const int64_t b = x_nchw.size(0), c = x_nchw.size(1), hw = x_nchw.size(2) * x_nchw.size(3);
+    TORCH_CHECK(plain_cuda(dy_nhwc) && plain_cuda(x_nchw) && plain_cuda(out) &&
+                x_nchw.dim() == 4 && dy_nhwc.dim() == 2 &&
+                dy_nhwc.size(0) == b * hw && dy_nhwc.size(1) == c &&
+                out.sizes() == x_nchw.sizes() &&
+                dy_nhwc.device() == x_nchw.device() && out.device() == x_nchw.device(),
+                "fused_gelu_nchw_to_nhwc_bwd_into requires matching contiguous CUDA FP32 out buffer");
+    c10::cuda::CUDAGuard guard(x_nchw.device());
+    fused_gelu_nchw_to_nhwc_bwd_cuda(dy_nhwc, x_nchw, &out);
+#else
+    TORCH_CHECK(false, "fused_gelu_nchw_to_nhwc_bwd_into requires the CUDA build");
 #endif
 }
 

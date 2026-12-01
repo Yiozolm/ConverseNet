@@ -153,6 +153,24 @@ at::Tensor alpha_residual_nhwc_forward(const at::Tensor& alpha, const at::Tensor
 #endif
 }
 
+void alpha_residual_nhwc_forward_into(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+                                      const at::Tensor& residual, at::Tensor out) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const int64_t b = residual.size(0), c = residual.size(1), hw = residual.size(2) * residual.size(3);
+    TORCH_CHECK(plain_cuda(alpha) && plain_cuda(branch_nhwc) && plain_cuda(residual) && plain_cuda(out) &&
+                residual.dim() == 4 && branch_nhwc.dim() == 2 &&
+                branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c &&
+                alpha.numel() == c && out.sizes() == residual.sizes() &&
+                alpha.device() == residual.device() && branch_nhwc.device() == residual.device() &&
+                out.device() == residual.device(),
+                "alpha_residual_nhwc_forward_into expects contiguous CUDA FP32 matching out buffer");
+    c10::cuda::CUDAGuard guard(residual.device());
+    alpha_residual_nhwc_forward_cuda(alpha, branch_nhwc, residual, &out);
+#else
+    TORCH_CHECK(false, "alpha_residual_nhwc_forward_into requires the CUDA build");
+#endif
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward(
     const at::Tensor& grad_output, const at::Tensor& alpha, const at::Tensor& branch_nhwc,
     bool needs_alpha, bool needs_branch, bool needs_bias) {

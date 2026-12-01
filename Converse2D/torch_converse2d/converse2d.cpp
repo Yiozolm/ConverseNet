@@ -9,6 +9,27 @@
 #include "training/full_spectrum/full_fusion.h"
 #include "training/half_spectrum/half_training.h"
 #include <torch/extension.h>
+#ifdef CONVERSE2D_WITH_CUDA
+#include <cuda_runtime.h>
+static double device_fp32_ridge_point(int64_t device_index) {
+    const int dev = static_cast<int>(device_index);
+    int sm = 0, major = 0, minor = 0, core_khz = 0, mem_khz = 0, bus_bits = 0;
+    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&core_khz, cudaDevAttrClockRate, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev) != cudaSuccess ||
+        sm <= 0 || core_khz <= 0 || mem_khz <= 0 || bus_bits <= 0) {
+        return 0.0;
+    }
+    // Official FP32 CUDA cores/SM by SM generation (Volta/Turing/GA100=64; GA10x/Ada/Hopper/Blackwell=128).
+    const int cores_per_sm = (major == 7 || (major == 8 && minor == 0)) ? 64 : 128;
+    const double fp32_gflops = double(sm) * double(cores_per_sm) * 2.0 * (double(core_khz) * 1e-6);
+    const double bw_gbps = 2.0 * (double(mem_khz) * 1e-6) * (double(bus_bits) / 8.0);
+    return fp32_gflops / bw_gbps;
+}
+#endif
 TORCH_LIBRARY(converse2d, m) {
     m.def("forward(Tensor x, Tensor x0, Tensor weight, Tensor bias, int scale, "
           "float eps=1e-5, str variant='v7') -> Tensor");
@@ -22,6 +43,8 @@ TORCH_LIBRARY(converse2d, m) {
           "Tensor");
     m.def("_alpha_residual_nhwc_forward(Tensor alpha, Tensor branch_nhwc, "
           "Tensor residual) -> Tensor");
+    m.def("_alpha_residual_nhwc_forward_into(Tensor alpha, Tensor branch_nhwc, "
+          "Tensor residual, Tensor(a!) out) -> ()");
     m.def("_alpha_residual_nhwc_backward(Tensor grad_output, Tensor alpha, "
           "Tensor branch_nhwc, bool needs_alpha, bool needs_branch, "
           "bool needs_bias) -> (Tensor, Tensor, Tensor)");
@@ -39,13 +62,19 @@ TORCH_LIBRARY(converse2d, m) {
           "Tensor mean, Tensor denominator, Tensor weight, Tensor? residual_grad, "
           "bool needs_input, bool needs_weight, bool needs_bias) -> "
           "(Tensor, Tensor, Tensor)");
+    m.def("_channel_layernorm_nhwc_backward_into(Tensor grad_nhwc, Tensor input, "
+          "Tensor mean, Tensor denominator, Tensor weight, Tensor? residual_grad, "
+          "Tensor(a!)? out_dx, bool needs_input, bool needs_weight, "
+          "bool needs_bias) -> (Tensor, Tensor)");
     m.def("_fused_gelu_nhwc_bwd_bias(Tensor dy_nhwc, Tensor x_nhwc, "
           "bool needs_bias) -> (Tensor, Tensor)");
     m.def("_fused_gelu_nhwc_to_nchw_fwd(Tensor x_nhwc, int B, int H, int W) -> Tensor");
+    m.def("_fused_gelu_nhwc_to_nchw_fwd_into(Tensor x_nhwc, int B, int H, int W, Tensor(a!) out) -> ()");
     m.def("_fused_gelu_nhwc_to_nchw_bwd(Tensor dy_nchw, Tensor x_nhwc, "
           "bool needs_bias) -> (Tensor, Tensor)");
     m.def("_fused_gelu_nchw_to_nhwc_fwd(Tensor x_nchw) -> Tensor");
     m.def("_fused_gelu_nchw_to_nhwc_bwd(Tensor dy_nhwc, Tensor x_nchw) -> Tensor");
+    m.def("_fused_gelu_nchw_to_nhwc_bwd_into(Tensor dy_nhwc, Tensor x_nchw, Tensor(a!) out) -> ()");
     m.def("_pointwise_wgrad(Tensor grad_output, Tensor input) -> Tensor");
 #ifdef CONVERSE2D_WITH_CUDA
     m.def("_training_full_spectral(Tensor y, Tensor p, Tensor k, Tensor "
@@ -57,6 +86,7 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_training_half_spectral(Tensor y, Tensor p, Tensor k, Tensor regularizer, int H, int W, int scale) -> Tensor");
     m.def("_training_product_pattern() -> Tensor");
     m.def("_fixed_filter_kind(int height, int width) -> int");
+    m.def("_device_fp32_ridge_point(int device) -> float");
 #endif
     m.def("_set_inference_path(str path) -> str");
     m.def("_set_training_path(str path) -> str");
@@ -75,6 +105,8 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
            TORCH_FN(converse2d::peripheral::alpha_residual_fused));
     m.impl("_alpha_residual_nhwc_forward",
            TORCH_FN(converse2d::peripheral::alpha_residual_nhwc_forward));
+    m.impl("_alpha_residual_nhwc_forward_into",
+           TORCH_FN(converse2d::peripheral::alpha_residual_nhwc_forward_into));
     m.impl("_alpha_residual_nhwc_backward",
            TORCH_FN(converse2d::peripheral::alpha_residual_nhwc_backward));
     m.impl("_channel_affine", TORCH_FN(converse2d::peripheral::channel_affine));
@@ -88,16 +120,22 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
            TORCH_FN(converse2d::peripheral::channel_layernorm_nhwc_forward_stats));
     m.impl("_channel_layernorm_nhwc_backward",
            TORCH_FN(converse2d::peripheral::channel_layernorm_nhwc_backward));
+    m.impl("_channel_layernorm_nhwc_backward_into",
+           TORCH_FN(converse2d::peripheral::channel_layernorm_nhwc_backward_into));
     m.impl("_fused_gelu_nhwc_bwd_bias",
            TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_bwd_bias));
     m.impl("_fused_gelu_nhwc_to_nchw_fwd",
            TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_to_nchw_fwd));
+    m.impl("_fused_gelu_nhwc_to_nchw_fwd_into",
+           TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_to_nchw_fwd_into));
     m.impl("_fused_gelu_nhwc_to_nchw_bwd",
            TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_to_nchw_bwd));
     m.impl("_fused_gelu_nchw_to_nhwc_fwd",
            TORCH_FN(converse2d::peripheral::fused_gelu_nchw_to_nhwc_fwd));
     m.impl("_fused_gelu_nchw_to_nhwc_bwd",
            TORCH_FN(converse2d::peripheral::fused_gelu_nchw_to_nhwc_bwd));
+    m.impl("_fused_gelu_nchw_to_nhwc_bwd_into",
+           TORCH_FN(converse2d::peripheral::fused_gelu_nchw_to_nhwc_bwd_into));
     m.impl("_pointwise_wgrad", TORCH_FN(converse2d::peripheral::pointwise_wgrad));
 #ifdef CONVERSE2D_WITH_CUDA
     m.impl("_training_full_spectral",
@@ -109,6 +147,7 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("_training_half_spectral", TORCH_FN(converse2d::half_training::spectral));
     m.impl("_training_product_pattern", TORCH_FN(converse2d::full_training::product_pattern_report));
     m.impl("_fixed_filter_kind", TORCH_FN(converse2d::inference::fixed_filter_kind));
+    m.impl("_device_fp32_ridge_point", TORCH_FN(device_fp32_ridge_point));
 #endif
     m.impl("_set_inference_path", TORCH_FN(converse2d::inference::set_path));
     m.impl("_set_training_path", TORCH_FN(converse2d::inference::set_training_path));

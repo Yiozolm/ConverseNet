@@ -440,6 +440,22 @@ __global__ void __launch_bounds__(128) full_layernorm_backward_ilp4(
     }
 }
 
+int device_sm_count(int dev) {
+    static std::atomic<int> cache[64]{};
+    if (dev >= 0 && dev < 64) {
+        const int v = cache[dev].load(std::memory_order_relaxed);
+        if (v > 0) return v;
+    }
+    int sm = 0;
+    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm <= 0) {
+        sm = 32;
+    }
+    if (dev >= 0 && dev < 64) {
+        cache[dev].store(sm, std::memory_order_relaxed);
+    }
+    return sm;
+}
+
 template<int Channels>
 __global__ void __launch_bounds__(256) layernorm_reduce_params(
     const float* __restrict__ partials,
@@ -459,6 +475,81 @@ __global__ void __launch_bounds__(256) layernorm_reduce_params(
     float hi=0.f,lo=0.f;
     for(int b=y;b<blocks;b+=BY) {
         two_sum_accumulate(hi,lo,partials[(size_t(b)*2+k)*Channels+c]);
+    }
+    s_hi[y][x]=hi;
+    s_lo[y][x]=lo;
+    __syncthreads();
+    if(y==0) {
+        float total_hi=0.f,total_lo=0.f;
+        #pragma unroll
+        for(int r=0;r<BY;++r) {
+            two_sum_accumulate(total_hi,total_lo,s_hi[r][x]);
+            two_sum_accumulate(total_hi,total_lo,s_lo[r][x]);
+        }
+        out[c]=__fadd_rn(total_hi,total_lo);
+    }
+}
+
+template<int Channels>
+__global__ void __launch_bounds__(256) layernorm_reduce_stage1(
+    const float* __restrict__ partials,
+    float* __restrict__ stage2,
+    int blocks, int chunks,
+    bool need_weight, bool need_bias) {
+    constexpr int BX=(Channels%32==0) ? 32 : 16;
+    constexpr int BY=256/BX;
+    __shared__ float s_hi[BY][BX];
+    __shared__ float s_lo[BY][BX];
+    const int k=int(blockIdx.y);
+    if((k==0 && !need_weight) || (k==1 && !need_bias)) return;
+    const int chunk=int(blockIdx.z);
+    const int chunk_size=(blocks+chunks-1)/chunks;
+    const int b_start=chunk*chunk_size;
+    const int b_end=min(b_start+chunk_size,blocks);
+    const int x=int(threadIdx.x);
+    const int y=int(threadIdx.y);
+    const int c=int(blockIdx.x)*BX+x;
+    float hi=0.f,lo=0.f;
+    for(int b=b_start+y;b<b_end;b+=BY) {
+        two_sum_accumulate(hi,lo,partials[(size_t(b)*2+k)*Channels+c]);
+    }
+    s_hi[y][x]=hi;
+    s_lo[y][x]=lo;
+    __syncthreads();
+    if(y==0) {
+        float total_hi=0.f,total_lo=0.f;
+        #pragma unroll
+        for(int r=0;r<BY;++r) {
+            two_sum_accumulate(total_hi,total_lo,s_hi[r][x]);
+            two_sum_accumulate(total_hi,total_lo,s_lo[r][x]);
+        }
+        const size_t base=(size_t(chunk)*2+k)*2;
+        stage2[(base+0)*Channels+c]=total_hi;
+        stage2[(base+1)*Channels+c]=total_lo;
+    }
+}
+
+template<int Channels>
+__global__ void __launch_bounds__(256) layernorm_reduce_stage2(
+    const float* __restrict__ stage2,
+    float* __restrict__ grad_weight,
+    float* __restrict__ grad_bias,
+    int chunks) {
+    constexpr int BX=(Channels%32==0) ? 32 : 16;
+    constexpr int BY=256/BX;
+    __shared__ float s_hi[BY][BX];
+    __shared__ float s_lo[BY][BX];
+    const int k=int(blockIdx.y);
+    float* out=(k==0) ? grad_weight : grad_bias;
+    if(!out) return;
+    const int x=int(threadIdx.x);
+    const int y=int(threadIdx.y);
+    const int c=int(blockIdx.x)*BX+x;
+    float hi=0.f,lo=0.f;
+    for(int ch=y;ch<chunks;ch+=BY) {
+        const size_t base=(size_t(ch)*2+k)*2;
+        two_sum_accumulate(hi,lo,stage2[(base+0)*Channels+c]);
+        two_sum_accumulate(hi,lo,stage2[(base+1)*Channels+c]);
     }
     s_hi[y][x]=hi;
     s_lo[y][x]=lo;
@@ -538,13 +629,15 @@ std::tuple<at::Tensor,at::Tensor,at::Tensor> channel_layernorm_backward_cuda(
     const at::Tensor& grad_output,const at::Tensor& input,const at::Tensor& mean,
     const at::Tensor& denominator,const at::Tensor& weight,
     bool needs_input,bool needs_weight,bool needs_bias,
-    bool grad_nhwc,const at::Tensor* residual_grad) {
+    bool grad_nhwc,const at::Tensor* residual_grad,at::Tensor* out_dx_opt) {
     const auto channels=input.size(1);
     const auto hw=input.size(2)*input.size(3);
     const auto pixels=input.size(0)*hw;
     const bool needs_params=needs_weight || needs_bias;
     at::Tensor grad_input,grad_weight,grad_bias,partials;
-    if(needs_input)grad_input=at::empty(input.sizes(),input.options());
+    if(needs_input) {
+        grad_input=(out_dx_opt && out_dx_opt->defined()) ? *out_dx_opt : at::empty(input.sizes(),input.options());
+    }
     const int pix_per_block=(channels<=64) ? 64 : 128;
     const int blocks=int((pixels+pix_per_block-1)/pix_per_block);
     if(needs_params)partials=at::empty({blocks,2,channels},input.options());
@@ -604,13 +697,31 @@ std::tuple<at::Tensor,at::Tensor,at::Tensor> channel_layernorm_backward_cuda(
             constexpr int C=decltype(tag)::value;
             constexpr int BX=(C%32==0) ? 32 : 16;
             constexpr int BY=256/BX;
-            const dim3 rgrid(unsigned(C/BX),2);
             const dim3 rblock(BX,BY);
-            layernorm_reduce_params<C><<<rgrid,rblock,0,stream>>>(
-                partials.const_data_ptr<float>(),
-                needs_weight ? grad_weight.data_ptr<float>() : nullptr,
-                needs_bias ? grad_bias.data_ptr<float>() : nullptr,
-                blocks);
+            if(blocks>256) {
+                const int sm=device_sm_count(device);
+                const int base_blocks=(C/BX)*2;
+                const int target_chunks=(sm*4+base_blocks-1)/base_blocks;
+                const int chunks=std::clamp(target_chunks,2,std::min((blocks+63)/64,64));
+                auto stage2=at::empty({chunks,2,2,C},input.options());
+                const dim3 s1grid(unsigned(C/BX),2,unsigned(chunks));
+                layernorm_reduce_stage1<C><<<s1grid,rblock,0,stream>>>(
+                    partials.const_data_ptr<float>(),stage2.data_ptr<float>(),
+                    blocks,chunks,needs_weight,needs_bias);
+                const dim3 s2grid(unsigned(C/BX),2);
+                layernorm_reduce_stage2<C><<<s2grid,rblock,0,stream>>>(
+                    stage2.const_data_ptr<float>(),
+                    needs_weight ? grad_weight.data_ptr<float>() : nullptr,
+                    needs_bias ? grad_bias.data_ptr<float>() : nullptr,
+                    chunks);
+            } else {
+                const dim3 rgrid(unsigned(C/BX),2);
+                layernorm_reduce_params<C><<<rgrid,rblock,0,stream>>>(
+                    partials.const_data_ptr<float>(),
+                    needs_weight ? grad_weight.data_ptr<float>() : nullptr,
+                    needs_bias ? grad_bias.data_ptr<float>() : nullptr,
+                    blocks);
+            }
         };
         dispatch_channels(channels,reduce);
         C10_CUDA_KERNEL_LAUNCH_CHECK();

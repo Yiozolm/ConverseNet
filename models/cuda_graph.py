@@ -148,8 +148,10 @@ class USRNetCUDAGraph:
                               t.stride(), t.dtype, t.device,
                               t.is_neg(), t.is_conj()) for t in tensors)
         flags = (os.environ.get("CONVERSE2D_BACKEND", ""),
+                 os.environ.get("CONVERSE2D_INFERENCE_PATH", ""),
                  os.environ.get("CONVERSE2D_PERIPHERAL_FUSION", ""),
                  os.environ.get("CONVERSE2D_PERIPHERAL_RECOMPUTE", ""),
+                 os.environ.get("CONVERSE2D_L2_SLAB_BUDGET", ""),
                  os.environ.get("CUBLAS_WORKSPACE_CONFIG", ""),
                  torch.backends.cudnn.enabled, torch.backends.cudnn.benchmark,
                  torch.backends.cudnn.deterministic, torch.backends.cudnn.allow_tf32,
