@@ -19,7 +19,7 @@ selects the CUDA training path, and `torch.ops.converse2d._set_training_path(nam
 / `torch.ops.converse2d._training_path()` switch or inspect it at run time:
 - `half` (default): Tier H1 + Tier H2 cuFFTDx half-spectrum training (`CONVERSE2D_ALIAS_COLUMN_TRAIN=1|0` overrides the 96 KiB `s in {2,3}` column threshold for diagnosis);
 - `half_h1`: Tier H1 general half-spectrum CUDA kernels only;
-- `full`: legacy v4.0.0 full-spectrum fused first-order solver (`training/legacy_full/`).
+- `full`: legacy v0.4.0 full-spectrum fused first-order solver (`training/legacy_full/`).
 
 In `ConverseBlockAlphaVariant`, NHWC peripheral fusion and Roofline-gated L2
 batch slabbing are controlled by:
@@ -85,7 +85,7 @@ CUDA calls with GradMode disabled (`no_grad`, `inference_mode`) use one of two
 accelerated paths; frozen inputs under GradMode and CPU keep the original
 arithmetic.
 
-- **Folded pipeline (`s = 1, 2, 3`), every plane, v4.0.0 bytes.**
+- **Folded pipeline (`s = 1, 2, 3`), every plane, v0.4.0 bytes.**
   - For `s = 1`, the correction forms `|FB|^2` inline so the cache keeps only
     `FB` (a frozen GradMode call that needs the power spectrum adds it to the
     shared entry).
@@ -132,7 +132,7 @@ arithmetic.
   release FP64 budgets in `test_s1_inference.py` and `test_fp32_release.py`.
 
 `CONVERSE2D_INFERENCE_PATH=fixed|folded|legacy` (default `fixed`, read at first
-use) selects the path; `legacy` is the v4.0.0 pipeline.
+use) selects the path; `legacy` is the v0.4.0 pipeline.
 `torch.ops.converse2d._set_inference_path(name)` switches it at run time for
 diagnosis and returns the previous name, and
 `torch.ops.converse2d._fixed_filter_kind(H, W)` reports an `s = 1` plane's

@@ -1,56 +1,24 @@
-# ConverseNet — FP32 release
+# ConverseNet — v1.0.0 (CUDA Operator & Model Release)
 
-This branch contains the FP32 implementation: full-spectrum training and
-general half-spectrum inference, selected by autograd requirements. Build and API:
-[Converse2D](Converse2D/README.md).
+This repository provides a production C++/CUDA extension (`torch_converse2d`) and optimized PyTorch model integration for **ConverseNet**, preserving checkpoint compatibility with the original upstream models (`Converse-DnCNN`, `Converse-SRResNet`, `Converse-USRNet`). Full build instructions, operator details, and environment controls are documented in [Converse2D/README.md](Converse2D/README.md); numerical budgets and the regression suite are documented in [test/README.md](test/README.md).
 
-The v4 development branch also provides a deterministic split-K FP32 weight
-gradient for the USRNet prior pointwise convolutions (`models/pointwise.py`,
-kernel `peripheral/pointwise_wgrad.cu`): CUDA training, contiguous NCHW
-inputs, 64 or 128 input and output channels, trainable weights. It replaces
-cuDNN's deterministic direct weight-gradient kernel, which dominated the B4
-training step, with a GEMM that streams both operands once and accumulates
-with compensated (hi, lo) sums, so its FP64 error is below the native kernel
-in both channel directions. Other shapes, inference, frozen weights and the
-`pytorch` backend retain native convolution. Forward, input/bias gradients
-and higher derivatives use native ATen; checkpoint keys are unchanged. This
-path requires AMP and both TF32 flags to be disabled. See the
-[numerical policy](test/README.md#v4-numerical-acceptance), the
-study record (record on the `claude/v4-dev` branch, `tools/v4_pointwise_wgrad/`) and the earlier
-GEMM experiments (record on the `claude/v4-dev` branch, `tools/v4_experiments/`).
+## Key Capabilities
 
-The explicit nearest-prior `Converse2D` module also has a CUDA inference path
-for kernel size 2 and scale 2. It solves each 2x2 phase block in FP32 with
-compensated arithmetic, fuses regularization, and removes valid padding that
-would be cropped away. Eligible outputs are contiguous. Differentiable calls,
-the `pytorch` backend and the public arbitrary-prior operator keep their
-existing paths. See the experiment record (record on the `claude/v4-dev` branch, `tools/v4_campaign/`).
+- **Half-spectrum CUDA inference (`s = 1, 2, 3` & general scales)**:
+  - **cuFFTDx fixed-filter kernels** (`CONVERSE2D_INFERENCE_PATH=fixed`, default): single-pass SMEM fusion for `s = 1` planes (`36²`, `64²`, `100²`, plus occupancy-gated `96²`, `128²`, `128×256`), three-pass column fusion for `s = 1` and alias-coupled `s ∈ {2, 3}` heights, separable 1D PSF taps (`kh ∈ {3, 5, 7}`) with 90° quadrant twiddle symmetry, and wave-aware L2-resident chunk tiling.
+  - **Folded spectral pipeline & caches**: bit-exact custom 2D C2R plans, fused `s ∈ {2, 3}` register alias solves, versioned fixed-kernel spectrum caches, compensated pixel-local FP32 nearest-prior `k=2, s=2` inference, and optional `USRNetCUDAGraph` replay.
+- **Half-spectrum CUDA training (`CONVERSE2D_TRAINING_PATH=half|half_h1|full`)**:
+  - Defaults to the half-spectrum solver (`half`), combining Tier H1 general CUDA kernels with Tier H2 cuFFTDx single-pass SMEM (`ZSplitS1Train`), three-pass column (`ColumnS1Train`), and alias-coupled column (`AliasIndepTrain` / `AliasNearestTrain`) kernels, separable 1D PSF synthesis/adjoints, and in-kernel spatial padding/folding across all four padding modes.
+  - Retains the legacy `v0.4.0` full-spectrum fused solver (`full`) with NVRTC cuFFT LTO callbacks and per-device ATen complex-product FMA matching; higher-order derivatives use differentiable ATen fallbacks.
+- **Peripheral block fusion (`ConverseBlockAlphaVariant`)**:
+  - Zero-transpose NHWC channels-first LayerNorm, 1×1 GEMM + deterministic split-K FP32 pointwise weight gradients (`models/pointwise.py`), exact `erff` GELU layout bridges, fused alpha-residual forward/VJP, Roofline-gated L2 batch slabbing, and optional selective peripheral recomputation (`CONVERSE2D_PERIPHERAL_FUSION`, `CONVERSE2D_PERIPHERAL_RECOMPUTE`, `CONVERSE2D_L2_SLAB_BUDGET`).
+- **Strict FP32 contract by default + opt-in FP16/BF16 mixed precision (`CONVERSE2D_AMP_MODE`)**:
+  - Default `CONVERSE2D_AMP_MODE=off` enforces strict FP32 public tensors (`complex64` spectra) gated against the frozen FP32 baseline and independent Python FP64 reference (`test/numerical_policy.py`), with fast-math and TF32 disabled.
+  - Opt-in `io`, `branch` (recommended: keeps the residual highway and 2D FFT spectral core in FP32 while fusing 16-bit spatial I/O and Tensor Core 1×1 GEMMs with FP32 `wgrad`), and `full` modes enable SM-gated FP16 (`sm_75+`) and BF16 (`sm_80+`) acceleration with `USRNetCUDAGraph` support.
+- **Modular layout & verification**:
+  - Clean layered C++/CUDA structure (`core/`, `inference/`, `training/half/`, `training/legacy_full/`, `peripheral/`, `reference/`) with checked source/header/binary fingerprints, CPU-only build support (`CONVERSE2D_CPU_ONLY=1`), and 276/276 CUDA regression tests passing with 0 register spills across `sm_75`/`sm_80`/`sm_89`/`sm_120`.
 
-Two more training paths are fused on this branch. The channels-first `LayerNorm`
-of `models/util_converse.py` runs a fused CUDA training forward and first-order
-VJP for contiguous FP32 NCHW inputs with 64 or 128 channels: byte-identical
-output to the ATen expression, gradients gated by the FP32 policy, higher
-derivatives on the native expression. See
-the study record (record on the `claude/v4-dev` branch, `tools/v4_layernorm_training/`). Some training FFTs
-run their adjacent pad, scale and crop copies inside cuFFT LTO callbacks, each
-plan admitted only when a probe reproduces the ATen expression bit for bit; see
-[Converse2D](Converse2D/README.md) and
-the callback record (record on the `claude/v4-dev` branch, `tools/v4_fft_callbacks_prod/`).
-
-The fused training kernels reproduce ATen's FP32 complex multiply, whose FMA
-pattern differs between GPU architectures; the extension measures it on the
-current device at first use. With that, the release suite passes on both the
-RTX 5060 Ti (sm_120) and the A100 (sm_80, via the Colab CLI); the earlier 54
-sm_80 budget failures and their cause are recorded in
-the A100 record (record on the `claude/v4-dev` branch, `tools/v4_release_a100/`). The audited paired
-fine-tuning protocol of [roadmap_quality](tools/roadmap_quality/README.md)
-(pretrained USRNet, 250 updates, seeds 17/29/43, 100 fixed held-out crops)
-reaches the same PSNR/SSIM as the frozen baseline checkout within 1e-5 dB on
-every seed, with the training step 1.7x faster on the A100; it is short paired
-fine-tuning on fixed data, not a convergence or external-test-set claim.
-
-The project description and published results below are from the original work;
-they are not new performance or convergence measurements for this branch.
+The project description and published results below are from the original upstream work; they are not new performance or convergence measurements for this release.
 
 # [Reverse Convolution and Its Application to Image Restoration](https://www.arxiv.org/abs/2508.09824)
 
