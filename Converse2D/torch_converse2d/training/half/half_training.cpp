@@ -2,6 +2,7 @@
 
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../../core/common.h"
+#include "../../core/mixed_io.h"
 #include "../../core/runtime.h"
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -90,10 +91,21 @@ Tensor spatial_half_reference(const Tensor &x, const Tensor &prior,
 Tensor padded_s1_reference(const Tensor &x, const Tensor &weight,
                            const Tensor &bias, int64_t pad, int64_t pad_mode,
                            double eps) {
-    auto xp = apply_aten_pad2d(x, pad, pad_mode);
+    const bool low = x.scalar_type() != at::kFloat && x.scalar_type() != at::kDouble;
+    auto xf = low ? x.to(at::kFloat) : x;
+    auto xp = apply_aten_pad2d(xf, pad, pad_mode);
     const int64_t H = xp.size(2), W = xp.size(3);
     auto out = spatial_half_reference(xp, xp, weight, bias, 1, eps, true, false);
-    return pad > 0 ? out.slice(-2, pad, H - pad).slice(-1, pad, W - pad) : out;
+    auto cropped = pad > 0 ? out.slice(-2, pad, H - pad).slice(-1, pad, W - pad) : out;
+    return low ? cropped.to(x.scalar_type()) : cropped;
+}
+
+static MixedDtype tensor_mixed_dtype(at::ScalarType st) {
+    if (st == at::kHalf)
+        return MixedDtype::Float16;
+    if (st == at::kBFloat16)
+        return MixedDtype::BFloat16;
+    return MixedDtype::Float32;
 }
 
 torch::autograd::variable_list padded_s1_reference_vjp(
@@ -250,10 +262,11 @@ class ZSplitS1Train : public torch::autograd::Function<ZSplitS1Train> {
 
         auto prep = dx_train_prepare_taps(weight, bias, H, W, C, eps);
         auto out = at::empty_like(x);
-        C10_CUDA_CHECK(launch_dx_s1_train_forward(
-            x.data_ptr<float>(), prep.tab.data_ptr(), prep.twid.data_ptr(),
-            prep.lam.data_ptr<float>(), out.data_ptr<float>(), B, C, H0, W0,
-            pad, static_cast<int>(pad_mode), kh, batch_kernels, stream, dev));
+        C10_CUDA_CHECK(launch_dx_s1_train_forward_mixed(
+            x.const_data_ptr(), prep.tab.data_ptr(), prep.twid.data_ptr(),
+            prep.lam.data_ptr<float>(), out.data_ptr(), B, C, H0, W0,
+            pad, static_cast<int>(pad_mode), kh,
+            tensor_mixed_dtype(x.scalar_type()), batch_kernels, stream, dev));
 
         ctx->save_for_backward(
             {x, weight, bias, prep.tab, prep.twid, prep.lam});
@@ -315,17 +328,17 @@ class ZSplitS1Train : public torch::autograd::Function<ZSplitS1Train> {
                    : Tensor();
 
         auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
-        C10_CUDA_CHECK(launch_dx_s1_train_backward(
-            x.data_ptr<float>(), g.data_ptr<float>(), tab.data_ptr(),
+        C10_CUDA_CHECK(launch_dx_s1_train_backward_mixed(
+            x.const_data_ptr(), g.const_data_ptr(), tab.data_ptr(),
             twid.data_ptr(), lam.data_ptr<float>(),
             y_scratch.defined() ? y_scratch.data_ptr() : nullptr,
-            grad_x.defined() ? grad_x.data_ptr<float>() : nullptr,
+            grad_x.defined() ? grad_x.data_ptr() : nullptr,
             grad_tab_partials.defined() ? grad_tab_partials.data_ptr() : nullptr,
             grad_lam_partials.defined() ? grad_lam_partials.data_ptr<double>()
                                         : nullptr,
             B, C, H0, W0, pad, static_cast<int>(pad_mode),
-            static_cast<int>(kh), batch_kernels, dual_smem,
-            need_x, need_k, need_b, stream, dev));
+            static_cast<int>(kh), tensor_mixed_dtype(x.scalar_type()),
+            batch_kernels, dual_smem, need_x, need_k, need_b, stream, dev));
 
         result[0] = grad_x;
         if (need_k || need_b) {
@@ -909,6 +922,114 @@ class SpatialIndepTrain : public torch::autograd::Function<SpatialIndepTrain> {
     }
 };
 
+// Memory-saving 16-bit activation boundary for non-ZSplit training shapes
+// (e.g., s in {2, 3} DataNet or >128x128 ColumnS1Train): saves only 16-bit x
+// (and 16-bit prior when independent) in Autograd, executes the exact FP32
+// H1/H2 solver in transient L2/scratch memory, and returns FP32 weight/bias grads.
+class MixedSpatialFallbackTrain
+    : public torch::autograd::Function<MixedSpatialFallbackTrain> {
+  public:
+    // mode: 0 = spatial(same_prior), 1 = spatial(indep), 2 = nearest_spatial, 3 = padded_s1
+    static Tensor forward(torch::autograd::AutogradContext *ctx, Tensor x,
+                          Tensor prior, Tensor weight, Tensor bias,
+                          int64_t scale, int64_t pad, int64_t pad_mode,
+                          double eps, bool dx_train, int64_t mode) {
+        c10::cuda::CUDAGuard guard(x.device());
+        const auto low_dt = x.scalar_type();
+        Tensor out32;
+        {
+            at::NoGradGuard no_grad;
+            auto xf = x.to(at::kFloat);
+            if (mode == 3) {
+                auto xp = apply_aten_pad2d(xf, pad, pad_mode);
+                const int64_t H = xp.size(2), W = xp.size(3);
+                auto full_out = spatial(xp, xp, weight, bias, 1, eps, dx_train);
+                out32 = pad > 0
+                    ? full_out.slice(-2, pad, H - pad).slice(-1, pad, W - pad).contiguous()
+                    : full_out;
+            } else if (mode == 2) {
+                out32 = nearest_spatial(xf, weight, bias, scale, eps, dx_train);
+            } else if (mode == 0) {
+                out32 = spatial(xf, xf, weight, bias, scale, eps, dx_train);
+            } else {
+                auto pf = prior.to(at::kFloat);
+                out32 = spatial(xf, pf, weight, bias, scale, eps, dx_train);
+            }
+        }
+        if (mode == 1)
+            ctx->save_for_backward({x, prior, weight, bias});
+        else
+            ctx->save_for_backward({x, weight, bias});
+        ctx->saved_data["scale"] = scale;
+        ctx->saved_data["pad"] = pad;
+        ctx->saved_data["pad_mode"] = pad_mode;
+        ctx->saved_data["eps"] = eps;
+        ctx->saved_data["dx_train"] = dx_train;
+        ctx->saved_data["mode"] = mode;
+        return out32.to(low_dt);
+    }
+
+    static torch::autograd::variable_list
+    backward(torch::autograd::AutogradContext *ctx,
+             torch::autograd::variable_list incoming) {
+        torch::autograd::variable_list result(10);
+        const int64_t mode = ctx->saved_data["mode"].toInt();
+        const bool need_x = ctx->needs_input_grad(0);
+        const bool need_p = (mode == 1) && ctx->needs_input_grad(1);
+        const bool need_w = ctx->needs_input_grad(2);
+        const bool need_b = ctx->needs_input_grad(3);
+        if (!(need_x || need_p || need_w || need_b))
+            return result;
+        auto saved = ctx->get_saved_variables();
+        const int64_t scale = ctx->saved_data["scale"].toInt();
+        const int64_t pad = ctx->saved_data["pad"].toInt();
+        const int64_t pad_mode = ctx->saved_data["pad_mode"].toInt();
+        const double eps = ctx->saved_data["eps"].toDouble();
+        const bool dx_train = ctx->saved_data["dx_train"].toBool();
+        const Tensor &x = saved[0];
+        const Tensor &prior = mode == 1 ? saved[1] : Tensor();
+        const Tensor &weight = mode == 1 ? saved[2] : saved[1];
+        const Tensor &bias = mode == 1 ? saved[3] : saved[2];
+        const auto low_dt = x.scalar_type();
+        const bool create_graph = at::GradMode::is_enabled();
+        c10::cuda::CUDAGuard guard(x.device());
+
+        at::AutoGradMode enable_grad(true);
+        auto xf = x.detach().to(at::kFloat).set_requires_grad(need_x);
+        auto pf = mode == 1 ? prior.detach().to(at::kFloat).set_requires_grad(need_p) : xf;
+        auto wf = weight.detach().set_requires_grad(need_w);
+        auto bf = bias.detach().set_requires_grad(need_b);
+        auto gf = incoming[0].to(at::kFloat);
+
+        Tensor out32;
+        if (mode == 3)
+            out32 = padded_s1(xf, wf, bf, pad, pad_mode, eps, dx_train);
+        else if (mode == 2)
+            out32 = nearest_spatial(xf, wf, bf, scale, eps, dx_train);
+        else
+            out32 = spatial(xf, pf, wf, bf, scale, eps, dx_train);
+
+        std::vector<Tensor> leaves;
+        if (xf.requires_grad()) leaves.push_back(xf);
+        if (mode == 1 && pf.requires_grad()) leaves.push_back(pf);
+        if (wf.requires_grad()) leaves.push_back(wf);
+        if (bf.requires_grad()) leaves.push_back(bf);
+        auto grads = torch::autograd::grad({out32}, leaves, {gf}, create_graph, create_graph);
+        size_t idx = 0;
+        Tensor g_xf = xf.requires_grad() ? grads[idx++] : Tensor();
+        Tensor g_pf = (mode == 1 && pf.requires_grad()) ? grads[idx++] : Tensor();
+        Tensor g_wf = wf.requires_grad() ? grads[idx++] : Tensor();
+        Tensor g_bf = bf.requires_grad() ? grads[idx++] : Tensor();
+        if (need_x)
+            result[0] = g_xf.to(low_dt);
+        if (need_p)
+            result[1] = g_pf.to(low_dt);
+        if (need_w) result[2] = g_wf;
+        if (need_b) result[3] = g_bf;
+        return result;
+    }
+};
+
 } // namespace
 
 at::Tensor spectral(at::Tensor y, at::Tensor p, at::Tensor k,
@@ -957,15 +1078,23 @@ at::Tensor spatial(at::Tensor x, at::Tensor prior, at::Tensor weight,
                           : x.resolve_neg().contiguous();
             return ZSplitS1Train::apply(xc, weight, bias, int64_t{0}, int64_t{0}, eps);
         }
-        if (dx_col_s1_train_supported(H, W, 0, 0, kh, dev)) {
-            auto xc = column_input(x, 0);
-            auto out = ColumnS1Train::apply(xc, weight, bias, int64_t{0}, int64_t{0}, eps);
-            if (!out.empty())
-                return out.front();
+        if (x.scalar_type() == at::kFloat) {
+            if (dx_col_s1_train_supported(H, W, 0, 0, kh, dev)) {
+                auto xc = column_input(x, 0);
+                auto out = ColumnS1Train::apply(xc, weight, bias, int64_t{0}, int64_t{0}, eps);
+                if (!out.empty())
+                    return out.front();
+            }
+            if ((kh == 3 || kh == 5 || kh == 7) && KB * C <= 65535) {
+                return TapsS1SharedTrain::apply(x, weight, bias, eps);
+            }
         }
-        if ((kh == 3 || kh == 5 || kh == 7) && KB * C <= 65535) {
-            return TapsS1SharedTrain::apply(x, weight, bias, eps);
-        }
+    }
+    if (x.scalar_type() != at::kFloat) {
+        auto dummy_or_prior = same_prior ? at::empty({0}, x.options()) : prior;
+        return MixedSpatialFallbackTrain::apply(
+            x, dummy_or_prior, weight, bias, scale, int64_t{0}, int64_t{0}, eps, dx_train,
+            same_prior ? int64_t{0} : int64_t{1});
     }
 
     const int64_t lr_plane = H * (W / 2 + 1);
@@ -1004,6 +1133,11 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
                            int64_t scale, double eps, bool dx_train) {
     if (scale == 1)
         return spatial(x, x, weight, bias, 1, eps, dx_train);
+    if (x.scalar_type() != at::kFloat) {
+        return MixedSpatialFallbackTrain::apply(
+            x, at::empty({0}, x.options()), weight, bias, scale, int64_t{0},
+            int64_t{0}, eps, dx_train, int64_t{2});
+    }
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t KB = weight.size(0), lr_plane = H * (W / 2 + 1);
     c10::cuda::CUDAGuard guard(x.device());
@@ -1038,12 +1172,18 @@ at::Tensor padded_s1(at::Tensor x, at::Tensor weight, at::Tensor bias,
         if (dx_s1_train_supported(H, W, kh, dev))
             return ZSplitS1Train::apply(x.resolve_neg().contiguous(), weight, bias,
                                          padding, pad_mode, eps);
-        if (dx_col_s1_train_supported(H, W0, padding, static_cast<int>(pad_mode), kh, dev)) {
+        if (x.scalar_type() == at::kFloat &&
+            dx_col_s1_train_supported(H, W0, padding, static_cast<int>(pad_mode), kh, dev)) {
             auto out = ColumnS1Train::apply(column_input(x, padding), weight, bias,
                                             padding, pad_mode, eps);
             if (!out.empty())
                 return out.front();
         }
+    }
+    if (x.scalar_type() != at::kFloat) {
+        return MixedSpatialFallbackTrain::apply(
+            x, at::empty({0}, x.options()), weight, bias, int64_t{1}, padding,
+            pad_mode, eps, dx_train, int64_t{3});
     }
     auto xp = apply_aten_pad2d(x, padding, pad_mode);
     const bool use_taps = dx_train &&

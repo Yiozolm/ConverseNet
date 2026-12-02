@@ -19,6 +19,12 @@
 // Not bit-identical to the legacy path; admitted by the release FP64 budgets.
 namespace converse2d::inference {
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+// s=1 fused padded single-pass cuFFTDx inference (pad/crop in kernel across
+// circular/replicate/reflect/constant, supporting FP32/FP16/BF16 spatial I/O).
+at::Tensor fixed_filter_padded_s1(const at::Tensor &x, const at::Tensor &weight,
+                                  const at::Tensor &bias, int64_t pad,
+                                  int pad_mode, double eps);
+
 // s=1 fixed filter. Returns an undefined tensor (caller keeps folded) unless
 // eligible (compiled plane, <= 64 taps, cacheable module parameters, autocast
 // off, 16-byte aligned input, and graph cache scope / pre-built plans if capturing).

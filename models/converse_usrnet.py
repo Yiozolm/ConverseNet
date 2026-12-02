@@ -48,13 +48,18 @@ class ConvReverseDataNet(nn.Module):
         if self.variant != "v7":
             raise ValueError("FP32 release supports only variant v7")
     def forward(self, x, k, sf, padding = 0, padding_mode = 'circular'):
-
-        if any(t.dtype != torch.float32 for t in (x, k, self.alpha)):
+        allow_mixed = converse_utils._mixed_io_allowed()
+        if k.dtype != torch.float32 or self.alpha.dtype != torch.float32:
             raise ValueError("Converse2D requires FP32 tensors")
+        if x.dtype != torch.float32 and not (allow_mixed and x.dtype in (torch.float16, torch.bfloat16)):
+            raise ValueError("Converse2D requires FP32 tensors")
+        if x.is_cuda and x.dtype != torch.float32:
+            converse_utils._check_sm_mixed_dtype(x.dtype, x.device)
         alpha = self.alpha
+        differentiable = torch.is_grad_enabled() and any(
+            t.requires_grad for t in (x, k, alpha))
         if padding > 0:
             x = nn.functional.pad(x, pad=[padding, padding, padding, padding], mode=padding_mode, value=0)
-        x0 = x if sf == 1 else F.interpolate(x, scale_factor=sf, mode='nearest')
         backend = (os.environ.get("CONVERSE2D_BACKEND", "") or self.backend).lower()
         if backend not in ("auto", "cuda", "pytorch"):
             raise ValueError("backend must be auto, cuda or pytorch")
@@ -65,10 +70,24 @@ class ConvReverseDataNet(nn.Module):
         if backend == "cuda" and not available:
             raise RuntimeError("ConvReverseDataNet backend='cuda' but CUDA extension is unavailable")
         if available:
-            out = torch.ops.converse2d.forward(x,x0,k,alpha,sf,float(self.eps),self.variant)
+            if (allow_mixed and type(sf) is int and sf in (2, 3)
+                    and hasattr(torch.ops.converse2d, "_nearest_forward")
+                    and (not differentiable
+                         or (hasattr(torch.ops.converse2d, "_training_path")
+                             and torch.ops.converse2d._training_path() != "full"))):
+                out = torch.ops.converse2d._nearest_forward(
+                    x, k, alpha, sf, float(self.eps), self.variant)
+            else:
+                x0 = x if sf == 1 else F.interpolate(x, scale_factor=sf, mode='nearest')
+                out = torch.ops.converse2d.forward(x, x0, k, alpha, sf, float(self.eps), self.variant)
         else:
+            orig_dtype = x.dtype
+            x_work = x.float() if orig_dtype != torch.float32 else x
+            x0 = x_work if sf == 1 else F.interpolate(x_work, scale_factor=sf, mode='nearest')
             solver = converse2d_reference if backend == "pytorch" else converse2d_fp32
-            out = solver(x,x0,k,alpha,sf,self.eps)
+            out = solver(x_work, x0, k, alpha, sf, self.eps)
+            if orig_dtype != torch.float32:
+                out = out.to(orig_dtype)
 
         if padding > 0:
             out = out[..., padding*sf:-padding*sf, padding*sf:-padding*sf]
@@ -213,19 +232,53 @@ class ConverseUSRNet(nn.Module):
         return self._forward_impl(x, k, sf)
 
     def _forward_impl(self, x, k, sf):
-        b,c,h,w = k.shape
-        k = self.kernelnet(k)
-        x = self.conv1(x)
+        b, c, h, w = k.shape
+        mode = converse_utils.amp_mode()
+        backend = (os.environ.get("CONVERSE2D_BACKEND", "") or self.d.backend).lower()
+        use_amp_full = (
+            mode == "full"
+            and x.is_cuda
+            and backend != "pytorch"
+            and not torch.is_autocast_enabled("cuda")
+        )
 
-        k_1 = self.convs[0](k)
-        k_1 = k_1.view(b, 64, h, w)
+        k = self.kernelnet(k)
+        if not use_amp_full:
+            x = self.conv1(x)
+            k_1 = self.convs[0](k).view(b, 64, h, w)
+            x = self.d(x, k_1, sf)
+            x = self.p(x)
+            for i in range(1, self.num_iterations):
+                k_ = self.convs[i](k).view(b, 64, h, w)
+                x = self.d(x, k_, 1)
+                x = self.p(x)
+            x = self.conv2(x)
+            return x
+
+        low_dtype = converse_utils.resolve_amp_dtype(
+            x.device, is_training=torch.is_grad_enabled(), mode=mode)
+        if low_dtype == torch.float32:
+            x = self.conv1(x)
+            k_1 = self.convs[0](k).view(b, 64, h, w)
+            x = self.d(x, k_1, sf)
+            x = self.p(x)
+            for i in range(1, self.num_iterations):
+                k_ = self.convs[i](k).view(b, 64, h, w)
+                x = self.d(x, k_, 1)
+                x = self.p(x)
+            x = self.conv2(x)
+            return x
+
+        orig_dtype = x.dtype
+        x = self.conv1(x.float() if orig_dtype != torch.float32 else x).to(low_dtype)
+        k_1 = self.convs[0](k).view(b, 64, h, w)
         x = self.d(x, k_1, sf)
         x = self.p(x)
         for i in range(1, self.num_iterations):
-            k_ = k
-            k_ = self.convs[i](k_)
-            k_ = k_.view(b, 64, h, w)
+            k_ = self.convs[i](k).view(b, 64, h, w)
             x = self.d(x, k_, 1)
             x = self.p(x)
-        x = self.conv2(x)
+        x = self.conv2(x.float())
+        if orig_dtype != torch.float32:
+            x = x.to(orig_dtype)
         return x

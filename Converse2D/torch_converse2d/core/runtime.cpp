@@ -1,7 +1,9 @@
 #include "runtime.h"
 #include "fp32_math.cuh"
+#include "mixed_io.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #ifdef CONVERSE2D_WITH_CUDA
 #include <ATen/CPUGeneratorImpl.h>
@@ -29,6 +31,17 @@ constexpr const char *kPathNames[] = {"legacy", "folded", "fixed"};
 std::atomic<int> selected{-1};
 constexpr const char *kTrainingPathNames[] = {"full", "half_h1", "half"};
 std::atomic<int> selected_training{-1};
+std::atomic<int> mixed_io_override{-1};
+
+bool env_mixed_io() {
+    const char *amp = std::getenv("CONVERSE2D_AMP_MODE");
+    if (!amp || !*amp)
+        return false;
+    std::string v(amp);
+    for (char &ch : v)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return v == "io" || v == "branch" || v == "full";
+}
 
 int parse(const std::string &name) {
     for (int p = 0; p < 3; ++p)
@@ -89,6 +102,21 @@ std::string set_training_path(const std::string &name) {
 
 std::string training_path_name() {
     return kTrainingPathNames[static_cast<int>(training_path())];
+}
+
+bool mixed_io() {
+    const int ov = mixed_io_override.load(std::memory_order_relaxed);
+    return ov >= 0 ? (ov != 0) : env_mixed_io();
+}
+
+bool set_mixed_io(c10::optional<bool> enabled) {
+    const bool previous = mixed_io();
+    if (enabled.has_value()) {
+        mixed_io_override.store(*enabled ? 1 : 0, std::memory_order_relaxed);
+    } else {
+        mixed_io_override.store(-1, std::memory_order_relaxed);
+    }
+    return previous;
 }
 
 #ifdef CONVERSE2D_WITH_CUDA
@@ -511,16 +539,42 @@ bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
     if (!clamped.use_persist)
         reset_l2_persistence_dev(dev);
     L2PersistGuard persist_guard(dev, stream, z.data_ptr(), clamped);
-    const float *source = x.const_data_ptr<float>();
-    float *target = out.data_ptr<float>();
-    for (int64_t first = 0; first < planes; first += chunk) {
-        const int64_t count = std::min(chunk, planes - first);
-        Plan &forward = (count == count_main) ? fwd_main : *fwd_tail;
-        Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
-        execute_bound(forward, source + first * H * W, z.data_ptr(), CUFFT_FORWARD);
-        col_cb(z.data_ptr(), count, first, stream);
-        // C2R overwrites z, this call's own temporary.
-        execute_bound(inverse, z.data_ptr(), target + first * H * W, CUFFT_INVERSE);
+    const MixedDtype io_dt = x.scalar_type() == at::kHalf
+                                 ? MixedDtype::Float16
+                                 : (x.scalar_type() == at::kBFloat16
+                                        ? MixedDtype::BFloat16
+                                        : MixedDtype::Float32);
+    if (io_dt == MixedDtype::Float32) {
+        const float *source = x.const_data_ptr<float>();
+        float *target = out.data_ptr<float>();
+        for (int64_t first = 0; first < planes; first += chunk) {
+            const int64_t count = std::min(chunk, planes - first);
+            Plan &forward = (count == count_main) ? fwd_main : *fwd_tail;
+            Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
+            execute_bound(forward, source + first * H * W, z.data_ptr(), CUFFT_FORWARD);
+            col_cb(z.data_ptr(), count, first, stream);
+            // C2R overwrites z, this call's own temporary.
+            execute_bound(inverse, z.data_ptr(), target + first * H * W, CUFFT_INVERSE);
+        }
+    } else {
+        auto io_chunk = at::empty({chunk, H, W}, x.options().dtype(at::kFloat));
+        const char *src_bytes = static_cast<const char *>(x.const_data_ptr());
+        char *dst_bytes = static_cast<char *>(out.data_ptr());
+        float *io_ptr = io_chunk.data_ptr<float>();
+        const int64_t eb = mixed_elem_bytes(io_dt);
+        for (int64_t first = 0; first < planes; first += chunk) {
+            const int64_t count = std::min(chunk, planes - first);
+            const int64_t elems = count * H * W;
+            Plan &forward = (count == count_main) ? fwd_main : *fwd_tail;
+            Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
+            C10_CUDA_CHECK(launch_cast_to_fp32(
+                src_bytes + first * H * W * eb, io_ptr, elems, io_dt, stream));
+            execute_bound(forward, io_ptr, z.data_ptr(), CUFFT_FORWARD);
+            col_cb(z.data_ptr(), count, first, stream);
+            execute_bound(inverse, z.data_ptr(), io_ptr, CUFFT_INVERSE);
+            C10_CUDA_CHECK(launch_cast_from_fp32(
+                io_ptr, dst_bytes + first * H * W * eb, elems, io_dt, stream));
+        }
     }
     return true;
 }
@@ -539,10 +593,16 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
     const int64_t lr_half = W / 2 + 1;
     const int64_t count_main = std::min(chunk, planes);
     const int64_t count_tail = (planes - 1) % chunk + 1;
+    const MixedDtype io_dt = x.scalar_type() == at::kHalf
+                                 ? MixedDtype::Float16
+                                 : (x.scalar_type() == at::kBFloat16
+                                        ? MixedDtype::BFloat16
+                                        : MixedDtype::Float32);
+    const bool chunked_lr = (chunk < planes) || (io_dt != MixedDtype::Float32);
 
     at::Tensor fy_whole;
     at::Tensor fy_chunk;
-    if (chunk >= planes) {
+    if (!chunked_lr) {
         fy_whole = own_rfft2(x);
         if (!fy_whole.is_contiguous())
             fy_whole = fy_whole.contiguous();
@@ -555,7 +615,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
     if ((fwd_main && !fwd_main->ok) || !inv_main.ok)
         return false;
     Plan *r2c_main = nullptr, *r2c_tail = nullptr;
-    if (chunk < planes) {
+    if (chunked_lr) {
         r2c_main = &plan_for(R2C, dev, count_main, H, W, 0);
         if (!r2c_main->ok)
             return false;
@@ -576,7 +636,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
         max_ws = std::max(max_ws, inv_tail->workspace);
         if (fwd_tail)
             max_ws = std::max(max_ws, fwd_tail->workspace);
-        if (chunk < planes) {
+        if (chunked_lr) {
             r2c_tail = &plan_for(R2C, dev, count_tail, H, W, 0);
             if (!r2c_tail->ok)
                 return false;
@@ -601,7 +661,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
             bind_plan(*r2c_tail, stream, ws_ptr);
     }
 
-    if (chunk < planes)
+    if (chunked_lr)
         fy_chunk = at::empty({chunk, H, lr_half}, x.options().dtype(at::kComplexFloat));
     auto z = at::empty({chunk, Hs, pitch}, x.options().dtype(at::kComplexFloat));
     L2TilePlan clamped = l2plan;
@@ -610,27 +670,56 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
         reset_l2_persistence_dev(dev);
     L2PersistGuard persist_guard(dev, stream, z.data_ptr(), clamped);
 
-    const float *x_ptr = x.const_data_ptr<float>();
-    const float *source = nearest ? nullptr : x0.const_data_ptr<float>();
-    float *target = out.data_ptr<float>();
-    for (int64_t first = 0; first < planes; first += chunk) {
-        const int64_t count = std::min(chunk, planes - first);
-        Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
-        const void *fy_ptr = nullptr;
-        if (chunk < planes) {
+    if (io_dt == MixedDtype::Float32) {
+        const float *x_ptr = x.const_data_ptr<float>();
+        const float *source = nearest ? nullptr : x0.const_data_ptr<float>();
+        float *target = out.data_ptr<float>();
+        for (int64_t first = 0; first < planes; first += chunk) {
+            const int64_t count = std::min(chunk, planes - first);
+            Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
+            const void *fy_ptr = nullptr;
+            if (chunk < planes) {
+                Plan &r2c = (count == count_main) ? *r2c_main : *r2c_tail;
+                execute_bound(r2c, x_ptr + first * H * W, fy_chunk.data_ptr(), CUFFT_FORWARD);
+                fy_ptr = fy_chunk.const_data_ptr();
+            } else {
+                fy_ptr = static_cast<const float2 *>(fy_whole.const_data_ptr()) +
+                         first * H * lr_half;
+            }
+            if (!nearest) {
+                Plan &forward = (count == count_main) ? *fwd_main : *fwd_tail;
+                execute_bound(forward, source + first * Hs * Ws, z.data_ptr(), CUFFT_FORWARD);
+            }
+            col_cb(z.data_ptr(), fy_ptr, count, first, stream);
+            execute_bound(inverse, z.data_ptr(), target + first * Hs * Ws, CUFFT_INVERSE);
+        }
+    } else {
+        auto io_lr = at::empty({chunk, H, W}, x.options().dtype(at::kFloat));
+        auto io_hr = at::empty({chunk, Hs, Ws}, x.options().dtype(at::kFloat));
+        const char *x_bytes = static_cast<const char *>(x.const_data_ptr());
+        const char *x0_bytes = nearest ? nullptr : static_cast<const char *>(x0.const_data_ptr());
+        char *out_bytes = static_cast<char *>(out.data_ptr());
+        float *lr_ptr = io_lr.data_ptr<float>();
+        float *hr_ptr = io_hr.data_ptr<float>();
+        const int64_t eb = mixed_elem_bytes(io_dt);
+        for (int64_t first = 0; first < planes; first += chunk) {
+            const int64_t count = std::min(chunk, planes - first);
+            Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
             Plan &r2c = (count == count_main) ? *r2c_main : *r2c_tail;
-            execute_bound(r2c, x_ptr + first * H * W, fy_chunk.data_ptr(), CUFFT_FORWARD);
-            fy_ptr = fy_chunk.const_data_ptr();
-        } else {
-            fy_ptr = static_cast<const float2 *>(fy_whole.const_data_ptr()) +
-                     first * H * lr_half;
+            C10_CUDA_CHECK(launch_cast_to_fp32(
+                x_bytes + first * H * W * eb, lr_ptr, count * H * W, io_dt, stream));
+            execute_bound(r2c, lr_ptr, fy_chunk.data_ptr(), CUFFT_FORWARD);
+            if (!nearest) {
+                Plan &forward = (count == count_main) ? *fwd_main : *fwd_tail;
+                C10_CUDA_CHECK(launch_cast_to_fp32(
+                    x0_bytes + first * Hs * Ws * eb, hr_ptr, count * Hs * Ws, io_dt, stream));
+                execute_bound(forward, hr_ptr, z.data_ptr(), CUFFT_FORWARD);
+            }
+            col_cb(z.data_ptr(), fy_chunk.const_data_ptr(), count, first, stream);
+            execute_bound(inverse, z.data_ptr(), hr_ptr, CUFFT_INVERSE);
+            C10_CUDA_CHECK(launch_cast_from_fp32(
+                hr_ptr, out_bytes + first * Hs * Ws * eb, count * Hs * Ws, io_dt, stream));
         }
-        if (!nearest) {
-            Plan &forward = (count == count_main) ? *fwd_main : *fwd_tail;
-            execute_bound(forward, source + first * Hs * Ws, z.data_ptr(), CUFFT_FORWARD);
-        }
-        col_cb(z.data_ptr(), fy_ptr, count, first, stream);
-        execute_bound(inverse, z.data_ptr(), target + first * Hs * Ws, CUFFT_INVERSE);
     }
     return true;
 }

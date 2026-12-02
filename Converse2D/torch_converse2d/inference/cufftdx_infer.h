@@ -1,4 +1,5 @@
 #pragma once
+#include "../core/mixed_io.h"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -43,6 +44,20 @@ cudaError_t launch_fused_gen(const float *x, const void *gt, float *out,
                              int64_t planes, int64_t channels, int64_t h,
                              int64_t w, bool batch_kernels, cudaStream_t stream,
                              const TapTables *taps = nullptr, int dev = -1);
+
+// Mixed-precision (FP16/BF16 spatial I/O + FP32 on-chip cuFFTDx spectrum)
+// and fused padded s=1 single-pass inference launches.
+int64_t fused_mixed_smem(int64_t h, int64_t w, bool use_taps = true);
+cudaError_t launch_fused_mixed(const void *x, const void *gt, void *out,
+                               int64_t planes, int64_t channels,
+                               int64_t h0, int64_t w0, int64_t pad, int pad_mode,
+                               MixedDtype dtype, bool batch_kernels,
+                               cudaStream_t stream, const TapTables *taps = nullptr,
+                               int dev = -1);
+cudaError_t launch_fused_gen_mixed(const void *x, void *out, int64_t planes,
+                                   int64_t channels, MixedDtype dtype,
+                                   bool batch_kernels, cudaStream_t stream,
+                                   const TapTables *taps, int dev = -1);
 
 // Three-pass s=1 column filter (whole tensors and L2-tiled chunks via plane_offset).
 int64_t column_smem(int64_t h, bool use_taps = true);

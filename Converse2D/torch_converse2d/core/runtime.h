@@ -1,5 +1,6 @@
 #pragma once
 #include <ATen/ATen.h>
+#include <c10/util/Optional.h>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -35,6 +36,12 @@ enum class TrainingPath : int { Full = 0, HalfH1 = 1, Half = 2 };
 TrainingPath training_path();
 std::string set_training_path(const std::string &name); // returns previous name
 std::string training_path_name();
+
+// CONVERSE2D_AMP_MODE (off|io|branch|full, default off) or explicit
+// `_set_mixed_io(bool?)` controls whether FP16/BF16 spatial activations are
+// admitted into Converse2D and peripheral CUDA ops (weights/bias stay FP32).
+bool mixed_io();
+bool set_mixed_io(c10::optional<bool> enabled); // nullopt restores env-driven mode
 
 #ifdef CONVERSE2D_WITH_CUDA
 // Analytical hardware-parameter Roofline dispatch (no GPU-name hardcoding):

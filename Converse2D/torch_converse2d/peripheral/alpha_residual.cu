@@ -1,4 +1,5 @@
 #include "alpha_residual.h"
+#include "../core/mixed_io.cuh"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -156,10 +157,13 @@ __global__ void __launch_bounds__(512) reduce_channel_twosum(
 
 // NHWC-branch -> NCHW-out fused alpha_residual forward (32x32 SMEM tiled transpose,
 // SMEM-cached alpha and 4-way register prefetching for memory-level parallelism).
-__global__ void __launch_bounds__(256) alpha_res_nhwc_fwd_kernel(
-    const float* __restrict__ alpha, const float* __restrict__ branch_nhwc,
-    const float* __restrict__ residual_nchw, float* __restrict__ out_nchw,
+template <typename BranchT, typename ResT>
+__device__ __forceinline__ void alpha_res_nhwc_fwd_impl(
+    const float* __restrict__ alpha, const BranchT* __restrict__ branch_nhwc,
+    const ResT* __restrict__ residual_nchw, ResT* __restrict__ out_nchw,
     int B, int C, int hw) {
+    using BTraits = converse2d::IoTraits<BranchT>;
+    using RTraits = converse2d::IoTraits<ResT>;
     __shared__ float tile[32][33];
     __shared__ float s_a[32];
     const int x = int(threadIdx.x);
@@ -174,7 +178,7 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_fwd_kernel(
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int p = p0 + y + i * 8;
-        bv[i] = (p < hw && c_in < C) ? branch_nhwc[(nhwc_batch + p) * C + c_in] : 0.f;
+        bv[i] = (p < hw && c_in < C) ? BTraits::load(branch_nhwc, (nhwc_batch + p) * C + c_in) : 0.f;
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -188,7 +192,7 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_fwd_kernel(
         for (int i = 0; i < 4; ++i) {
             const int row = y + i * 8;
             const int c = c0 + row;
-            rv[i] = (c < C) ? residual_nchw[(size_t(b) * C + c) * hw + p_out] : 0.f;
+            rv[i] = (c < C) ? RTraits::load(residual_nchw, (size_t(b) * C + c) * hw + p_out) : 0.f;
             tv[i] = tile[x][row];
         }
         #pragma unroll
@@ -197,20 +201,32 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_fwd_kernel(
             const int c = c0 + row;
             if (c < C) {
                 const size_t idx = (size_t(b) * C + c) * hw + p_out;
-                out_nchw[idx] = __fadd_rn(__fmul_rn(s_a[row], tv[i]), rv[i]);
+                RTraits::store(out_nchw, idx, __fadd_rn(__fmul_rn(s_a[row], tv[i]), rv[i]));
             }
         }
     }
 }
 
-// NHWC-branch fused alpha_residual backward:
-// Reads g_nchw and branch_nhwc ONCE with 4-way register prefetch, writes d_branch_nhwc
-// coalesced, and computes deterministic TwoSum partials for d_alpha and PW2 d_bias.
-__global__ void __launch_bounds__(256) alpha_res_nhwc_bwd_kernel(
-    const float* __restrict__ g_nchw, const float* __restrict__ alpha,
-    const float* __restrict__ branch_nhwc, float* __restrict__ db_nhwc,
+template <typename BranchT, typename ResT>
+__global__ void __launch_bounds__(256) alpha_res_nhwc_fwd_kernel(
+    const float* __restrict__ alpha, const BranchT* __restrict__ branch_nhwc,
+    const ResT* __restrict__ residual_nchw, ResT* __restrict__ out_nchw,
+    int B, int C, int hw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<BranchT, __nv_bfloat16> || std::is_same_v<ResT, __nv_bfloat16>) return;
+    else
+#endif
+    alpha_res_nhwc_fwd_impl<BranchT, ResT>(alpha, branch_nhwc, residual_nchw, out_nchw, B, C, hw);
+}
+
+template <typename BranchT, typename GradT>
+__device__ __forceinline__ void alpha_res_nhwc_bwd_impl(
+    const GradT* __restrict__ g_nchw, const float* __restrict__ alpha,
+    const BranchT* __restrict__ branch_nhwc, BranchT* __restrict__ db_nhwc,
     float* __restrict__ partials, int B, int C, int hw,
     bool needs_alpha, bool needs_bias) {
+    using BTraits = converse2d::IoTraits<BranchT>;
+    using GTraits = converse2d::IoTraits<GradT>;
     __shared__ float tile[32][33];
     __shared__ float s_a[32];
     __shared__ float s_red[4][8][32];
@@ -230,7 +246,7 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_bwd_kernel(
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = c0 + y + i * 8;
-            gin[i] = (p_in < hw && c < C) ? g_nchw[(size_t(b) * C + c) * hw + p_in] : 0.f;
+            gin[i] = (p_in < hw && c < C) ? GTraits::load(g_nchw, (size_t(b) * C + c) * hw + p_in) : 0.f;
         }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -243,7 +259,7 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_bwd_kernel(
             for (int i = 0; i < 4; ++i) {
                 const int row = y + i * 8, p = p0 + row;
                 gv[i] = tile[x][row];
-                bv[i] = (needs_alpha && p < hw) ? branch_nhwc[(nhwc_batch + p) * C + c_in] : 0.f;
+                bv[i] = (needs_alpha && p < hw) ? BTraits::load(branch_nhwc, (nhwc_batch + p) * C + c_in) : 0.f;
             }
             float pa[4], pb[4];
             #pragma unroll
@@ -251,7 +267,7 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_bwd_kernel(
                 const int p = p0 + y + i * 8;
                 if (p < hw) {
                     const float dbv = __fmul_rn(gv[i], a);
-                    if (db_nhwc) db_nhwc[(nhwc_batch + p) * C + c_in] = dbv;
+                    if (db_nhwc) BTraits::store(db_nhwc, (nhwc_batch + p) * C + c_in, dbv);
                     pa[i] = needs_alpha ? __fmul_rn(gv[i], bv[i]) : 0.f;
                     pb[i] = needs_bias ? dbv : 0.f;
                 } else {
@@ -291,6 +307,37 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_bwd_kernel(
             partials[(slot + 2) * C + c_in] = tb_hi;
             partials[(slot + 3) * C + c_in] = tb_lo;
         }
+    }
+}
+
+template <typename BranchT, typename GradT>
+__global__ void __launch_bounds__(256) alpha_res_nhwc_bwd_kernel(
+    const GradT* __restrict__ g_nchw, const float* __restrict__ alpha,
+    const BranchT* __restrict__ branch_nhwc, BranchT* __restrict__ db_nhwc,
+    float* __restrict__ partials, int B, int C, int hw,
+    bool needs_alpha, bool needs_bias) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<BranchT, __nv_bfloat16> || std::is_same_v<GradT, __nv_bfloat16>) return;
+    else
+#endif
+    alpha_res_nhwc_bwd_impl<BranchT, GradT>(
+        g_nchw, alpha, branch_nhwc, db_nhwc, partials, B, C, hw, needs_alpha, needs_bias);
+}
+
+template <class Fn>
+void dispatch_branch_res(at::ScalarType b_st, at::ScalarType r_st, Fn&& fn) {
+    if (b_st == at::kFloat && r_st == at::kFloat) {
+        fn(static_cast<float*>(nullptr), static_cast<float*>(nullptr));
+    } else if (b_st == at::kHalf && r_st == at::kFloat) {
+        fn(static_cast<__half*>(nullptr), static_cast<float*>(nullptr));
+    } else if (b_st == at::kBFloat16 && r_st == at::kFloat) {
+        fn(static_cast<__nv_bfloat16*>(nullptr), static_cast<float*>(nullptr));
+    } else if (b_st == at::kHalf && r_st == at::kHalf) {
+        fn(static_cast<__half*>(nullptr), static_cast<__half*>(nullptr));
+    } else if (b_st == at::kBFloat16 && r_st == at::kBFloat16) {
+        fn(static_cast<__nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr));
+    } else {
+        TORCH_CHECK(false, "Unsupported (branch, residual) dtype combination in alpha_residual_nhwc");
     }
 }
 
@@ -448,9 +495,15 @@ at::Tensor alpha_residual_nhwc_forward_cuda(const at::Tensor& alpha, const at::T
     const dim3 grid(unsigned((hw + 31) / 32), unsigned((c + 31) / 32), unsigned(b));
     const dim3 block(32, 8);
     const auto stream = c10::cuda::getCurrentCUDAStream(residual.get_device());
-    alpha_res_nhwc_fwd_kernel<<<grid, block, 0, stream>>>(
-        alpha.const_data_ptr<float>(), branch_nhwc.const_data_ptr<float>(),
-        residual.const_data_ptr<float>(), output.data_ptr<float>(), b, c, hw);
+    dispatch_branch_res(branch_nhwc.scalar_type(), residual.scalar_type(), [&](auto* btag, auto* rtag) {
+        using BranchT = std::remove_pointer_t<decltype(btag)>;
+        using ResT = std::remove_pointer_t<decltype(rtag)>;
+        alpha_res_nhwc_fwd_kernel<BranchT, ResT><<<grid, block, 0, stream>>>(
+            alpha.const_data_ptr<float>(),
+            static_cast<const BranchT*>(branch_nhwc.const_data_ptr()),
+            static_cast<const ResT*>(residual.const_data_ptr()),
+            static_cast<ResT*>(output.data_ptr()), b, c, hw);
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return output;
 }
@@ -461,10 +514,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward_cuda
     const int b = int(grad_output.size(0));
     const int c = int(grad_output.size(1));
     const int hw = int(grad_output.size(2) * grad_output.size(3));
+    const auto fp32_opts = alpha.options();
     at::Tensor ga, db_nhwc, dbias;
-    if (needs_alpha) ga = at::zeros({1, c, 1, 1}, grad_output.options());
-    if (needs_branch) db_nhwc = at::empty({int64_t(b) * hw, c}, grad_output.options());
-    if (needs_bias) dbias = at::zeros({c}, grad_output.options());
+    if (needs_alpha) ga = at::zeros({1, c, 1, 1}, fp32_opts);
+    if (needs_branch) db_nhwc = at::empty({int64_t(b) * hw, c}, branch_nhwc.options());
+    if (needs_bias) dbias = at::zeros({c}, fp32_opts);
     if (grad_output.numel() == 0) return {ga, db_nhwc, dbias};
 
     const bool need_reduce = needs_alpha || needs_bias;
@@ -475,16 +529,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward_cuda
     const int blocks_x = need_reduce ? std::clamp(target_bx, 1, std::min(num_ptiles, 64)) : num_ptiles;
     const int slots = b * blocks_x;
     at::Tensor partials;
-    if (need_reduce) partials = at::empty({slots, 4, c}, grad_output.options());
+    if (need_reduce) partials = at::empty({slots, 4, c}, fp32_opts);
     const dim3 grid{static_cast<unsigned>(blocks_x), static_cast<unsigned>(ctiles), static_cast<unsigned>(b)};
     const dim3 block(32, 8);
     const auto stream = c10::cuda::getCurrentCUDAStream(grad_output.get_device());
-    alpha_res_nhwc_bwd_kernel<<<grid, block, 0, stream>>>(
-        grad_output.const_data_ptr<float>(), alpha.const_data_ptr<float>(),
-        needs_alpha ? branch_nhwc.const_data_ptr<float>() : nullptr,
-        needs_branch ? db_nhwc.data_ptr<float>() : nullptr,
-        need_reduce ? partials.data_ptr<float>() : nullptr,
-        b, c, hw, needs_alpha, needs_bias);
+    dispatch_branch_res(branch_nhwc.scalar_type(), grad_output.scalar_type(), [&](auto* btag, auto* gtag) {
+        using BranchT = std::remove_pointer_t<decltype(btag)>;
+        using GradT = std::remove_pointer_t<decltype(gtag)>;
+        alpha_res_nhwc_bwd_kernel<BranchT, GradT><<<grid, block, 0, stream>>>(
+            static_cast<const GradT*>(grad_output.const_data_ptr()),
+            alpha.const_data_ptr<float>(),
+            needs_alpha ? static_cast<const BranchT*>(branch_nhwc.const_data_ptr()) : nullptr,
+            needs_branch ? static_cast<BranchT*>(db_nhwc.data_ptr()) : nullptr,
+            need_reduce ? partials.data_ptr<float>() : nullptr,
+            b, c, hw, needs_alpha, needs_bias);
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (need_reduce) {
         const dim3 rgrid{static_cast<unsigned>(ctiles), 2u};

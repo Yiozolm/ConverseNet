@@ -1,4 +1,5 @@
 #include "dispatch.h"
+#include "core/mixed_io.h"
 #include "core/runtime.h"
 #include "inference/cufftdx_inference.h"
 #include "inference/spectral_inference.h"
@@ -36,12 +37,36 @@ static void check_problem(const Tensor &x, const Tensor &weight, const Tensor &b
                 "weight must be (1|B,1|C,kh,kw) and kernel must fit output");
     TORCH_CHECK(bias.sizes() == at::IntArrayRef({1, C, 1, 1}),
                 "bias must be (1,C,1,1)");
-    TORCH_CHECK(x.scalar_type() == at::kFloat,
-                "Converse2D requires FP32 tensors");
-    for (const auto &t : {weight, bias}) {
-        TORCH_CHECK(t.device() == x.device() &&
-                        t.scalar_type() == x.scalar_type(),
-                    "all tensors must have the same device and dtype");
+    if (x.scalar_type() == at::kFloat) {
+        for (const auto &t : {weight, bias}) {
+            TORCH_CHECK(t.device() == x.device() &&
+                            t.scalar_type() == at::kFloat,
+                        "all tensors must have the same device and dtype");
+        }
+    } else if (converse2d::runtime::mixed_io()) {
+        TORCH_CHECK(x.scalar_type() == at::kHalf ||
+                        x.scalar_type() == at::kBFloat16,
+                    "Converse2D mixed I/O requires FP32, FP16, or BF16 activation");
+#ifdef CONVERSE2D_WITH_CUDA
+        if (x.is_cuda()) {
+            const auto mdt = x.scalar_type() == at::kHalf
+                                 ? converse2d::MixedDtype::Float16
+                                 : converse2d::MixedDtype::BFloat16;
+            const int cc = converse2d::device_sm_cc(x.get_device());
+            TORCH_CHECK(converse2d::sm_supports_mixed_dtype(cc, mdt),
+                        "Converse2D ",
+                        (mdt == converse2d::MixedDtype::BFloat16 ? "BF16" : "FP16"),
+                        " mixed precision requires Compute Capability >= ",
+                        (mdt == converse2d::MixedDtype::BFloat16 ? "8.0 (sm_80+)" : "7.5 (sm_75+)"),
+                        ", got sm_", cc);
+        }
+#endif
+        for (const auto &t : {weight, bias}) {
+            TORCH_CHECK(t.device() == x.device() && t.scalar_type() == at::kFloat,
+                        "weight and bias must remain FP32 on the same device");
+        }
+    } else {
+        TORCH_CHECK(false, "Converse2D requires FP32 tensors");
     }
 }
 
@@ -70,6 +95,13 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
             return converse2d::half_training::spatial(
                 x, x0, weight, bias, scale, eps,
                 tp == converse2d::runtime::TrainingPath::Half);
+        }
+        if (x.scalar_type() != at::kFloat) {
+            auto x32 = x.to(at::kFloat);
+            auto x032 = x.is_same(x0) ? x32 : x0.to(at::kFloat);
+            return converse2d::full_training::spatial(
+                       x32, x032, weight, bias, scale, eps)
+                .to(x.scalar_type());
         }
         return converse2d::full_training::spatial(x, x0, weight, bias, scale,
                                                   eps);
@@ -104,6 +136,12 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
                 return out;
         }
     }
+    if (x.scalar_type() != at::kFloat) {
+        auto x32 = x.to(at::kFloat);
+        auto x032 = same_prior ? x32 : x0.to(at::kFloat);
+        return converse2d_forward(x32, x032, weight, bias, scale, eps, variant)
+            .to(x.scalar_type());
+    }
     // Folded pipeline (exact v4.0.0 bytes):
     //   - s=1 forms |FB|^2 in its correction instead of reading cached power;
     //   - s in {2, 3} fuses alias_correction + apply_correction in registers
@@ -119,6 +157,12 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
 #else
     const bool pipeline_s1 = false, pipeline_sx = false, pipeline = false, fold = false;
 #endif
+    if (x.scalar_type() != at::kFloat) {
+        auto x32 = x.to(at::kFloat);
+        auto x032 = same_prior ? x32 : x0.to(at::kFloat);
+        return converse2d_forward(x32, x032, weight, bias, scale, eps, variant)
+            .to(x.scalar_type());
+    }
     auto lambda = at::sigmoid(bias - 9.0) + eps;
     auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1);
     auto fb = spectra.first, invw = spectra.second;
@@ -225,12 +269,72 @@ Tensor converse2d_nearest_k2_s2(Tensor x, Tensor weight, Tensor bias,
     return converse2d_forward(x, prior, weight, bias, 2, eps, variant);
 }
 
+Tensor converse2d_inference_padded_s1(Tensor x, Tensor weight, Tensor bias,
+                                      int64_t padding,
+                                      const std::string &padding_mode,
+                                      double eps) {
+    check_problem(x, weight, bias, 1, eps, "v7");
+    int pad_mode = -1;
+    if (padding_mode == "circular")
+        pad_mode = 0;
+    else if (padding_mode == "replicate")
+        pad_mode = 1;
+    else if (padding_mode == "reflect")
+        pad_mode = 2;
+    else if (padding_mode == "constant")
+        pad_mode = 3;
+    TORCH_CHECK(pad_mode >= 0,
+                "padding_mode must be circular, replicate, reflect, or constant");
+    const int64_t h = x.size(2), w = x.size(3);
+    if (pad_mode == 2) {
+        TORCH_CHECK(padding >= 0 && padding < h && padding < w,
+                    "reflect padding must be strictly less than input dimensions");
+    } else {
+        TORCH_CHECK(padding >= 0 && padding <= h && padding <= w,
+                    "padding must not exceed input dimensions");
+    }
 #ifdef CONVERSE2D_WITH_CUDA
+    const bool differentiable = at::GradMode::is_enabled() &&
+        (x.requires_grad() || weight.requires_grad() || bias.requires_grad());
+    if (!differentiable && !at::GradMode::is_enabled() && x.is_cuda() &&
+        converse2d::runtime::path() == converse2d::runtime::Path::Fixed) {
+        c10::cuda::CUDAGuard device_guard(x.device());
+        auto out = converse2d::inference::fixed_filter_padded_s1(
+            x.resolve_neg().contiguous(), weight, bias.contiguous(),
+            padding, pad_mode, eps);
+        if (out.defined())
+            return out;
+    }
+#endif
+    auto xp = padding > 0
+        ? (pad_mode == 3 ? at::pad(x, {padding, padding, padding, padding}, "constant", 0.0)
+                         : at::pad(x, {padding, padding, padding, padding}, padding_mode))
+        : x;
+    auto out = converse2d_forward(xp, xp, weight, bias, 1, eps, "v7");
+    return padding > 0
+        ? out.slice(-2, padding, padding + h).slice(-1, padding, padding + w).contiguous()
+        : out;
+}
+
+#ifdef CONVERSE2D_WITH_CUDA
+static bool valid_mixed_training_input(const Tensor &x) {
+    if (x.scalar_type() == at::kFloat)
+        return true;
+    if (!converse2d::runtime::mixed_io() || !x.is_cuda())
+        return false;
+    const int cc = converse2d::device_sm_cc(x.get_device());
+    if (x.scalar_type() == at::kHalf)
+        return converse2d::sm_supports_mixed_dtype(cc, converse2d::MixedDtype::Float16);
+    if (x.scalar_type() == at::kBFloat16)
+        return converse2d::sm_supports_mixed_dtype(cc, converse2d::MixedDtype::BFloat16);
+    return false;
+}
+
 Tensor converse2d_training_circular_s1(Tensor x, Tensor weight, Tensor bias,
                                        int64_t padding, double eps) {
-    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kFloat && x.dim() == 4 &&
+    TORCH_CHECK(x.is_cuda() && valid_mixed_training_input(x) && x.dim() == 4 &&
                     x.numel() > 0,
-                "circular s1 training requires nonempty CUDA FP32 NCHW input");
+                "circular s1 training requires nonempty CUDA FP32 (or SM-supported mixed) NCHW input");
     TORCH_CHECK(x.is_contiguous() && !x.is_neg() && !x.is_conj(),
                 "circular s1 input must be contiguous without lazy flags");
     const int64_t b = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3);
@@ -262,6 +366,11 @@ Tensor converse2d_training_circular_s1(Tensor x, Tensor weight, Tensor bias,
             x, weight, bias, padding, eps,
             tp == converse2d::runtime::TrainingPath::Half);
     }
+    if (x.scalar_type() != at::kFloat) {
+        return converse2d::full_training::circular_s1_full(
+                   x.to(at::kFloat), weight, bias, padding, eps)
+            .to(x.scalar_type());
+    }
     return converse2d::full_training::circular_s1_full(x, weight, bias, padding,
                                                        eps);
 }
@@ -281,9 +390,9 @@ Tensor converse2d_training_padded_s1(Tensor x, Tensor weight, Tensor bias,
         pad_mode = 3;
     TORCH_CHECK(pad_mode >= 1,
                 "padding_mode must be circular, replicate, reflect, or constant");
-    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kFloat && x.dim() == 4 &&
+    TORCH_CHECK(x.is_cuda() && valid_mixed_training_input(x) && x.dim() == 4 &&
                     x.numel() > 0,
-                "padded s1 training requires nonempty CUDA FP32 NCHW input");
+                "padded s1 training requires nonempty CUDA FP32 (or SM-supported mixed) NCHW input");
     const int64_t b = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3);
     const auto tp = converse2d::runtime::training_path();
     const bool valid_min_pad =
@@ -317,6 +426,11 @@ Tensor converse2d_training_padded_s1(Tensor x, Tensor weight, Tensor bias,
         return converse2d::half_training::padded_s1(
             x, weight, bias, padding, pad_mode, eps,
             tp == converse2d::runtime::TrainingPath::Half);
+    }
+    if (x.scalar_type() != at::kFloat) {
+        return converse2d::full_training::padded_s1_full(
+                   x.to(at::kFloat), weight, bias, padding, pad_mode, padding_mode, eps)
+            .to(x.scalar_type());
     }
     return converse2d::full_training::padded_s1_full(
         x, weight, bias, padding, pad_mode, padding_mode, eps);

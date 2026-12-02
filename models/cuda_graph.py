@@ -152,6 +152,10 @@ class USRNetCUDAGraph:
                  os.environ.get("CONVERSE2D_PERIPHERAL_FUSION", ""),
                  os.environ.get("CONVERSE2D_PERIPHERAL_RECOMPUTE", ""),
                  os.environ.get("CONVERSE2D_L2_SLAB_BUDGET", ""),
+                 os.environ.get("CONVERSE2D_AMP_MODE", ""),
+                 os.environ.get("CONVERSE2D_AMP_DTYPE", ""),
+                 bool(torch.ops.converse2d._mixed_io())
+                 if hasattr(torch.ops.converse2d, "_mixed_io") else False,
                  os.environ.get("CUBLAS_WORKSPACE_CONFIG", ""),
                  torch.backends.cudnn.enabled, torch.backends.cudnn.benchmark,
                  torch.backends.cudnn.deterministic, torch.backends.cudnn.allow_tf32,
@@ -219,10 +223,19 @@ class USRNetCUDAGraph:
         done = torch.cuda.Event()
         done.record(stream)
         self.captures += 1
-        # Retain storage snapshots as well as spectra: Module.to() and .data
-        # replacement may change the storage of the original Parameter object.
+        # Retain storage snapshots as well as spectra and any cached low-precision
+        # inference weights: Module.to()/.data or a later eager call in another
+        # AMP dtype must not free storage referenced by the captured graph.
         owned_parameters = tuple(t.detach() for t in tensors)
-        return _Entry(graph, static_x, static_kernel, output, done, owned_parameters + owned_spectra)
+        owned_amp_cache = []
+        for module in self.model.modules():
+            cache = getattr(module, "_amp_infer_cache", None)
+            if cache is not None and len(cache) == 3:
+                owned_amp_cache.extend((cache[1], cache[2]))
+        return _Entry(
+            graph, static_x, static_kernel, output, done,
+            owned_parameters + tuple(owned_amp_cache) + owned_spectra,
+        )
 
     def __call__(self, x, kernel, scale):
         with _GRAPH_LOCK:

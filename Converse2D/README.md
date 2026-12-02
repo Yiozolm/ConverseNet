@@ -27,6 +27,24 @@ batch slabbing are controlled by:
 - `CONVERSE2D_PERIPHERAL_RECOMPUTE=none|ffn|full` (default `none`, or per-module `block.recompute_peripheral`): selective peripheral activation recomputation;
 - `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on memory-bandwidth-bound GPUs.
 
+### Opt-in Mixed Precision (`CONVERSE2D_AMP_MODE`, H4)
+
+By default (`CONVERSE2D_AMP_MODE=off`), the strict FP32 dtype contract holds across
+all C++ and Python entry points. Opt-in FP16/BF16 Tensor Core execution keeps
+master parameters (`weight`, `bias`, `alpha`, `LayerNorm`) and the internal 2D
+FFT spectral solver in FP32 while fusing 16-bit spatial I/O directly into the
+CUDA kernels:
+- `CONVERSE2D_AMP_MODE=off|io|branch|full` (default `off`):
+  - `off`: strict FP32 contract (non-FP32 activations rejected);
+  - `io`: admit SM-supported FP16/BF16 spatial activations in `Converse2D`, `ConvReverseDataNet`, `_inference_padded_s1`, and NHWC peripheral ops;
+  - `branch` (recommended lossless mode): keeps the 70-layer residual highway in FP32 to prevent LayerScale update swamping while running block branches (`LayerNorm` output, 1×1 Tensor Core GEMM with `out_dtype=torch.float32` `wgrad`, exact `erff` GELU bridges, and fused 16-bit `Converse2D` I/O) in 16-bit;
+  - `full`: casts the post-`conv1` trunk of `ConverseUSRNet` to 16-bit across all HQS iterations for maximum bandwidth and memory compression.
+- `CONVERSE2D_AMP_DTYPE=auto|fp16|bf16` (default `auto`):
+  - `auto`: hardware SM-capability policy (`cc < 75` → FP32; `75 <= cc < 80` Turing → FP16; `cc >= 80` Ampere/Ada/Blackwell → FP16 for inference, BF16 for training without `GradScaler`);
+  - `fp16` (requires `sm_75+`, pair training with `torch.amp.GradScaler` via `models.util_converse.needs_grad_scaler()`);
+  - `bf16` (requires `sm_80+`; explicitly rejected on `sm_75` at both C++ and Python boundaries, and BF16 device kernels are compile-time pruned on `__CUDA_ARCH__ < 800`).
+- Runtime diagnostics: `torch.ops.converse2d._set_mixed_io(bool?)`, `torch.ops.converse2d._mixed_io()`, `torch.ops.converse2d._sm_supports_dtype(cc, dtype)`, `models.util_converse.resolve_amp_dtype(...)`, and `models.util_converse.needs_grad_scaler(...)`. `USRNetCUDAGraph` tracks AMP mode/dtype in its model signature and retains any cached 16-bit inference weights for the graph lifetime.
+
 When `CONVERSE2D_TRAINING_PATH=full` is selected, the legacy full-spectrum
 kernels reproduce ATen's FP32 complex multiply, which rounds each component once
 as a single FMA; which of the two products the SASS fuses differs by architecture
@@ -188,8 +206,9 @@ with torch.inference_mode():
 
 The original `models.converse_core.converse2d_reference` and explicit
 `backend="pytorch"` remain full-spectrum references. FP64 is supported only by
-that independent Python reference for numerical checking. Production modules
-require FP32; AMP and training-spectrum reuse are outside this release.
+that independent Python reference for numerical checking. Default production
+modules require FP32 unless opt-in mixed precision (`CONVERSE2D_AMP_MODE`) is
+enabled.
 
 ## Optional CUDA Graph execution
 

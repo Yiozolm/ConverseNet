@@ -1,4 +1,5 @@
 #pragma once
+#include "../../core/mixed_io.h"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -21,6 +22,40 @@ cudaError_t launch_dx_s1_train_backward(
     double *grad_lam_partials, int64_t B, int64_t C, int64_t H0, int64_t W0,
     int64_t pad, int pad_mode, int kh, bool batch_kernels, bool dual_smem,
     bool need_x, bool need_k, bool need_b, cudaStream_t stream, int dev);
+
+cudaError_t launch_dx_s1_train_forward_fp16(
+    const void *x, const void *tab, const void *twid, const float *lamv,
+    void *out, int64_t B, int64_t C, int64_t H0, int64_t W0, int64_t pad,
+    int pad_mode, int kh, bool batch_kernels, cudaStream_t stream, int dev);
+cudaError_t launch_dx_s1_train_backward_fp16(
+    const void *x, const void *grad_out, const void *tab, const void *twid,
+    const float *lamv, void *y_scratch, void *grad_x, void *grad_tab_partials,
+    double *grad_lam_partials, int64_t B, int64_t C, int64_t H0, int64_t W0,
+    int64_t pad, int pad_mode, int kh, bool batch_kernels, bool dual_smem,
+    bool need_x, bool need_k, bool need_b, cudaStream_t stream, int dev);
+cudaError_t launch_dx_s1_train_forward_bf16(
+    const void *x, const void *tab, const void *twid, const float *lamv,
+    void *out, int64_t B, int64_t C, int64_t H0, int64_t W0, int64_t pad,
+    int pad_mode, int kh, bool batch_kernels, cudaStream_t stream, int dev);
+cudaError_t launch_dx_s1_train_backward_bf16(
+    const void *x, const void *grad_out, const void *tab, const void *twid,
+    const float *lamv, void *y_scratch, void *grad_x, void *grad_tab_partials,
+    double *grad_lam_partials, int64_t B, int64_t C, int64_t H0, int64_t W0,
+    int64_t pad, int pad_mode, int kh, bool batch_kernels, bool dual_smem,
+    bool need_x, bool need_k, bool need_b, cudaStream_t stream, int dev);
+
+cudaError_t launch_dx_s1_train_forward_mixed(
+    const void *x, const void *tab, const void *twid, const float *lamv,
+    void *out, int64_t B, int64_t C, int64_t H0, int64_t W0, int64_t pad,
+    int pad_mode, int kh, MixedDtype dtype, bool batch_kernels,
+    cudaStream_t stream, int dev);
+cudaError_t launch_dx_s1_train_backward_mixed(
+    const void *x, const void *grad_out, const void *tab, const void *twid,
+    const float *lamv, void *y_scratch, void *grad_x, void *grad_tab_partials,
+    double *grad_lam_partials, int64_t B, int64_t C, int64_t H0, int64_t W0,
+    int64_t pad, int pad_mode, int kh, MixedDtype dtype, bool batch_kernels,
+    bool dual_smem, bool need_x, bool need_k, bool need_b,
+    cudaStream_t stream, int dev);
 
 // --- Three-pass column s=1 cuFFTDx training (dx_col_s1_train.cu) ---
 bool dx_col_s1_train_supported(int64_t H, int64_t W0, int64_t pad, int pad_mode,

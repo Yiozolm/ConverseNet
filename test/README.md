@@ -36,6 +36,7 @@ while build checks, the CPU extension and the portable Python fallback still run
 | `test_cuda_graph.py` | Graph ownership, replay, invalidation and training transitions |
 | `test_product_pattern.py` | The fused training kernels follow the complex-product FMA rounding of ATen on this device: unambiguous measurement, byte identity with the Python FP32 expression on small-plane training cases |
 | `test_peripheral_nhwc_fusion.py` | Zero-transpose NHWC LayerNorm/GELU/alpha-residual fusion, `_into` zero-copy ops, selective peripheral recomputation (`none`/`ffn`/`full`), Roofline L2 batch slabbing, training CUDA Graphs, and large-batch `dx_train_finalize` budgets |
+| `test_mixed_precision_h4.py` | Opt-in Stage 6 (H4) mixed-precision policy (`CONVERSE2D_AMP_MODE` / `CONVERSE2D_AMP_DTYPE`), SM-capability gating (`sm_70..sm_120`), negative FP32 contracts when off, fused 16-bit `Converse2D` inference/training (`_inference_padded_s1`, `ZSplit`, `Gen128x256`, `DX_COLUMN`, `DXALIAS`, `MixedSpatialFallbackTrain`), weak-regularization `dweight` overflow immunity, mixed peripheral kernels + `out_dtype=FP32` Tensor Core `wgrad`, `ConverseBlockAlphaVariant` `branch`/`full`/`auto` + recompute + higher-order fallback, and `ConverseUSRNet` `USRNetCUDAGraph` + multi-step training convergence |
 | `test_pretrained_fp32.py` | DnCNN/SRResNet/USRNet pretrained outputs and three-seed, three-step USRNet/Adam regression |
 
 `support.py` owns shared fixtures, byte comparisons and CPU/CUDA policy.

@@ -23,7 +23,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_backward(
 // Forward writes [B*H*W, C] directly from the on-chip SMEM tile (zero extra DRAM).
 // Backward reads [B*H*W, C] grad_nhwc and optionally adds residual_grad into dx.
 std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_nhwc_forward_stats(
-    const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, double eps);
+    const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, double eps,
+    c10::optional<at::ScalarType> out_dtype = c10::nullopt);
 std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_nhwc_backward(
     const at::Tensor& grad_nhwc, const at::Tensor& input, const at::Tensor& mean,
     const at::Tensor& denominator, const at::Tensor& weight,
@@ -41,7 +42,8 @@ at::Tensor channel_layernorm_cuda(const at::Tensor& input, const at::Tensor& wei
                                   const at::Tensor& bias, double eps,
                                   at::Tensor* mean_out = nullptr,
                                   at::Tensor* denominator_out = nullptr,
-                                  bool output_nhwc = false);
+                                  bool output_nhwc = false,
+                                  c10::optional<at::ScalarType> out_dtype = c10::nullopt);
 std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_backward_cuda(
     const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& mean,
     const at::Tensor& denominator, const at::Tensor& weight,

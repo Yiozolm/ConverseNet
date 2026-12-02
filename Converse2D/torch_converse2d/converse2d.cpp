@@ -1,4 +1,5 @@
 #include "core/cache.h"
+#include "core/mixed_io.h"
 #include "core/runtime.h"
 #include "dispatch.h"
 #include "inference/cufftdx_inference.h"
@@ -16,6 +17,12 @@ static void clear_all_caches() {
     converse2d::runtime::reset_l2_persistence();
     converse2d::half_training::clear_half_training_cache();
 #endif
+}
+static bool sm_supports_dtype(int64_t cc, at::ScalarType st) {
+    if (st == at::kFloat) return true;
+    if (st == at::kHalf) return converse2d::sm_supports_mixed_dtype(int(cc), converse2d::MixedDtype::Float16);
+    if (st == at::kBFloat16) return converse2d::sm_supports_mixed_dtype(int(cc), converse2d::MixedDtype::BFloat16);
+    return false;
 }
 #ifdef CONVERSE2D_WITH_CUDA
 #include <cuda_runtime.h>
@@ -45,6 +52,8 @@ TORCH_LIBRARY(converse2d, m) {
           "float eps=1e-5, str variant='v7') -> Tensor");
     m.def("_nearest_k2_s2(Tensor x, Tensor weight, Tensor bias, float eps=1e-5, "
           "str variant='v7') -> Tensor");
+    m.def("_inference_padded_s1(Tensor x, Tensor weight, Tensor bias, int padding, "
+          "str padding_mode='circular', float eps=1e-5) -> Tensor");
     m.def("_alpha_residual(Tensor alpha, Tensor branch, Tensor residual) -> "
           "Tensor");
     m.def("_alpha_residual_fused(Tensor alpha, Tensor branch, Tensor residual) -> "
@@ -65,7 +74,7 @@ TORCH_LIBRARY(converse2d, m) {
           "Tensor denominator, Tensor weight, bool needs_input, bool needs_weight, "
           "bool needs_bias) -> (Tensor, Tensor, Tensor)");
     m.def("_channel_layernorm_nhwc_forward_stats(Tensor input, Tensor weight, "
-          "Tensor bias, float eps) -> (Tensor, Tensor, Tensor)");
+          "Tensor bias, float eps, ScalarType? out_dtype=None) -> (Tensor, Tensor, Tensor)");
     m.def("_channel_layernorm_nhwc_backward(Tensor grad_nhwc, Tensor input, "
           "Tensor mean, Tensor denominator, Tensor weight, Tensor? residual_grad, "
           "bool needs_input, bool needs_weight, bool needs_bias) -> "
@@ -99,6 +108,9 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_set_inference_path(str path) -> str");
     m.def("_set_training_path(str path) -> str");
     m.def("_training_path() -> str");
+    m.def("_set_mixed_io(bool? enabled) -> bool");
+    m.def("_mixed_io() -> bool");
+    m.def("_sm_supports_dtype(int cc, ScalarType dtype) -> bool");
     m.def("clear_cache() -> ()");
     m.def("supports_cuda_graphs() -> bool");
     m.def("begin_graph_cache() -> ()");
@@ -108,6 +120,7 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
     m.impl("forward", TORCH_FN(converse2d_forward));
     m.impl("_nearest_forward", TORCH_FN(converse2d_nearest_forward));
     m.impl("_nearest_k2_s2", TORCH_FN(converse2d_nearest_k2_s2));
+    m.impl("_inference_padded_s1", TORCH_FN(converse2d_inference_padded_s1));
     m.impl("_alpha_residual", TORCH_FN(converse2d::peripheral::alpha_residual));
     m.impl("_alpha_residual_fused",
            TORCH_FN(converse2d::peripheral::alpha_residual_fused));
@@ -160,6 +173,9 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("_set_inference_path", TORCH_FN(converse2d::runtime::set_path));
     m.impl("_set_training_path", TORCH_FN(converse2d::runtime::set_training_path));
     m.impl("_training_path", TORCH_FN(converse2d::runtime::training_path_name));
+    m.impl("_set_mixed_io", TORCH_FN(converse2d::runtime::set_mixed_io));
+    m.impl("_mixed_io", TORCH_FN(converse2d::runtime::mixed_io));
+    m.impl("_sm_supports_dtype", TORCH_FN(sm_supports_dtype));
     m.impl("clear_cache", TORCH_FN(clear_all_caches));
     m.impl("supports_cuda_graphs", TORCH_FN(supports_cuda_graphs));
     m.impl("begin_graph_cache", TORCH_FN(begin_graph_cache));

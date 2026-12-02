@@ -1,4 +1,6 @@
 #include "alpha_residual.h"
+#include "../core/mixed_io.h"
+#include "../core/runtime.h"
 #include <ATen/ExpandUtils.h>
 #include <ATen/core/grad_mode.h>
 #ifdef CONVERSE2D_WITH_CUDA
@@ -18,6 +20,25 @@ at::Tensor reference(const at::Tensor& alpha, const at::Tensor& branch,
 bool plain_cuda(const at::Tensor& t) {
     return t.is_cuda() && t.layout() == c10::kStrided && t.is_contiguous() &&
            !t.is_neg() && !t.is_conj() && t.scalar_type() == at::kFloat;
+}
+
+bool plain_mixed_cuda(const at::Tensor& t) {
+    if (!t.is_cuda() || t.layout() != c10::kStrided || !t.is_contiguous() ||
+        t.is_neg() || t.is_conj())
+        return false;
+    if (t.scalar_type() == at::kFloat)
+        return true;
+    if (!converse2d::runtime::mixed_io())
+        return false;
+    const int cc = converse2d::device_sm_cc(t.get_device());
+    if (t.scalar_type() == at::kHalf) return cc >= 75;
+    if (t.scalar_type() == at::kBFloat16) return cc >= 80;
+    return false;
+}
+
+bool valid_branch_res_dtypes(at::ScalarType b_dt, at::ScalarType r_dt) {
+    return b_dt == r_dt ||
+           (r_dt == at::kFloat && (b_dt == at::kHalf || b_dt == at::kBFloat16));
 }
 
 bool supported(const at::Tensor& alpha, const at::Tensor& branch,
@@ -140,12 +161,13 @@ at::Tensor alpha_residual_nhwc_forward(const at::Tensor& alpha, const at::Tensor
                                        const at::Tensor& residual) {
 #ifdef CONVERSE2D_WITH_CUDA
     const int64_t b = residual.size(0), c = residual.size(1), hw = residual.size(2) * residual.size(3);
-    TORCH_CHECK(plain_cuda(alpha) && plain_cuda(branch_nhwc) && plain_cuda(residual) &&
+    TORCH_CHECK(plain_cuda(alpha) && plain_mixed_cuda(branch_nhwc) && plain_mixed_cuda(residual) &&
+                valid_branch_res_dtypes(branch_nhwc.scalar_type(), residual.scalar_type()) &&
                 residual.dim() == 4 && branch_nhwc.dim() == 2 &&
                 branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c &&
                 alpha.numel() == c && alpha.device() == residual.device() &&
                 branch_nhwc.device() == residual.device(),
-                "alpha_residual_nhwc_forward expects contiguous CUDA FP32 [1,C,1,1], [B*H*W,C], [B,C,H,W]");
+                "alpha_residual_nhwc_forward expects contiguous CUDA [1,C,1,1], [B*H*W,C], [B,C,H,W]");
     c10::cuda::CUDAGuard guard(residual.device());
     return alpha_residual_nhwc_forward_cuda(alpha, branch_nhwc, residual);
 #else
@@ -157,13 +179,16 @@ void alpha_residual_nhwc_forward_into(const at::Tensor& alpha, const at::Tensor&
                                       const at::Tensor& residual, at::Tensor out) {
 #ifdef CONVERSE2D_WITH_CUDA
     const int64_t b = residual.size(0), c = residual.size(1), hw = residual.size(2) * residual.size(3);
-    TORCH_CHECK(plain_cuda(alpha) && plain_cuda(branch_nhwc) && plain_cuda(residual) && plain_cuda(out) &&
+    TORCH_CHECK(plain_cuda(alpha) && plain_mixed_cuda(branch_nhwc) &&
+                plain_mixed_cuda(residual) && plain_mixed_cuda(out) &&
+                valid_branch_res_dtypes(branch_nhwc.scalar_type(), residual.scalar_type()) &&
+                out.scalar_type() == residual.scalar_type() &&
                 residual.dim() == 4 && branch_nhwc.dim() == 2 &&
                 branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c &&
                 alpha.numel() == c && out.sizes() == residual.sizes() &&
                 alpha.device() == residual.device() && branch_nhwc.device() == residual.device() &&
                 out.device() == residual.device(),
-                "alpha_residual_nhwc_forward_into expects contiguous CUDA FP32 matching out buffer");
+                "alpha_residual_nhwc_forward_into expects contiguous CUDA matching out buffer");
     c10::cuda::CUDAGuard guard(residual.device());
     alpha_residual_nhwc_forward_cuda(alpha, branch_nhwc, residual, &out);
 #else
@@ -177,14 +202,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward(
 #ifdef CONVERSE2D_WITH_CUDA
     const int64_t b = grad_output.size(0), c = grad_output.size(1);
     const int64_t hw = grad_output.size(2) * grad_output.size(3);
-    TORCH_CHECK(plain_cuda(grad_output) && plain_cuda(alpha) &&
+    TORCH_CHECK(plain_mixed_cuda(grad_output) && plain_cuda(alpha) &&
+                plain_mixed_cuda(branch_nhwc) &&
+                valid_branch_res_dtypes(branch_nhwc.scalar_type(), grad_output.scalar_type()) &&
                 grad_output.dim() == 4 && alpha.numel() == c &&
-                alpha.device() == grad_output.device(),
-                "alpha_residual_nhwc_backward expects contiguous CUDA FP32 NCHW grad and alpha");
+                alpha.device() == grad_output.device() &&
+                branch_nhwc.device() == grad_output.device(),
+                "alpha_residual_nhwc_backward expects contiguous CUDA NCHW grad, FP32 alpha, and branch_nhwc");
     if (needs_alpha) {
-        TORCH_CHECK(plain_cuda(branch_nhwc) && branch_nhwc.dim() == 2 &&
-                    branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c &&
-                    branch_nhwc.device() == grad_output.device(),
+        TORCH_CHECK(branch_nhwc.dim() == 2 &&
+                    branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c,
                     "alpha_residual_nhwc_backward expects [B*H*W, C] branch_nhwc");
     }
     if (!needs_alpha && !needs_branch && !needs_bias) return {};

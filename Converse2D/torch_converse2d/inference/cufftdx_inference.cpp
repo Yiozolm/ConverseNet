@@ -1,6 +1,7 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "cufftdx_inference.h"
 #include "../core/cache.h"
+#include "../core/mixed_io.h"
 #include "../core/runtime.h"
 #include "cufftdx_infer.h"
 #include "spectral_inference.h"
@@ -242,6 +243,51 @@ bool aligned16(const void *pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0;
 }
 
+bool to_mixed_dtype(at::ScalarType st, MixedDtype &out) {
+    if (st == at::kFloat) { out = MixedDtype::Float32; return true; }
+    if (st == at::kHalf) { out = MixedDtype::Float16; return true; }
+    if (st == at::kBFloat16) { out = MixedDtype::BFloat16; return true; }
+    return false;
+}
+
+Tensor aligned_fused_source(const Tensor &x, const Tensor &out) {
+    const uintptr_t mask = x.scalar_type() == at::kFloat ? 15u : 7u;
+    if ((reinterpret_cast<uintptr_t>(out.const_data_ptr()) & mask) != 0u)
+        return Tensor();
+    const bool x_aligned = (reinterpret_cast<uintptr_t>(x.const_data_ptr()) & mask) == 0u;
+    auto x_use = x_aligned ? x : x.clone();
+    if ((reinterpret_cast<uintptr_t>(x_use.const_data_ptr()) & mask) != 0u)
+        return Tensor();
+    return x_use;
+}
+
+// Ephemeral uncached table builders for non-parameter dynamic kernels (e.g.
+// ConverseUSRNet DataNet) under mixed-precision I/O without polluting eager LRU.
+CachedTaps ephemeral_tap_tables(const Tensor &weight, const Tensor &bias, double eps,
+                                int64_t H, int64_t W, int64_t channels,
+                                int64_t nearest_scale = 1) {
+    const int64_t kh = weight.size(2), half = W / 2 + 1;
+    auto source = weight.resolve_conj().resolve_neg().contiguous();
+    auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
+    const auto copt = source.options().dtype(at::kComplexFloat);
+    auto tab = at::empty({source.size(0), channels, half, kh}, copt);
+    auto twid = at::empty({H}, copt);
+    auto uz = nearest_scale > 1 ? at::empty({half}, copt) : Tensor();
+    launch_fixed_filter_tap_tables(source, tab, twid, uz, H, W, channels, nearest_scale);
+    return {tab, twid, lambda, uz, static_cast<int>(kh)};
+}
+
+Tensor ephemeral_transfer_function(const Tensor &weight, const Tensor &bias,
+                                   double eps, int64_t H, int64_t W,
+                                   int64_t channels) {
+    auto source = weight.resolve_conj().resolve_neg().contiguous();
+    auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
+    auto gt = at::empty({source.size(0), channels, W / 2 + 1, H},
+                        source.options().dtype(at::kComplexFloat));
+    launch_fixed_filter_transfer(source, lambda, gt, H, W);
+    return gt;
+}
+
 Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
                                const Tensor &weight, const Tensor &bias,
                                int64_t scale, double eps) {
@@ -249,11 +295,18 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t Hs = H * scale, Ws = W * scale;
     const int64_t kh = weight.size(2);
+    MixedDtype io_dt;
     if ((scale != 2 && scale != 3) || !taps_kernel_height(kh) ||
-        kh * weight.size(3) > kMaxTaps || x.scalar_type() != at::kFloat ||
+        kh * weight.size(3) > kMaxTaps || !to_mixed_dtype(x.scalar_type(), io_dt) ||
         !x.is_contiguous() || x.is_neg() || x.is_conj() ||
-        (!nearest && (!x0.is_contiguous() || x0.is_neg() || x0.is_conj())) ||
-        at::autocast::is_autocast_enabled(at::kCUDA) || !cacheable(weight, bias))
+        (!nearest && (!x0.is_contiguous() || x0.is_neg() || x0.is_conj() ||
+                      x0.scalar_type() != x.scalar_type())) ||
+        at::autocast::is_autocast_enabled(at::kCUDA))
+        return Tensor();
+    if (io_dt != MixedDtype::Float32 && !converse2d::runtime::mixed_io())
+        return Tensor();
+    const bool use_cache = cacheable(weight, bias);
+    if (io_dt == MixedDtype::Float32 && !use_cache)
         return Tensor();
     c10::cuda::CUDAGuard guard(x.device());
     const int dev = x.get_device();
@@ -261,7 +314,9 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const HardwareProfile hw = query_hardware(dev);
     const bool batch_kernels = weight.size(0) == B && B > 1;
 
-    auto ctaps = cached_tap_tables(weight, bias, eps, Hs, Ws, C, nearest ? scale : 1);
+    auto ctaps = use_cache
+        ? cached_tap_tables(weight, bias, eps, Hs, Ws, C, nearest ? scale : 1)
+        : ephemeral_tap_tables(weight, bias, eps, Hs, Ws, C, nearest ? scale : 1);
     if (!ctaps.defined())
         return Tensor();
 
@@ -269,17 +324,21 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     // outside cuFFTDx AliasColumn dispatch without materializing FB/invw/Q.
     const auto spectral_fallback = [&]() -> Tensor {
         reset_l2_persistence_dev(dev);
-        auto fy = own_rfft2(x).contiguous();
+        auto xf = io_dt == MixedDtype::Float32 ? x : x.to(at::kFloat);
+        auto fy = own_rfft2(xf).contiguous();
         Tensor fx0;
-        if (!nearest)
-            fx0 = own_rfft2(x0).contiguous();
+        if (!nearest) {
+            auto x0f = io_dt == MixedDtype::Float32 ? x0 : x0.to(at::kFloat);
+            fx0 = own_rfft2(x0f).contiguous();
+        }
         auto fx = at::empty({B, C, Hs, Ws / 2 + 1}, fy.options());
         const double inv_hw = 1.0 / (static_cast<double>(Hs) * static_cast<double>(Ws));
         if (!launch_inference_alias_fused_taps(
                 fy, fx0, ctaps.tab, ctaps.twid, ctaps.uz, ctaps.lambda, fx,
                 H, W, scale, batch_kernels, ctaps.kh, inv_hw, stream))
             return Tensor();
-        return irfft2_unnormalized(fx, Hs, Ws);
+        auto out32 = irfft2_unnormalized(fx, Hs, Ws);
+        return io_dt == MixedDtype::Float32 ? out32 : out32.to(x.scalar_type());
     };
 
     const int64_t alias_need = ff::alias_smem(Hs, Ws, scale, nearest);
@@ -291,10 +350,13 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     L2TilePlan l2plan{planes, false, 0};
-    if (!capturing && hw.l2_per_sm >= kHighL2PerSmThreshold) {
+    if (!capturing && (io_dt != MixedDtype::Float32 || hw.l2_per_sm >= kHighL2PerSmThreshold)) {
         const int64_t plane_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
         const int64_t lr_plane_bytes = H * (W / 2 + 1) * static_cast<int64_t>(sizeof(float2));
-        l2plan = plan_l2_tiling(dev, planes, plane_bytes + lr_plane_bytes,
+        const int64_t io_extra_bytes = io_dt != MixedDtype::Float32
+            ? (Hs * Ws + H * W) * static_cast<int64_t>(sizeof(float))
+            : 0;
+        l2plan = plan_l2_tiling(dev, planes, plane_bytes + lr_plane_bytes + io_extra_bytes,
                                 plane_bytes, ff::alias_groups(Hs, Ws, scale, nearest));
     }
     l2plan.chunk = std::min<int64_t>(l2plan.chunk, ff::kMaxGridY);
@@ -317,15 +379,59 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
 
 int64_t fixed_filter_kind(int64_t h, int64_t w) { return ff::kind(h, w); }
 
+Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
+                              const Tensor &bias, int64_t pad, int pad_mode,
+                              double eps) {
+    MixedDtype io_dt;
+    if (!x.is_contiguous() || x.is_neg() || x.is_conj() ||
+        !to_mixed_dtype(x.scalar_type(), io_dt) ||
+        at::autocast::is_autocast_enabled(at::kCUDA))
+        return Tensor();
+    if (io_dt != MixedDtype::Float32 && !converse2d::runtime::mixed_io())
+        return Tensor();
+    const int64_t B = x.size(0), C = x.size(1), H0 = x.size(2), W0 = x.size(3);
+    const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
+    const int64_t kh = weight.size(2);
+    if (!taps_kernel_height(kh) || kh * weight.size(3) > kMaxTaps)
+        return Tensor();
+    c10::cuda::CUDAGuard guard(x.device());
+    const int dev = x.get_device();
+    const HardwareProfile hw = query_hardware(dev);
+    const int64_t need_smem = ff::fused_mixed_smem(H, W, true);
+    if (need_smem <= 0 || (hw.max_smem > 0 && need_smem > static_cast<int64_t>(hw.max_smem)))
+        return Tensor();
+    const bool batch_kernels = weight.size(0) == B && B > 1;
+    const bool use_cache = cacheable(weight, bias);
+    auto ctaps = use_cache
+        ? cached_tap_tables(weight, bias, eps, H, W, C)
+        : ephemeral_tap_tables(weight, bias, eps, H, W, C);
+    if (!ctaps.defined())
+        return Tensor();
+    ff::TapTables taps{ctaps.tab.const_data_ptr(), ctaps.twid.const_data_ptr(),
+                       ctaps.lambda.const_data_ptr<float>(), ctaps.kh, nullptr};
+    auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    reset_l2_persistence_dev(dev);
+    C10_CUDA_CHECK(ff::launch_fused_mixed(
+        x.const_data_ptr(), nullptr, out.data_ptr(), B * C, C, H0, W0,
+        pad, pad_mode, io_dt, batch_kernels, stream, &taps, dev));
+    return out;
+}
+
 Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
                     double eps) {
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const auto kind = ff::kind(H, W);
+    MixedDtype io_dt;
     if (kind == ff::NONE || weight.size(2) * weight.size(3) > kMaxTaps ||
-        x.scalar_type() != at::kFloat || !x.is_contiguous() ||
-        x.is_neg() || x.is_conj() || !aligned16(x.const_data_ptr()) ||
-        at::autocast::is_autocast_enabled(at::kCUDA) ||
-        !cacheable(weight, bias))
+        !to_mixed_dtype(x.scalar_type(), io_dt) || !x.is_contiguous() ||
+        x.is_neg() || x.is_conj() ||
+        at::autocast::is_autocast_enabled(at::kCUDA))
+        return Tensor();
+    if (io_dt != MixedDtype::Float32 && !converse2d::runtime::mixed_io())
+        return Tensor();
+    const bool use_cache = cacheable(weight, bias);
+    if (io_dt == MixedDtype::Float32 && (!aligned16(x.const_data_ptr()) || !use_cache))
         return Tensor();
     c10::cuda::CUDAGuard guard(x.device());
     const int dev = x.get_device();
@@ -337,14 +443,21 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
 
     // Decide whether this plane runs single-pass SMEM fusion (ZSplit packed
     // pairs or generic loop with occupancy / Turing gate) or three-pass column.
-    const int64_t packed_smem = ff::fused_smem(H, W, use_taps);
+    const int64_t packed_smem = io_dt == MixedDtype::Float32
+        ? ff::fused_smem(H, W, use_taps)
+        : ff::fused_mixed_smem(H, W, use_taps);
     const bool packed_fused =
         packed_smem > 0 &&
-        (hw.max_smem <= 0 || packed_smem <= static_cast<int64_t>(hw.max_smem));
+        (hw.max_smem <= 0 || packed_smem <= static_cast<int64_t>(hw.max_smem)) &&
+        (io_dt == MixedDtype::Float32 || kind == ff::FUSED ||
+         2 * packed_smem <= static_cast<int64_t>(hw.max_smem) ||
+         hw.l2_per_sm >= kHighL2PerSmThreshold ||
+         (hw.max_threads_per_sm > 0 && hw.max_threads_per_sm <= 1024));
     bool gen_fused = false;
     if (!packed_fused) {
         const int64_t need_smem = ff::fused_gen_smem(H, W);
-        if (need_smem > 0 && need_smem <= static_cast<int64_t>(hw.max_smem)) {
+        if (need_smem > 0 && need_smem <= static_cast<int64_t>(hw.max_smem) &&
+            (io_dt == MixedDtype::Float32 || use_taps)) {
             gen_fused = (2 * need_smem <= static_cast<int64_t>(hw.max_smem)) ||
                         (hw.l2_per_sm >= kHighL2PerSmThreshold) ||
                         (hw.max_threads_per_sm > 0 && hw.max_threads_per_sm <= 1024);
@@ -353,8 +466,7 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
     const bool single_pass = packed_fused || gen_fused;
 
     // For three-pass column fusion, verify SMEM capacity and plan wave-aware
-    // L2-resident tiling on high-L2/SM GPUs (never during stream capture, so
-    // graph capture stays single-chunk unless planes > kMaxGridY).
+    // L2-resident tiling on high-L2/SM GPUs (and for mixed I/O chunked casts).
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     L2TilePlan l2plan{planes, false, 0};
@@ -363,9 +475,13 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
         if (col_smem <= 0 ||
             (hw.max_smem > 0 && col_smem > static_cast<int64_t>(hw.max_smem)))
             return Tensor();
-        if (!capturing && hw.l2_per_sm >= kHighL2PerSmThreshold) {
+        if (!capturing && (io_dt != MixedDtype::Float32 || hw.l2_per_sm >= kHighL2PerSmThreshold)) {
             const int64_t plane_bytes = H * pitch * static_cast<int64_t>(sizeof(float2));
-            l2plan = plan_l2_tiling(dev, planes, plane_bytes, 0, ff::column_groups(H, W));
+            const int64_t io_plane_bytes = io_dt != MixedDtype::Float32
+                ? H * W * static_cast<int64_t>(sizeof(float))
+                : 0;
+            l2plan = plan_l2_tiling(dev, planes, plane_bytes + io_plane_bytes,
+                                    plane_bytes, ff::column_groups(H, W));
         }
         l2plan.chunk = std::min<int64_t>(l2plan.chunk, ff::kMaxGridY);
     }
@@ -374,38 +490,60 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
     CachedTaps ctaps;
     ff::TapTables taps{};
     if (use_taps) {
-        ctaps = cached_tap_tables(weight, bias, eps, H, W, C);
+        ctaps = use_cache
+            ? cached_tap_tables(weight, bias, eps, H, W, C)
+            : ephemeral_tap_tables(weight, bias, eps, H, W, C);
         if (!ctaps.defined())
             return Tensor();
         taps = ff::TapTables{ctaps.tab.const_data_ptr(), ctaps.twid.const_data_ptr(),
                              ctaps.lambda.const_data_ptr<float>(), ctaps.kh, nullptr};
     } else {
-        gt = transfer_function(weight, bias, eps, H, W, C);
+        gt = use_cache
+            ? transfer_function(weight, bias, eps, H, W, C)
+            : ephemeral_transfer_function(weight, bias, eps, H, W, C);
         if (!gt.defined())
             return Tensor();
     }
 
     auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
     if (packed_fused) {
-        if (!aligned16(out.data_ptr()))
-            return Tensor();
-        reset_l2_persistence_dev(dev);
-        C10_CUDA_CHECK(ff::launch_fused(x.const_data_ptr<float>(),
-                                        gt.defined() ? gt.const_data_ptr() : nullptr,
-                                        out.data_ptr<float>(), planes, C, H, W,
-                                        batch_kernels, stream,
-                                        use_taps ? &taps : nullptr, dev));
-        return out;
-    }
-    if (gen_fused) {
-        if (!aligned16(out.data_ptr()))
-            return Tensor();
-        reset_l2_persistence_dev(dev);
-        C10_CUDA_CHECK(ff::launch_fused_gen(x.const_data_ptr<float>(),
+        if (io_dt == MixedDtype::Float32) {
+            if (!aligned16(out.data_ptr()))
+                return Tensor();
+            reset_l2_persistence_dev(dev);
+            C10_CUDA_CHECK(ff::launch_fused(x.const_data_ptr<float>(),
                                             gt.defined() ? gt.const_data_ptr() : nullptr,
                                             out.data_ptr<float>(), planes, C, H, W,
                                             batch_kernels, stream,
                                             use_taps ? &taps : nullptr, dev));
+            return out;
+        }
+        auto x_use = aligned_fused_source(x, out);
+        if (!x_use.defined())
+            return Tensor();
+        reset_l2_persistence_dev(dev);
+        C10_CUDA_CHECK(ff::launch_fused_mixed(
+            x_use.const_data_ptr(), gt.defined() ? gt.const_data_ptr() : nullptr,
+            out.data_ptr(), planes, C, H, W, 0, 0, io_dt, batch_kernels,
+            stream, use_taps ? &taps : nullptr, dev));
+        return out;
+    }
+    if (gen_fused) {
+        if (io_dt == MixedDtype::Float32) {
+            if (!aligned16(out.data_ptr()))
+                return Tensor();
+            reset_l2_persistence_dev(dev);
+            C10_CUDA_CHECK(ff::launch_fused_gen(x.const_data_ptr<float>(),
+                                                gt.defined() ? gt.const_data_ptr() : nullptr,
+                                                out.data_ptr<float>(), planes, C, H, W,
+                                                batch_kernels, stream,
+                                                use_taps ? &taps : nullptr, dev));
+            return out;
+        }
+        reset_l2_persistence_dev(dev);
+        C10_CUDA_CHECK(ff::launch_fused_gen_mixed(
+            x.const_data_ptr(), out.data_ptr(), planes, C, io_dt,
+            batch_kernels, stream, &taps, dev));
         return out;
     }
 
