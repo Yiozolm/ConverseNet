@@ -401,9 +401,14 @@ class GenerationKernelsCUDA(CUDATestCase):
 
     def run_with_kernels(self, call):
         call()
+        torch.cuda.synchronize()
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as trace:
             out = call()
-        return out, tuple(event.name for event in trace.events())
+            torch.cuda.synchronize()
+        names = tuple(event.key for event in trace.key_averages())
+        if not names:
+            names = tuple(event.name for event in trace.events())
+        return out, names
 
     @torch.no_grad()
     def test_portable_zero_cast_rows(self):
