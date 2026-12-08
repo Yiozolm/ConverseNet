@@ -223,4 +223,188 @@ std::tuple<at::Tensor, at::Tensor> channel_layernorm_nhwc_backward_into(
 #endif
 }
 
+at::Tensor layout_nchw_to_nhwc(const at::Tensor& x_nchw) {
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(plain_mixed_cuda(x_nchw) && x_nchw.dim() == 4,
+                "layout_nchw_to_nhwc requires contiguous 4D CUDA tensor");
+    c10::cuda::CUDAGuard guard(x_nchw.device());
+    return layout_nchw_to_nhwc_cuda(x_nchw);
+#else
+    TORCH_CHECK(false, "layout_nchw_to_nhwc requires the CUDA build");
+#endif
+}
+
+at::Tensor layout_nhwc_to_nchw(const at::Tensor& x_nhwc, int64_t B, int64_t H, int64_t W) {
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(plain_mixed_cuda(x_nhwc) && x_nhwc.dim() == 2 && B > 0 && H > 0 && W > 0 &&
+                x_nhwc.size(0) == B * H * W,
+                "layout_nhwc_to_nchw requires contiguous [B*H*W, C] CUDA tensor");
+    c10::cuda::CUDAGuard guard(x_nhwc.device());
+    return layout_nhwc_to_nchw_cuda(x_nhwc, B, H, W);
+#else
+    TORCH_CHECK(false, "layout_nhwc_to_nchw requires the CUDA build");
+#endif
+}
+
+namespace {
+#ifdef CONVERSE2D_WITH_CUDA
+bool supported_pure_nhwc_channels(int64_t c) {
+    return c == 32 || c == 48 || c == 64 || c == 96 || c == 128 || c == 192;
+}
+bool vec4_aligned(const at::Tensor& t) {
+    const uintptr_t align = (t.scalar_type() == at::kFloat) ? 16u : 8u;
+    return (reinterpret_cast<uintptr_t>(t.const_data_ptr()) & (align - 1u)) == 0u;
+}
+#endif
+} // namespace
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_forward_stats(
+    const at::Tensor& x_nhwc, const at::Tensor& weight, const at::Tensor& bias, double eps,
+    c10::optional<at::ScalarType> out_dtype, bool return_stats) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const auto target_dt = out_dtype.value_or(x_nhwc.scalar_type());
+    const bool combo_ok = allowed_ln_io_dtype(x_nhwc.device(), target_dt) &&
+        (target_dt == x_nhwc.scalar_type() ||
+         (x_nhwc.scalar_type() == at::kFloat && (target_dt == at::kHalf || target_dt == at::kBFloat16)));
+    TORCH_CHECK(plain_mixed_cuda(x_nhwc) && vec4_aligned(x_nhwc) &&
+                plain_cuda(weight) && plain_cuda(bias) &&
+                combo_ok && x_nhwc.dim() == 2 && supported_pure_nhwc_channels(x_nhwc.size(1)) &&
+                weight.dim() == 1 && bias.dim() == 1 &&
+                weight.numel() == x_nhwc.size(1) && bias.numel() == x_nhwc.size(1) &&
+                x_nhwc.device() == weight.device() && x_nhwc.device() == bias.device() &&
+                std::isfinite(eps) && eps > 0,
+                "channel_layernorm_pure_nhwc_forward_stats invalid inputs");
+    c10::cuda::CUDAGuard guard(x_nhwc.device());
+    return channel_layernorm_pure_nhwc_forward_cuda(x_nhwc, weight, bias, eps, target_dt, return_stats);
+#else
+    TORCH_CHECK(false, "channel_layernorm_pure_nhwc_forward_stats requires the CUDA build");
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_backward(
+    const at::Tensor& grad_nhwc, const at::Tensor& x_nhwc, const at::Tensor& mean,
+    const at::Tensor& denominator, const at::Tensor& weight,
+    const c10::optional<at::Tensor>& residual_grad_nhwc,
+    bool needs_input, bool needs_weight, bool needs_bias) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const int64_t pixels = x_nhwc.size(0), C = x_nhwc.size(1);
+    const bool grad_dt_ok = grad_nhwc.scalar_type() == x_nhwc.scalar_type() ||
+        (x_nhwc.scalar_type() == at::kFloat &&
+         (grad_nhwc.scalar_type() == at::kHalf || grad_nhwc.scalar_type() == at::kBFloat16));
+    TORCH_CHECK(plain_mixed_cuda(x_nhwc) && vec4_aligned(x_nhwc) &&
+                plain_mixed_cuda(grad_nhwc) && vec4_aligned(grad_nhwc) && grad_dt_ok &&
+                plain_cuda(mean) && plain_cuda(denominator) && plain_cuda(weight) &&
+                x_nhwc.dim() == 2 && grad_nhwc.sizes() == x_nhwc.sizes() &&
+                supported_pure_nhwc_channels(C) && weight.numel() == C &&
+                mean.numel() == pixels && denominator.numel() == pixels &&
+                grad_nhwc.device() == x_nhwc.device() && mean.device() == x_nhwc.device() &&
+                denominator.device() == x_nhwc.device() && weight.device() == x_nhwc.device(),
+                "channel_layernorm_pure_nhwc_backward invalid inputs");
+    const at::Tensor* res_ptr = nullptr;
+    if (residual_grad_nhwc.has_value() && residual_grad_nhwc->defined()) {
+        TORCH_CHECK(plain_mixed_cuda(*residual_grad_nhwc) && vec4_aligned(*residual_grad_nhwc) &&
+                    residual_grad_nhwc->scalar_type() == x_nhwc.scalar_type() &&
+                    residual_grad_nhwc->sizes() == x_nhwc.sizes() &&
+                    residual_grad_nhwc->device() == x_nhwc.device(),
+                    "residual_grad_nhwc must match x_nhwc");
+        res_ptr = &residual_grad_nhwc.value();
+    }
+    if (!needs_input && !needs_weight && !needs_bias) return {};
+    c10::cuda::CUDAGuard guard(x_nhwc.device());
+    return channel_layernorm_pure_nhwc_backward_cuda(
+        grad_nhwc, x_nhwc, mean, denominator, weight,
+        needs_input, needs_weight, needs_bias, res_ptr, nullptr);
+#else
+    TORCH_CHECK(false, "channel_layernorm_pure_nhwc_backward requires the CUDA build");
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_backward_into(
+    const at::Tensor& grad_nhwc, const at::Tensor& x_nhwc, const at::Tensor& mean,
+    const at::Tensor& denominator, const at::Tensor& weight,
+    const c10::optional<at::Tensor>& residual_grad_nhwc,
+    const c10::optional<at::Tensor>& out_dx_nhwc,
+    bool needs_input, bool needs_weight, bool needs_bias) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const int64_t pixels = x_nhwc.size(0), C = x_nhwc.size(1);
+    const bool grad_dt_ok = grad_nhwc.scalar_type() == x_nhwc.scalar_type() ||
+        (x_nhwc.scalar_type() == at::kFloat &&
+         (grad_nhwc.scalar_type() == at::kHalf || grad_nhwc.scalar_type() == at::kBFloat16));
+    TORCH_CHECK(plain_mixed_cuda(x_nhwc) && vec4_aligned(x_nhwc) &&
+                plain_mixed_cuda(grad_nhwc) && vec4_aligned(grad_nhwc) && grad_dt_ok &&
+                plain_cuda(mean) && plain_cuda(denominator) && plain_cuda(weight) &&
+                x_nhwc.dim() == 2 && grad_nhwc.sizes() == x_nhwc.sizes() &&
+                supported_pure_nhwc_channels(C) && weight.numel() == C &&
+                mean.numel() == pixels && denominator.numel() == pixels &&
+                grad_nhwc.device() == x_nhwc.device() && mean.device() == x_nhwc.device() &&
+                denominator.device() == x_nhwc.device() && weight.device() == x_nhwc.device(),
+                "channel_layernorm_pure_nhwc_backward_into invalid inputs");
+    const at::Tensor* res_ptr = nullptr;
+    if (residual_grad_nhwc.has_value() && residual_grad_nhwc->defined()) {
+        TORCH_CHECK(plain_mixed_cuda(*residual_grad_nhwc) && vec4_aligned(*residual_grad_nhwc) &&
+                    residual_grad_nhwc->scalar_type() == x_nhwc.scalar_type() &&
+                    residual_grad_nhwc->sizes() == x_nhwc.sizes() &&
+                    residual_grad_nhwc->device() == x_nhwc.device(),
+                    "residual_grad_nhwc must match x_nhwc");
+        res_ptr = &residual_grad_nhwc.value();
+    }
+    at::Tensor dx_buf;
+    at::Tensor* dx_ptr = nullptr;
+    if (needs_input) {
+        TORCH_CHECK(out_dx_nhwc.has_value() && out_dx_nhwc->defined() &&
+                    plain_mixed_cuda(*out_dx_nhwc) && vec4_aligned(*out_dx_nhwc) &&
+                    out_dx_nhwc->scalar_type() == x_nhwc.scalar_type() &&
+                    out_dx_nhwc->sizes() == x_nhwc.sizes() &&
+                    out_dx_nhwc->device() == x_nhwc.device(),
+                    "out_dx_nhwc must match x_nhwc");
+        dx_buf = *out_dx_nhwc;
+        dx_ptr = &dx_buf;
+    }
+    if (!needs_input && !needs_weight && !needs_bias) return {};
+    c10::cuda::CUDAGuard guard(x_nhwc.device());
+    auto [dx, dw, db] = channel_layernorm_pure_nhwc_backward_cuda(
+        grad_nhwc, x_nhwc, mean, denominator, weight,
+        needs_input, needs_weight, needs_bias, res_ptr, dx_ptr);
+    (void)dx;
+    return {dw, db};
+#else
+    TORCH_CHECK(false, "channel_layernorm_pure_nhwc_backward_into requires the CUDA build");
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+alpha_residual_layernorm_pure_nhwc_forward(
+    const at::Tensor& alpha, const at::Tensor& branch_nhwc, const at::Tensor& residual_nhwc,
+    const at::Tensor& ln_weight, const at::Tensor& ln_bias, double eps,
+    c10::optional<at::ScalarType> out_dtype, bool return_stats) {
+#ifdef CONVERSE2D_WITH_CUDA
+    const auto target_dt = out_dtype.value_or(branch_nhwc.scalar_type());
+    const bool br_res_ok = branch_nhwc.scalar_type() == residual_nhwc.scalar_type() ||
+        (residual_nhwc.scalar_type() == at::kFloat &&
+         (branch_nhwc.scalar_type() == at::kHalf || branch_nhwc.scalar_type() == at::kBFloat16));
+    const bool out_ok = allowed_ln_io_dtype(residual_nhwc.device(), target_dt) &&
+        target_dt == branch_nhwc.scalar_type();
+    TORCH_CHECK(plain_cuda(alpha) && plain_mixed_cuda(branch_nhwc) && vec4_aligned(branch_nhwc) &&
+                plain_mixed_cuda(residual_nhwc) && vec4_aligned(residual_nhwc) &&
+                plain_cuda(ln_weight) && plain_cuda(ln_bias) &&
+                br_res_ok && out_ok && branch_nhwc.dim() == 2 &&
+                residual_nhwc.sizes() == branch_nhwc.sizes() &&
+                supported_pure_nhwc_channels(branch_nhwc.size(1)) &&
+                alpha.numel() == branch_nhwc.size(1) &&
+                ln_weight.numel() == branch_nhwc.size(1) &&
+                ln_bias.numel() == branch_nhwc.size(1) &&
+                alpha.device() == residual_nhwc.device() &&
+                branch_nhwc.device() == residual_nhwc.device() &&
+                ln_weight.device() == residual_nhwc.device() &&
+                ln_bias.device() == residual_nhwc.device() &&
+                std::isfinite(eps) && eps > 0,
+                "alpha_residual_layernorm_pure_nhwc_forward invalid inputs");
+    c10::cuda::CUDAGuard guard(residual_nhwc.device());
+    return alpha_residual_layernorm_pure_nhwc_forward_cuda(
+        alpha, branch_nhwc, residual_nhwc, ln_weight, ln_bias, eps, target_dt, return_stats);
+#else
+    TORCH_CHECK(false, "alpha_residual_layernorm_pure_nhwc_forward requires the CUDA build");
+#endif
+}
+
 } // namespace converse2d::peripheral

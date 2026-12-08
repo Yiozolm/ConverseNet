@@ -439,6 +439,211 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
         finally:
             ops._set_training_path(prev_path)
 
+    def test_pure_nhwc_layernorm_alpha_res_and_fused_bridge(self):
+        ops = torch.ops.converse2d
+        g = torch.Generator(device="cuda").manual_seed(6951)
+        for C in (32, 48, 64, 96, 128, 192):
+            for B, H, W in ((2, 17, 19), (4, 32, 32)):
+                x = torch.randn((B, C, H, W), generator=g, device="cuda")
+                br = torch.randn((B, C, H, W), generator=g, device="cuda")
+                alpha = torch.randn((1, C, 1, 1), generator=g, device="cuda")
+                w = torch.randn((C,), generator=g, device="cuda")
+                b = torch.randn((C,), generator=g, device="cuda")
+                dy = torch.randn((B, C, H, W), generator=g, device="cuda")
+                res_g = torch.randn((B, C, H, W), generator=g, device="cuda")
+
+                x_nhwc = ops._layout_nchw_to_nhwc(x)
+                self.assert_bytes_equal(x_nhwc, x.permute(0, 2, 3, 1).contiguous().view(-1, C), f"nchw2nhwc C={C}")
+                self.assert_bytes_equal(ops._layout_nhwc_to_nchw(x_nhwc, B, H, W), x, f"nhwc2nchw C={C}")
+
+                br_nhwc = ops._layout_nchw_to_nhwc(br)
+                dy_nhwc = ops._layout_nchw_to_nhwc(dy)
+                rg_nhwc = ops._layout_nchw_to_nhwc(res_g)
+
+                y_ref, m_ref, d_ref = ops._channel_layernorm_nhwc_forward_stats(x, w, b, 1e-5)
+                y_p, m_p, d_p = ops._channel_layernorm_pure_nhwc_forward_stats(x_nhwc, w, b, 1e-5)
+                torch.testing.assert_close(y_p, y_ref, atol=2e-6, rtol=2e-6)
+                torch.testing.assert_close(m_p, m_ref, atol=2e-6, rtol=2e-6)
+                torch.testing.assert_close(d_p, d_ref, atol=2e-6, rtol=2e-6)
+
+                dx_ref, dw_ref, db_ref = ops._channel_layernorm_nhwc_backward(
+                    dy_nhwc, x, m_ref, d_ref, w, res_g, True, True, True)
+                dx_p, dw_p, db_p = ops._channel_layernorm_pure_nhwc_backward(
+                    dy_nhwc, x_nhwc, m_p, d_p, w, rg_nhwc, True, True, True)
+                torch.testing.assert_close(ops._layout_nhwc_to_nchw(dx_p, B, H, W), dx_ref, atol=5e-6, rtol=5e-6)
+                torch.testing.assert_close(dw_p, dw_ref, atol=5e-5, rtol=5e-5)
+                torch.testing.assert_close(db_p, db_ref, atol=5e-5, rtol=5e-5)
+
+                dx_buf = torch.empty_like(x_nhwc)
+                dw_i, db_i = ops._channel_layernorm_pure_nhwc_backward_into(
+                    dy_nhwc, x_nhwc, m_p, d_p, w, rg_nhwc, dx_buf, True, True, True)
+                self.assert_bytes_equal(dx_buf, dx_p, f"pure_ln_into dx C={C}")
+                self.assert_bytes_equal(dw_i, dw_p, f"pure_ln_into dw C={C}")
+                self.assert_bytes_equal(db_i, db_p, f"pure_ln_into db C={C}")
+
+                # Fused AlphaRes + LayerNorm pure NHWC
+                x_ar_ref = alpha * br + x
+                ln_ar_ref, _, _ = ops._channel_layernorm_nhwc_forward_stats(x_ar_ref, w, b, 1e-5)
+                x_ar_p, ln_ar_p, _, _ = ops._alpha_residual_layernorm_pure_nhwc_forward(
+                    alpha, br_nhwc, x_nhwc, w, b, 1e-5, None, False)
+                self.assert_bytes_equal(ops._layout_nhwc_to_nchw(x_ar_p, B, H, W), x_ar_ref, f"fused_ar_ln x C={C}")
+                torch.testing.assert_close(ln_ar_p, ln_ar_ref, atol=2e-6, rtol=2e-6)
+
+                # Pure NHWC AlphaRes forward / _into / _to_nchw_into / backward
+                ar_p = ops._alpha_residual_pure_nhwc_forward(alpha, br_nhwc, x_nhwc)
+                self.assert_bytes_equal(ar_p, x_ar_p, f"pure_ar fwd C={C}")
+                ar_buf = torch.empty_like(x_nhwc)
+                ops._alpha_residual_pure_nhwc_forward_into(alpha, br_nhwc, x_nhwc, ar_buf)
+                self.assert_bytes_equal(ar_buf, ar_p, f"pure_ar _into C={C}")
+                ar_nchw = torch.empty_like(x)
+                ops._alpha_residual_pure_nhwc_to_nchw_into(alpha, br_nhwc, x_nhwc, ar_nchw)
+                self.assert_bytes_equal(ar_nchw, x_ar_ref, f"pure_ar_to_nchw C={C}")
+
+                da_ref, dbr_ref, dbias_ref = ops._alpha_residual_nhwc_backward(dy, alpha, br_nhwc, True, True, True)
+                da_p, dbr_p, dbias_p = ops._alpha_residual_pure_nhwc_backward(dy_nhwc, alpha, br_nhwc, True, True, True)
+                self.assert_bytes_equal(dbr_p, dbr_ref, f"pure_ar bwd dbr C={C}")
+                torch.testing.assert_close(da_p, da_ref, atol=2e-5, rtol=2e-5)
+                torch.testing.assert_close(dbias_p, dbias_ref, atol=2e-5, rtol=2e-5)
+
+        # Scalar fallback check for C % 4 != 0
+        C_odd = 34
+        x_odd = torch.randn((2 * 15, C_odd), generator=g, device="cuda")
+        br_odd = torch.randn((2 * 15, C_odd), generator=g, device="cuda")
+        dy_odd = torch.randn((2 * 15, C_odd), generator=g, device="cuda")
+        a_odd = torch.randn((1, C_odd, 1, 1), generator=g, device="cuda")
+        y_odd = ops._alpha_residual_pure_nhwc_forward(a_odd, br_odd, x_odd)
+        self.assert_bytes_equal(y_odd, a_odd.view(1, C_odd) * br_odd + x_odd, "pure_ar scalar fallback")
+        da_o, dbr_o, db_o = ops._alpha_residual_pure_nhwc_backward(dy_odd, a_odd, br_odd, True, True, True)
+        self.assert_bytes_equal(dbr_o, dy_odd * a_odd.view(1, C_odd), "pure_ar bwd scalar fallback")
+        torch.testing.assert_close(da_o.view(C_odd), (dy_odd * br_odd).sum(0), atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(db_o, dbr_o.sum(0), atol=2e-5, rtol=2e-5)
+
+    def test_pointwise_lt_strict_fp32_mixed_and_cuda_graph(self):
+        ops = torch.ops.converse2d
+        g = torch.Generator(device="cuda").manual_seed(6961)
+        M, K, N = 4096, 64, 128
+        x = torch.randn((M, K), generator=g, device="cuda")
+        w = torch.randn((N, K), generator=g, device="cuda")
+        wt = w.t().contiguous()
+        b = torch.randn((N,), generator=g, device="cuda")
+        dy = torch.randn((M, N), generator=g, device="cuda")
+
+        y_lin = ops._pointwise_lt_linear(x, w, b, False)
+        y_mm = ops._pointwise_lt_mm(x, wt, b, False)
+        y_ref = F.linear(x, w, b)
+        y64 = F.linear(x.double(), w.double(), b.double())
+        self.assertTrue(comparison(y_lin, y_ref, y64)["passed"])
+        self.assertTrue(comparison(y_mm, y_ref, y64)["passed"])
+
+        dw = ops._pointwise_lt_wgrad(dy, x)
+        dw_ref = torch.matmul(dy.t(), x)
+        torch.testing.assert_close(dw, dw_ref, atol=2e-4, rtol=1e-5)
+
+        # Large-M production training slab wgrad matches strict FP64 reference
+        x_lg = torch.randn((32768, K), generator=g, device="cuda")
+        dy_lg = torch.randn((32768, N), generator=g, device="cuda")
+        dw_lg = ops._pointwise_lt_wgrad(dy_lg, x_lg)
+        dw_lg_64 = torch.matmul(dy_lg.double().t(), x_lg.double())
+        rel_l2 = float((dw_lg.double() - dw_lg_64).norm() / dw_lg_64.norm().clamp_min(1e-30))
+        self.assertLess(rel_l2, 2e-6, f"pointwise_lt_wgrad FP32 rel_l2={rel_l2}")
+
+        acc = torch.ones((N, K), device="cuda")
+        ops._pointwise_lt_wgrad_acc(dy, x, acc)
+        torch.testing.assert_close(acc, 1.0 + dw_ref, atol=5e-4, rtol=2e-5)
+
+        # FP16 linear + fused GELU_BIAS epilogue
+        with patch.dict(os.environ, {"CONVERSE2D_AMP_MODE": "io"}):
+            xh, wh, bh, dyh = (t.half() for t in (x, w, b, dy))
+            yh = ops._pointwise_lt_linear(xh, wh, bh, True)
+            yh_ref = F.gelu(F.linear(xh.float(), wh.float(), bh.float())).half()
+            torch.testing.assert_close(yh.float(), yh_ref.float(), atol=5e-3, rtol=5e-3)
+            dwh = ops._pointwise_lt_wgrad(dyh, xh)
+            self.assertEqual(dwh.dtype, torch.float32)
+            torch.testing.assert_close(dwh, torch.matmul(dyh.float().t(), xh.float()), atol=5e-2, rtol=1e-2)
+
+        # CUDA Graph capture safety
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            _ = ops._pointwise_lt_linear(x, w, b, False)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            yg = ops._pointwise_lt_linear(x, w, b, False)
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assert_bytes_equal(yg, y_lin, "pointwise_lt cuda graph replay")
+        graph.reset()
+
+    def test_multi_block_nhwc_highway_inference_training_and_recompute(self):
+        from models.converse_usrnet import MultiConverseBlockAlphaVariant
+
+        torch.manual_seed(6971)
+        body = MultiConverseBlockAlphaVariant(
+            in_channels=64, num_blocks=3, kernel_size=3, scale=1, padding=2, padding_mode="circular"
+        ).cuda()
+        with torch.no_grad():
+            for blk in body.m_body:
+                blk.alpha1.normal_(0, 0.2)
+                blk.alpha2.normal_(0, 0.2)
+        for m in body.modules():
+            if hasattr(m, "backend"):
+                m.backend = "cuda"
+
+        g = torch.Generator(device="cuda").manual_seed(6972)
+        x_raw = torch.randn((4, 64, 32, 32), generator=g, device="cuda")
+        up = torch.randn_like(x_raw)
+
+        with patch.dict(os.environ, {"CONVERSE2D_PERIPHERAL_FUSION": "0"}):
+            with torch.no_grad():
+                y_inf_ref = body(x_raw)
+            x_ref = x_raw.clone().requires_grad_(True)
+            y_ref = body(x_ref)
+            grads_ref = torch.autograd.grad(y_ref, (x_ref, *body.parameters()), up)
+
+        # Inference single-slab & multi-slab
+        for budget in ("0", "0.06"):
+            with torch.no_grad(), patch.dict(os.environ, {"CONVERSE2D_L2_SLAB_BUDGET": budget}):
+                y_inf = body(x_raw)
+            torch.testing.assert_close(y_inf, y_inf_ref, atol=3e-5, rtol=3e-5)
+
+        # Training recompute none == ffn == full bitwise identical, matching unfused ref
+        for budget in ("0", "0.06"):
+            outs = {}
+            for mode in ("none", "ffn", "full"):
+                with patch.dict(os.environ, {
+                    "CONVERSE2D_L2_SLAB_BUDGET": budget,
+                    "CONVERSE2D_PERIPHERAL_RECOMPUTE": mode,
+                }):
+                    xt = x_raw.clone().requires_grad_(True)
+                    yt = body(xt)
+                    gt = torch.autograd.grad(yt, (xt, *body.parameters()), up)
+                    outs[mode] = (yt, *gt)
+                    torch.testing.assert_close(yt, y_ref, atol=5e-5, rtol=5e-5)
+                    for a, b in zip(gt, grads_ref):
+                        torch.testing.assert_close(a, b, atol=5e-4, rtol=3e-4)
+            for mode in ("ffn", "full"):
+                for a, b in zip(outs[mode], outs["none"]):
+                    self.assert_bytes_equal(a, b, f"multi_highway budget={budget} recompute={mode}")
+
+        # Higher-order create_graph=True fallback
+        x_ho = x_raw[:1, :, :16, :16].clone().requires_grad_(True)
+        y_ho = body(x_ho)
+        g1 = torch.autograd.grad(y_ho.square().mean(), (x_ho, body.m_body[0].alpha1), create_graph=True)
+        g2 = torch.autograd.grad(sum(v.square().mean() for v in g1), (x_ho, body.m_body[0].alpha1))
+        for t in g2:
+            self.assertTrue(torch.isfinite(t).all().item())
+
+        # Hook registration cleanly falls back so hooks fire
+        seen = []
+        handle = body.m_body[1].register_forward_hook(lambda m, i, o: seen.append(o.shape))
+        try:
+            with torch.no_grad():
+                y_hook = body(x_raw[:1])
+            self.assertEqual(seen, [y_hook.shape])
+        finally:
+            handle.remove()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

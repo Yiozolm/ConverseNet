@@ -24,6 +24,9 @@ class MultiConverseBlockAlphaVariant(nn.Module):
         super(MultiConverseBlockAlphaVariant, self).__init__()
         self.m_body = sequential(*[ConverseBlockAlphaVariant(in_channels, in_channels, kernel_size, scale, padding, padding_mode) for _ in range(num_blocks)])
     def forward(self, x):
+        out = converse_utils._multi_block_nhwc_forward(x, self.m_body)
+        if out is not None:
+            return out
         x = self.m_body(x)
         return x
 

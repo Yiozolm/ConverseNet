@@ -152,6 +152,7 @@ class USRNetCUDAGraph:
                  os.environ.get("CONVERSE2D_PERIPHERAL_FUSION", ""),
                  os.environ.get("CONVERSE2D_PERIPHERAL_RECOMPUTE", ""),
                  os.environ.get("CONVERSE2D_L2_SLAB_BUDGET", ""),
+                 os.environ.get("CONVERSE2D_CUBLASLT", ""),
                  os.environ.get("CONVERSE2D_AMP_MODE", ""),
                  os.environ.get("CONVERSE2D_AMP_DTYPE", ""),
                  bool(torch.ops.converse2d._mixed_io())
@@ -232,6 +233,9 @@ class USRNetCUDAGraph:
             cache = getattr(module, "_amp_infer_cache", None)
             if cache is not None and len(cache) == 3:
                 owned_amp_cache.extend((cache[1], cache[2]))
+            wt_cache = getattr(module, "_nn_wt_cache", None)
+            if wt_cache is not None and len(wt_cache) == 2:
+                owned_amp_cache.append(wt_cache[1])
         return _Entry(
             graph, static_x, static_kernel, output, done,
             owned_parameters + tuple(owned_amp_cache) + owned_spectra,

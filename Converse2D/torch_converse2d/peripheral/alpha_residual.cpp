@@ -223,6 +223,94 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward(
 #endif
 }
 
+at::Tensor alpha_residual_pure_nhwc_forward(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+                                            const at::Tensor& residual_nhwc) {
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(plain_cuda(alpha) && plain_mixed_cuda(branch_nhwc) && plain_mixed_cuda(residual_nhwc) &&
+                valid_branch_res_dtypes(branch_nhwc.scalar_type(), residual_nhwc.scalar_type()) &&
+                branch_nhwc.dim() == 2 && residual_nhwc.sizes() == branch_nhwc.sizes() &&
+                alpha.numel() == branch_nhwc.size(1) &&
+                alpha.device() == residual_nhwc.device() &&
+                branch_nhwc.device() == residual_nhwc.device(),
+                "alpha_residual_pure_nhwc_forward expects contiguous CUDA [C], [N,C], [N,C]");
+    c10::cuda::CUDAGuard guard(residual_nhwc.device());
+    return alpha_residual_pure_nhwc_forward_cuda(alpha, branch_nhwc, residual_nhwc);
+#else
+    TORCH_CHECK(false, "alpha_residual_pure_nhwc_forward requires the CUDA build");
+#endif
+}
+
+void alpha_residual_pure_nhwc_forward_into(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+                                           const at::Tensor& residual_nhwc, at::Tensor out_nhwc) {
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(plain_cuda(alpha) && plain_mixed_cuda(branch_nhwc) &&
+                plain_mixed_cuda(residual_nhwc) && plain_mixed_cuda(out_nhwc) &&
+                valid_branch_res_dtypes(branch_nhwc.scalar_type(), residual_nhwc.scalar_type()) &&
+                out_nhwc.scalar_type() == residual_nhwc.scalar_type() &&
+                branch_nhwc.dim() == 2 && residual_nhwc.sizes() == branch_nhwc.sizes() &&
+                out_nhwc.sizes() == residual_nhwc.sizes() &&
+                alpha.numel() == branch_nhwc.size(1) &&
+                alpha.device() == residual_nhwc.device() &&
+                branch_nhwc.device() == residual_nhwc.device() &&
+                out_nhwc.device() == residual_nhwc.device(),
+                "alpha_residual_pure_nhwc_forward_into expects matching contiguous CUDA [N,C] tensors");
+    c10::cuda::CUDAGuard guard(residual_nhwc.device());
+    alpha_residual_pure_nhwc_forward_cuda(alpha, branch_nhwc, residual_nhwc, &out_nhwc);
+#else
+    TORCH_CHECK(false, "alpha_residual_pure_nhwc_forward_into requires the CUDA build");
+#endif
+}
+
+void alpha_residual_pure_nhwc_to_nchw_into(const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+                                           const at::Tensor& residual_nhwc, at::Tensor out_nchw) {
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(out_nchw.dim() == 4, "alpha_residual_pure_nhwc_to_nchw_into expects 4D NCHW out");
+    const int64_t b = out_nchw.size(0), c = out_nchw.size(1), hw = out_nchw.size(2) * out_nchw.size(3);
+    TORCH_CHECK(plain_cuda(alpha) && plain_mixed_cuda(branch_nhwc) &&
+                plain_mixed_cuda(residual_nhwc) && plain_mixed_cuda(out_nchw) &&
+                valid_branch_res_dtypes(branch_nhwc.scalar_type(), residual_nhwc.scalar_type()) &&
+                out_nchw.scalar_type() == residual_nhwc.scalar_type() &&
+                branch_nhwc.dim() == 2 && residual_nhwc.sizes() == branch_nhwc.sizes() &&
+                branch_nhwc.size(0) == b * hw && branch_nhwc.size(1) == c &&
+                alpha.numel() == c &&
+                alpha.device() == out_nchw.device() &&
+                branch_nhwc.device() == out_nchw.device() &&
+                residual_nhwc.device() == out_nchw.device(),
+                "alpha_residual_pure_nhwc_to_nchw_into expects matching contiguous CUDA tensors");
+    c10::cuda::CUDAGuard guard(out_nchw.device());
+    alpha_residual_pure_nhwc_to_nchw_cuda(alpha, branch_nhwc, residual_nhwc, out_nchw);
+#else
+    TORCH_CHECK(false, "alpha_residual_pure_nhwc_to_nchw_into requires the CUDA build");
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_pure_nhwc_backward(
+    const at::Tensor& grad_nhwc, const at::Tensor& alpha, const at::Tensor& branch_nhwc,
+    bool needs_alpha, bool needs_branch, bool needs_bias) {
+#ifdef CONVERSE2D_WITH_CUDA
+    TORCH_CHECK(grad_nhwc.dim() == 2, "alpha_residual_pure_nhwc_backward expects 2D [N,C] grad");
+    const int64_t n = grad_nhwc.size(0), c = grad_nhwc.size(1);
+    TORCH_CHECK(plain_mixed_cuda(grad_nhwc) && plain_cuda(alpha) &&
+                plain_mixed_cuda(branch_nhwc) &&
+                valid_branch_res_dtypes(branch_nhwc.scalar_type(), grad_nhwc.scalar_type()) &&
+                alpha.numel() == c &&
+                alpha.device() == grad_nhwc.device() &&
+                branch_nhwc.device() == grad_nhwc.device(),
+                "alpha_residual_pure_nhwc_backward expects contiguous CUDA [N,C] grad, FP32 alpha, branch_nhwc");
+    if (needs_alpha) {
+        TORCH_CHECK(branch_nhwc.dim() == 2 &&
+                    branch_nhwc.size(0) == n && branch_nhwc.size(1) == c,
+                    "alpha_residual_pure_nhwc_backward expects [N, C] branch_nhwc");
+    }
+    if (!needs_alpha && !needs_branch && !needs_bias) return {};
+    c10::cuda::CUDAGuard guard(grad_nhwc.device());
+    return alpha_residual_pure_nhwc_backward_cuda(grad_nhwc, alpha, branch_nhwc,
+                                                  needs_alpha, needs_branch, needs_bias);
+#else
+    TORCH_CHECK(false, "alpha_residual_pure_nhwc_backward requires the CUDA build");
+#endif
+}
+
 at::Tensor channel_affine(const at::Tensor& scale, const at::Tensor& input,
                           const at::Tensor& bias) {
     TORCH_CHECK(scale.scalar_type() == at::kFloat && input.scalar_type() == at::kFloat &&

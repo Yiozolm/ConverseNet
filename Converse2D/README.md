@@ -21,9 +21,11 @@ selects the CUDA training path, and `torch.ops.converse2d._set_training_path(nam
 - `half_h1`: Tier H1 general half-spectrum CUDA kernels only;
 - `full`: legacy v0.4.0 full-spectrum fused first-order solver (`training/legacy_full/`).
 
-In `ConverseBlockAlphaVariant`, NHWC peripheral fusion and Roofline-gated L2
-batch slabbing are controlled by:
-- `CONVERSE2D_PERIPHERAL_FUSION=1|0` (default `1`): zero-transpose NHWC LayerNorm, 1×1 GEMM, exact GELU layout bridges, and fused alpha-residual forward/VJP;
+In `ConverseBlockAlphaVariant` and `MultiConverseBlockAlphaVariant`, NHWC peripheral
+fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/TC
+`cuBLASLt` 1×1 pointwise GEMMs, and Roofline-gated L2 batch slabbing are controlled by:
+- `CONVERSE2D_PERIPHERAL_FUSION=1|0` (default `1`): pure contiguous `[pixels, C]` NHWC residual highway across stacked blocks (single entry/exit vectorized 32×32 SMEM transpose, outer-loop L2-resident batch slabbing in inference, fused `AlphaRes + LayerNorm` and exit `AlphaRes + NHWC→NCHW`, vectorized `vec4` exact `erff` GELU layout bridges, and fused `Conv1` residual gradient accumulation in `LN1` backward);
+- `CONVERSE2D_CUBLASLT=1|0` (default `1`): per-shape autotuned `cuBLASLt` 1×1 pointwise GEMM backend (`CUBLAS_COMPUTE_32F`, never TF32, deterministic non-atomic reduction schemes, CUDA Graph safe; fuses `GELU_BIAS` epilogue for 16-bit inference FFN);
 - `CONVERSE2D_PERIPHERAL_RECOMPUTE=none|ffn|full` (default `none`, or per-module `block.recompute_peripheral`): selective peripheral activation recomputation;
 - `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on memory-bandwidth-bound GPUs.
 

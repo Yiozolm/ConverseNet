@@ -6,6 +6,7 @@
 #include "peripheral/alpha_residual.h"
 #include "peripheral/fused_gelu.h"
 #include "peripheral/layernorm.h"
+#include "peripheral/pointwise_lt.h"
 #include "peripheral/pointwise_wgrad.h"
 #include "training/half/half_training.h"
 #include "training/legacy_full/full_training.h"
@@ -65,6 +66,15 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_alpha_residual_nhwc_backward(Tensor grad_output, Tensor alpha, "
           "Tensor branch_nhwc, bool needs_alpha, bool needs_branch, "
           "bool needs_bias) -> (Tensor, Tensor, Tensor)");
+    m.def("_alpha_residual_pure_nhwc_forward(Tensor alpha, Tensor branch_nhwc, "
+          "Tensor residual_nhwc) -> Tensor");
+    m.def("_alpha_residual_pure_nhwc_forward_into(Tensor alpha, Tensor branch_nhwc, "
+          "Tensor residual_nhwc, Tensor(a!) out_nhwc) -> ()");
+    m.def("_alpha_residual_pure_nhwc_to_nchw_into(Tensor alpha, Tensor branch_nhwc, "
+          "Tensor residual_nhwc, Tensor(a!) out_nchw) -> ()");
+    m.def("_alpha_residual_pure_nhwc_backward(Tensor grad_nhwc, Tensor alpha, "
+          "Tensor branch_nhwc, bool needs_alpha, bool needs_branch, "
+          "bool needs_bias) -> (Tensor, Tensor, Tensor)");
     m.def("_channel_affine(Tensor scale, Tensor input, Tensor bias) -> Tensor");
     m.def("_channel_layernorm(Tensor input, Tensor weight, Tensor bias, float "
           "eps=1e-5) -> Tensor");
@@ -83,6 +93,27 @@ TORCH_LIBRARY(converse2d, m) {
           "Tensor mean, Tensor denominator, Tensor weight, Tensor? residual_grad, "
           "Tensor(a!)? out_dx, bool needs_input, bool needs_weight, "
           "bool needs_bias) -> (Tensor, Tensor)");
+    m.def("_layout_nchw_to_nhwc(Tensor x_nchw) -> Tensor");
+    m.def("_layout_nhwc_to_nchw(Tensor x_nhwc, int B, int H, int W) -> Tensor");
+    m.def("_channel_layernorm_pure_nhwc_forward_stats(Tensor x_nhwc, Tensor weight, "
+          "Tensor bias, float eps, ScalarType? out_dtype=None, bool return_stats=True) "
+          "-> (Tensor, Tensor, Tensor)");
+    m.def("_channel_layernorm_pure_nhwc_backward(Tensor grad_nhwc, Tensor x_nhwc, "
+          "Tensor mean, Tensor denominator, Tensor weight, Tensor? residual_grad_nhwc, "
+          "bool needs_input, bool needs_weight, bool needs_bias) -> "
+          "(Tensor, Tensor, Tensor)");
+    m.def("_channel_layernorm_pure_nhwc_backward_into(Tensor grad_nhwc, Tensor x_nhwc, "
+          "Tensor mean, Tensor denominator, Tensor weight, Tensor? residual_grad_nhwc, "
+          "Tensor(a!)? out_dx_nhwc, bool needs_input, bool needs_weight, "
+          "bool needs_bias) -> (Tensor, Tensor)");
+    m.def("_alpha_residual_layernorm_pure_nhwc_forward(Tensor alpha, Tensor branch_nhwc, "
+          "Tensor residual_nhwc, Tensor ln_weight, Tensor ln_bias, float eps, "
+          "ScalarType? out_dtype=None, bool return_stats=False) -> "
+          "(Tensor, Tensor, Tensor, Tensor)");
+    m.def("_pointwise_lt_linear(Tensor x, Tensor w, Tensor? bias=None, bool fuse_gelu=False) -> Tensor");
+    m.def("_pointwise_lt_mm(Tensor a, Tensor b, Tensor? bias=None, bool fuse_gelu=False) -> Tensor");
+    m.def("_pointwise_lt_wgrad(Tensor dy, Tensor x) -> Tensor");
+    m.def("_pointwise_lt_wgrad_acc(Tensor dy, Tensor x, Tensor(a!) acc) -> ()");
     m.def("_fused_gelu_nhwc_bwd_bias(Tensor dy_nhwc, Tensor x_nhwc, "
           "bool needs_bias) -> (Tensor, Tensor)");
     m.def("_fused_gelu_nhwc_to_nchw_fwd(Tensor x_nhwc, int B, int H, int W) -> Tensor");
@@ -130,6 +161,14 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
            TORCH_FN(converse2d::peripheral::alpha_residual_nhwc_forward_into));
     m.impl("_alpha_residual_nhwc_backward",
            TORCH_FN(converse2d::peripheral::alpha_residual_nhwc_backward));
+    m.impl("_alpha_residual_pure_nhwc_forward",
+           TORCH_FN(converse2d::peripheral::alpha_residual_pure_nhwc_forward));
+    m.impl("_alpha_residual_pure_nhwc_forward_into",
+           TORCH_FN(converse2d::peripheral::alpha_residual_pure_nhwc_forward_into));
+    m.impl("_alpha_residual_pure_nhwc_to_nchw_into",
+           TORCH_FN(converse2d::peripheral::alpha_residual_pure_nhwc_to_nchw_into));
+    m.impl("_alpha_residual_pure_nhwc_backward",
+           TORCH_FN(converse2d::peripheral::alpha_residual_pure_nhwc_backward));
     m.impl("_channel_affine", TORCH_FN(converse2d::peripheral::channel_affine));
     m.impl("_channel_layernorm",
            TORCH_FN(converse2d::peripheral::channel_layernorm));
@@ -143,6 +182,26 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
            TORCH_FN(converse2d::peripheral::channel_layernorm_nhwc_backward));
     m.impl("_channel_layernorm_nhwc_backward_into",
            TORCH_FN(converse2d::peripheral::channel_layernorm_nhwc_backward_into));
+    m.impl("_layout_nchw_to_nhwc",
+           TORCH_FN(converse2d::peripheral::layout_nchw_to_nhwc));
+    m.impl("_layout_nhwc_to_nchw",
+           TORCH_FN(converse2d::peripheral::layout_nhwc_to_nchw));
+    m.impl("_channel_layernorm_pure_nhwc_forward_stats",
+           TORCH_FN(converse2d::peripheral::channel_layernorm_pure_nhwc_forward_stats));
+    m.impl("_channel_layernorm_pure_nhwc_backward",
+           TORCH_FN(converse2d::peripheral::channel_layernorm_pure_nhwc_backward));
+    m.impl("_channel_layernorm_pure_nhwc_backward_into",
+           TORCH_FN(converse2d::peripheral::channel_layernorm_pure_nhwc_backward_into));
+    m.impl("_alpha_residual_layernorm_pure_nhwc_forward",
+           TORCH_FN(converse2d::peripheral::alpha_residual_layernorm_pure_nhwc_forward));
+    m.impl("_pointwise_lt_linear",
+           TORCH_FN(converse2d::peripheral::pointwise_lt_linear));
+    m.impl("_pointwise_lt_mm",
+           TORCH_FN(converse2d::peripheral::pointwise_lt_mm));
+    m.impl("_pointwise_lt_wgrad",
+           TORCH_FN(converse2d::peripheral::pointwise_lt_wgrad));
+    m.impl("_pointwise_lt_wgrad_acc",
+           TORCH_FN(converse2d::peripheral::pointwise_lt_wgrad_acc));
     m.impl("_fused_gelu_nhwc_bwd_bias",
            TORCH_FN(converse2d::peripheral::fused_gelu_nhwc_bwd_bias));
     m.impl("_fused_gelu_nhwc_to_nchw_fwd",

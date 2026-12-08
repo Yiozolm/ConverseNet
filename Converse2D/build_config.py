@@ -24,6 +24,7 @@ HOST_SOURCES = (
     'peripheral/alpha_residual.cpp',
     'peripheral/fused_gelu.cpp',
     'peripheral/layernorm.cpp',
+    'peripheral/pointwise_lt.cpp',
     'peripheral/pointwise_wgrad.cpp',
 )
 CUDA_SOURCES = (
@@ -75,9 +76,9 @@ def source_hashes(cuda=True):
     return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths}
 
 def link_libraries(cuda=True):
-    # Training FFT callbacks: cuFFT plans plus NVRTC for their LTO-IR. Both
-    # resolve to the cufft/nvrtc libraries the installed torch already loads.
-    return ['cufft', 'nvrtc'] if cuda else []
+    # Training FFT callbacks: cuFFT plans plus NVRTC for their LTO-IR, plus
+    # cuBLASLt for strict-FP32 / Tensor-Core autotuned 1x1 pointwise GEMM.
+    return ['cufft', 'nvrtc', 'cublasLt'] if cuda else []
 
 def cufftdx_include():
     """Optional header-only cuFFTDx for the s=1 fixed filter: the nvidia-mathdx

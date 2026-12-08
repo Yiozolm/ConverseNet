@@ -623,6 +623,487 @@ void dispatch_ln_channels_and_io(int64_t channels, at::ScalarType io_st, at::Sca
     });
 }
 
+template<int C>
+__host__ __device__ constexpr int pure_nhwc_tp() {
+    if constexpr (C == 48) return 4;
+    else if constexpr (C <= 96) return 8;
+    else return 16;
+}
+
+template<typename IoT, bool Vec4>
+__global__ void __launch_bounds__(256) layout_nchw_to_nhwc_kernel(
+    const IoT* __restrict__ x_nchw, IoT* __restrict__ y_nhwc, int B, int C, int hw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<IoT, __nv_bfloat16>) return;
+#endif
+    using Tr = converse2d::IoTraits<IoT>;
+    __shared__ float tile[32][33];
+    const int tid = int(threadIdx.y) * 32 + int(threadIdx.x);
+    const int p0 = int(blockIdx.x) * 32, c0 = int(blockIdx.y) * 32, b = int(blockIdx.z);
+    if constexpr (Vec4) {
+        const int row = tid >> 3;
+        const int col4 = tid & 7;
+        const int c = c0 + row;
+        const int p4 = (p0 >> 2) + col4;
+        const int hw4 = hw >> 2;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (c < C && p4 < hw4) {
+            v = Tr::load4(x_nchw, (size_t(b) * C + c) * hw4 + p4);
+        }
+        tile[row][col4 * 4 + 0] = v.x;
+        tile[row][col4 * 4 + 1] = v.y;
+        tile[row][col4 * 4 + 2] = v.z;
+        tile[row][col4 * 4 + 3] = v.w;
+        __syncthreads();
+        const int p_local = tid >> 3;
+        const int c4_loc = tid & 7;
+        const int p = p0 + p_local;
+        const int c4 = (c0 >> 2) + c4_loc;
+        const int C4 = C >> 2;
+        if (p < hw && c4 < C4) {
+            const float4 out_v = make_float4(
+                tile[c4_loc * 4 + 0][p_local], tile[c4_loc * 4 + 1][p_local],
+                tile[c4_loc * 4 + 2][p_local], tile[c4_loc * 4 + 3][p_local]);
+            Tr::store4(y_nhwc, (size_t(b) * hw + p) * C4 + c4, out_v);
+        }
+    } else {
+        const int x = int(threadIdx.x), y = int(threadIdx.y);
+        const int p_in = p0 + x;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = y + i * 8, c = c0 + row;
+            tile[row][x] = (p_in < hw && c < C) ? Tr::load(x_nchw, (size_t(b) * C + c) * hw + p_in) : 0.f;
+        }
+        __syncthreads();
+        const int c_out = c0 + x;
+        if (c_out < C) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = y + i * 8, p = p0 + row;
+                if (p < hw) Tr::store(y_nhwc, (size_t(b) * hw + p) * C + c_out, tile[x][row]);
+            }
+        }
+    }
+}
+
+template<typename IoT, bool Vec4>
+__global__ void __launch_bounds__(256) layout_nhwc_to_nchw_kernel(
+    const IoT* __restrict__ x_nhwc, IoT* __restrict__ y_nchw, int B, int C, int hw) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<IoT, __nv_bfloat16>) return;
+#endif
+    using Tr = converse2d::IoTraits<IoT>;
+    __shared__ float tile[32][33];
+    const int tid = int(threadIdx.y) * 32 + int(threadIdx.x);
+    const int p0 = int(blockIdx.x) * 32, c0 = int(blockIdx.y) * 32, b = int(blockIdx.z);
+    if constexpr (Vec4) {
+        const int p_local = tid >> 3;
+        const int c4_loc = tid & 7;
+        const int p = p0 + p_local;
+        const int c4 = (c0 >> 2) + c4_loc;
+        const int C4 = C >> 2;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (p < hw && c4 < C4) {
+            v = Tr::load4(x_nhwc, (size_t(b) * hw + p) * C4 + c4);
+        }
+        tile[p_local][c4_loc * 4 + 0] = v.x;
+        tile[p_local][c4_loc * 4 + 1] = v.y;
+        tile[p_local][c4_loc * 4 + 2] = v.z;
+        tile[p_local][c4_loc * 4 + 3] = v.w;
+        __syncthreads();
+        const int c_local = tid >> 3;
+        const int p4_loc = tid & 7;
+        const int c = c0 + c_local;
+        const int p4 = (p0 >> 2) + p4_loc;
+        const int hw4 = hw >> 2;
+        if (c < C && p4 < hw4) {
+            const float4 out_v = make_float4(
+                tile[p4_loc * 4 + 0][c_local], tile[p4_loc * 4 + 1][c_local],
+                tile[p4_loc * 4 + 2][c_local], tile[p4_loc * 4 + 3][c_local]);
+            Tr::store4(y_nchw, (size_t(b) * C + c) * hw4 + p4, out_v);
+        }
+    } else {
+        const int x = int(threadIdx.x), y = int(threadIdx.y);
+        const int c_in = c0 + x;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = y + i * 8, p = p0 + row;
+            tile[row][x] = (p < hw && c_in < C) ? Tr::load(x_nhwc, (size_t(b) * hw + p) * C + c_in) : 0.f;
+        }
+        __syncthreads();
+        const int p_out = p0 + x;
+        if (p_out < hw) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = y + i * 8, c = c0 + row;
+                if (c < C) Tr::store(y_nchw, (size_t(b) * C + c) * hw + p_out, tile[x][row]);
+            }
+        }
+    }
+}
+
+template<int TP>
+__device__ __forceinline__ float sub_warp_sum(float v, int tid) {
+    const unsigned sub_mask = ((1u << TP) - 1u) << ((tid & 31) & ~(TP - 1));
+    #pragma unroll
+    for (int off = TP / 2; off > 0; off >>= 1) {
+        v = __fadd_rn(v, __shfl_xor_sync(sub_mask, v, off, TP));
+    }
+    return v;
+}
+
+template<int Channels, typename InT, typename OutT>
+__global__ void __launch_bounds__(256) pure_nhwc_layernorm_fwd_kernel(
+    const InT* __restrict__ input, const float* __restrict__ weight,
+    const float* __restrict__ bias, OutT* __restrict__ output,
+    float* __restrict__ mean_out, float* __restrict__ den_out,
+    int pixels, float eps) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<InT, __nv_bfloat16> || std::is_same_v<OutT, __nv_bfloat16>) return;
+#endif
+    using InTr = converse2d::IoTraits<InT>;
+    using OutTr = converse2d::IoTraits<OutT>;
+    constexpr int TP = pure_nhwc_tp<Channels>();
+    constexpr int C4 = Channels / 4;
+    constexpr int V4 = C4 / TP;
+    constexpr int PIX_PER_BLK = 256 / TP;
+    constexpr float inv_c = 1.f / float(Channels);
+
+    __shared__ float sw[Channels];
+    __shared__ float sb[Channels];
+    __shared__ float s_extra[V4 > 2 ? 4 : 1][256];
+    const int tid = int(threadIdx.x);
+    for (int c = tid; c < Channels; c += 256) {
+        sw[c] = weight[c];
+        sb[c] = bias[c];
+    }
+    __syncthreads();
+
+    const int p_in_blk = tid / TP;
+    const int sub_lane = tid & (TP - 1);
+    const int pixel = int(blockIdx.x) * PIX_PER_BLK + p_in_blk;
+    if (pixel >= pixels) return;
+
+    constexpr int REG_V4 = (V4 > 2) ? 2 : V4;
+    float4 vals[REG_V4];
+    float sum = 0.f;
+    {
+        const size_t base4 = size_t(pixel) * C4;
+        #pragma unroll
+        for (int i = 0; i < REG_V4; ++i) {
+            const float4 v = InTr::load4(input, base4 + (sub_lane + i * TP));
+            vals[i] = v;
+            sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(v.x, v.y), __fadd_rn(v.z, v.w)));
+        }
+        if constexpr (V4 > 2) {
+            const float4 v = InTr::load4(input, base4 + (sub_lane + 2 * TP));
+            s_extra[0][tid] = v.x;
+            s_extra[1][tid] = v.y;
+            s_extra[2][tid] = v.z;
+            s_extra[3][tid] = v.w;
+            sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(v.x, v.y), __fadd_rn(v.z, v.w)));
+        }
+    }
+    const float mean = __fmul_rn(sub_warp_sum<TP>(sum, tid), inv_c);
+
+    float vsum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < REG_V4; ++i) {
+        const float d0 = __fsub_rn(vals[i].x, mean);
+        const float d1 = __fsub_rn(vals[i].y, mean);
+        const float d2 = __fsub_rn(vals[i].z, mean);
+        const float d3 = __fsub_rn(vals[i].w, mean);
+        vals[i] = make_float4(d0, d1, d2, d3);
+        vsum = __fadd_rn(vsum, __fadd_rn(__fadd_rn(__fmul_rn(d0, d0), __fmul_rn(d1, d1)),
+                                         __fadd_rn(__fmul_rn(d2, d2), __fmul_rn(d3, d3))));
+    }
+    if constexpr (V4 > 2) {
+        const float d0 = __fsub_rn(s_extra[0][tid], mean);
+        const float d1 = __fsub_rn(s_extra[1][tid], mean);
+        const float d2 = __fsub_rn(s_extra[2][tid], mean);
+        const float d3 = __fsub_rn(s_extra[3][tid], mean);
+        s_extra[0][tid] = d0;
+        s_extra[1][tid] = d1;
+        s_extra[2][tid] = d2;
+        s_extra[3][tid] = d3;
+        vsum = __fadd_rn(vsum, __fadd_rn(__fadd_rn(__fmul_rn(d0, d0), __fmul_rn(d1, d1)),
+                                         __fadd_rn(__fmul_rn(d2, d2), __fmul_rn(d3, d3))));
+    }
+    const float den = __fsqrt_rn(__fadd_rn(__fmul_rn(sub_warp_sum<TP>(vsum, tid), inv_c), eps));
+    const float inv_den = __fdiv_rn(1.f, den);
+    if (sub_lane == 0 && den_out) {
+        mean_out[pixel] = mean;
+        den_out[pixel] = den;
+    }
+
+    const size_t base4 = size_t(pixel) * C4;
+    #pragma unroll
+    for (int i = 0; i < REG_V4; ++i) {
+        const int idx4 = sub_lane + i * TP;
+        const int c0 = idx4 * 4;
+        const float4 ov = make_float4(
+            __fadd_rn(__fmul_rn(sw[c0 + 0], __fmul_rn(vals[i].x, inv_den)), sb[c0 + 0]),
+            __fadd_rn(__fmul_rn(sw[c0 + 1], __fmul_rn(vals[i].y, inv_den)), sb[c0 + 1]),
+            __fadd_rn(__fmul_rn(sw[c0 + 2], __fmul_rn(vals[i].z, inv_den)), sb[c0 + 2]),
+            __fadd_rn(__fmul_rn(sw[c0 + 3], __fmul_rn(vals[i].w, inv_den)), sb[c0 + 3]));
+        OutTr::store4(output, base4 + idx4, ov);
+    }
+    if constexpr (V4 > 2) {
+        const int idx4 = sub_lane + 2 * TP;
+        const int c0 = idx4 * 4;
+        const float4 ov = make_float4(
+            __fadd_rn(__fmul_rn(sw[c0 + 0], __fmul_rn(s_extra[0][tid], inv_den)), sb[c0 + 0]),
+            __fadd_rn(__fmul_rn(sw[c0 + 1], __fmul_rn(s_extra[1][tid], inv_den)), sb[c0 + 1]),
+            __fadd_rn(__fmul_rn(sw[c0 + 2], __fmul_rn(s_extra[2][tid], inv_den)), sb[c0 + 2]),
+            __fadd_rn(__fmul_rn(sw[c0 + 3], __fmul_rn(s_extra[3][tid], inv_den)), sb[c0 + 3]));
+        OutTr::store4(output, base4 + idx4, ov);
+    }
+}
+
+template<int Channels, typename BranchT, typename ResT>
+__global__ void __launch_bounds__(256) pure_nhwc_alpha_res_layernorm_fwd_kernel(
+    const float* __restrict__ alpha, const BranchT* __restrict__ branch,
+    const ResT* __restrict__ residual, const float* __restrict__ ln_w,
+    const float* __restrict__ ln_b, ResT* __restrict__ x_out,
+    BranchT* __restrict__ ln_out, float* __restrict__ mean_out,
+    float* __restrict__ den_out, int pixels, float eps) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<BranchT, __nv_bfloat16> || std::is_same_v<ResT, __nv_bfloat16>) return;
+#endif
+    using BTr = converse2d::IoTraits<BranchT>;
+    using RTr = converse2d::IoTraits<ResT>;
+    constexpr int TP = pure_nhwc_tp<Channels>();
+    constexpr int C4 = Channels / 4;
+    constexpr int V4 = C4 / TP;
+    constexpr int PIX_PER_BLK = 256 / TP;
+    constexpr float inv_c = 1.f / float(Channels);
+
+    __shared__ float sa[Channels];
+    __shared__ float sw[Channels];
+    __shared__ float sb[Channels];
+    const int tid = int(threadIdx.x);
+    for (int c = tid; c < Channels; c += 256) {
+        sa[c] = alpha[c];
+        sw[c] = ln_w[c];
+        sb[c] = ln_b[c];
+    }
+    __syncthreads();
+
+    const int p_in_blk = tid / TP;
+    const int sub_lane = tid & (TP - 1);
+    const unsigned sub_mask = ((1u << TP) - 1u) << ((tid & 31) & ~(TP - 1));
+    const int pixel = int(blockIdx.x) * PIX_PER_BLK + p_in_blk;
+    if (pixel >= pixels) return;
+
+    const size_t base4 = size_t(pixel) * C4;
+    float vals[V4 * 4];
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < V4; ++i) {
+        const int idx4 = sub_lane + i * TP;
+        const int c0 = idx4 * 4;
+        const float4 bv = BTr::load4(branch, base4 + idx4);
+        const float4 rv = RTr::load4(residual, base4 + idx4);
+        const float y0 = __fadd_rn(__fmul_rn(sa[c0 + 0], bv.x), rv.x);
+        const float y1 = __fadd_rn(__fmul_rn(sa[c0 + 1], bv.y), rv.y);
+        const float y2 = __fadd_rn(__fmul_rn(sa[c0 + 2], bv.z), rv.z);
+        const float y3 = __fadd_rn(__fmul_rn(sa[c0 + 3], bv.w), rv.w);
+        RTr::store4(x_out, base4 + idx4, make_float4(y0, y1, y2, y3));
+        if constexpr (!std::is_same_v<ResT, float>) {
+            vals[i * 4 + 0] = RTr::to_float(RTr::from_float(y0));
+            vals[i * 4 + 1] = RTr::to_float(RTr::from_float(y1));
+            vals[i * 4 + 2] = RTr::to_float(RTr::from_float(y2));
+            vals[i * 4 + 3] = RTr::to_float(RTr::from_float(y3));
+        } else {
+            vals[i * 4 + 0] = y0;
+            vals[i * 4 + 1] = y1;
+            vals[i * 4 + 2] = y2;
+            vals[i * 4 + 3] = y3;
+        }
+        sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(vals[i * 4 + 0], vals[i * 4 + 1]),
+                                       __fadd_rn(vals[i * 4 + 2], vals[i * 4 + 3])));
+    }
+    #pragma unroll
+    for (int off = TP / 2; off > 0; off >>= 1) {
+        sum = __fadd_rn(sum, __shfl_xor_sync(sub_mask, sum, off, TP));
+    }
+    const float mean = __fmul_rn(sum, inv_c);
+
+    float vsum = 0.f;
+    #pragma unroll
+    for (int k = 0; k < V4 * 4; ++k) {
+        const float d = __fsub_rn(vals[k], mean);
+        vals[k] = d;
+        vsum = __fadd_rn(vsum, __fmul_rn(d, d));
+    }
+    #pragma unroll
+    for (int off = TP / 2; off > 0; off >>= 1) {
+        vsum = __fadd_rn(vsum, __shfl_xor_sync(sub_mask, vsum, off, TP));
+    }
+    const float den = __fsqrt_rn(__fadd_rn(__fmul_rn(vsum, inv_c), eps));
+    const float inv_den = __fdiv_rn(1.f, den);
+    if (sub_lane == 0 && den_out) {
+        mean_out[pixel] = mean;
+        den_out[pixel] = den;
+    }
+
+    #pragma unroll
+    for (int i = 0; i < V4; ++i) {
+        const int idx4 = sub_lane + i * TP;
+        const int c0 = idx4 * 4;
+        const float4 ov = make_float4(
+            __fadd_rn(__fmul_rn(sw[c0 + 0], __fmul_rn(vals[i * 4 + 0], inv_den)), sb[c0 + 0]),
+            __fadd_rn(__fmul_rn(sw[c0 + 1], __fmul_rn(vals[i * 4 + 1], inv_den)), sb[c0 + 1]),
+            __fadd_rn(__fmul_rn(sw[c0 + 2], __fmul_rn(vals[i * 4 + 2], inv_den)), sb[c0 + 2]),
+            __fadd_rn(__fmul_rn(sw[c0 + 3], __fmul_rn(vals[i * 4 + 3], inv_den)), sb[c0 + 3]));
+        BTr::store4(ln_out, base4 + idx4, ov);
+    }
+}
+
+template<int Channels, typename IoT, typename GradT>
+__global__ void __launch_bounds__(256, 2) pure_nhwc_layernorm_bwd_kernel(
+    const GradT* __restrict__ grad, const IoT* __restrict__ input,
+    const float* __restrict__ mean, const float* __restrict__ den,
+    const float* __restrict__ weight, const IoT* __restrict__ res_grad,
+    IoT* __restrict__ grad_input, float* __restrict__ partials,
+    int pixels, bool needs_input, bool needs_params) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<IoT, __nv_bfloat16> || std::is_same_v<GradT, __nv_bfloat16>) return;
+#endif
+    using IoTr = converse2d::IoTraits<IoT>;
+    using GTr = converse2d::IoTraits<GradT>;
+    constexpr int TP = pure_nhwc_tp<Channels>();
+    constexpr int C4 = Channels / 4;
+    constexpr int V4 = C4 / TP;
+    constexpr int PIX_PER_BLK = 256 / TP;
+    constexpr float inv_c = 1.f / float(Channels);
+
+    __shared__ float sw[Channels];
+    __shared__ float s_red[PIX_PER_BLK][Channels + 1];
+    const int tid = int(threadIdx.x);
+    for (int c = tid; c < Channels; c += 256)
+        sw[c] = weight[c];
+    __syncthreads();
+
+    const int p_in_blk = tid / TP;
+    const int sub_lane = tid & (TP - 1);
+    const unsigned sub_mask = ((1u << TP) - 1u) << ((tid & 31) & ~(TP - 1));
+    float pw[V4 * 4];
+    float pb[V4 * 4];
+    #pragma unroll
+    for (int k = 0; k < V4 * 4; ++k) {
+        pw[k] = 0.f;
+        pb[k] = 0.f;
+    }
+
+    const int stride = int(gridDim.x) * PIX_PER_BLK;
+    for (int pixel = int(blockIdx.x) * PIX_PER_BLK + p_in_blk; pixel < pixels; pixel += stride) {
+        const size_t base4 = size_t(pixel) * C4;
+        const float m = mean[pixel];
+        const float inv_d = __fdiv_rn(1.f, den[pixel]);
+        float xhat[V4 * 4];
+        float gw[V4 * 4];
+        float sg_hi = 0.f, sg_lo = 0.f, sgx_hi = 0.f, sgx_lo = 0.f;
+        #pragma unroll
+        for (int i = 0; i < V4; ++i) {
+            const int idx4 = sub_lane + i * TP;
+            const int c0 = idx4 * 4;
+            const float4 xv = IoTr::load4(input, base4 + idx4);
+            const float4 gv = GTr::load4(grad, base4 + idx4);
+            const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+            const float gs[4] = {gv.x, gv.y, gv.z, gv.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float xh = __fmul_rn(__fsub_rn(xs[k], m), inv_d);
+                const float gwv = __fmul_rn(gs[k], sw[c0 + k]);
+                xhat[i * 4 + k] = xh;
+                gw[i * 4 + k] = gwv;
+                two_sum_accumulate(sg_hi, sg_lo, gwv);
+                two_sum_accumulate(sgx_hi, sgx_lo, __fmul_rn(gwv, xh));
+                if (needs_params) {
+                    pw[i * 4 + k] = __fadd_rn(pw[i * 4 + k], __fmul_rn(gs[k], xh));
+                    pb[i * 4 + k] = __fadd_rn(pb[i * 4 + k], gs[k]);
+                }
+            }
+        }
+        if (needs_input) {
+            #pragma unroll
+            for (int off = TP / 2; off > 0; off >>= 1) {
+                const float o_sgh = __shfl_xor_sync(sub_mask, sg_hi, off, TP);
+                const float o_sgl = __shfl_xor_sync(sub_mask, sg_lo, off, TP);
+                two_sum_accumulate(sg_hi, sg_lo, o_sgh);
+                sg_lo = __fadd_rn(sg_lo, o_sgl);
+                const float o_gxh = __shfl_xor_sync(sub_mask, sgx_hi, off, TP);
+                const float o_gxl = __shfl_xor_sync(sub_mask, sgx_lo, off, TP);
+                two_sum_accumulate(sgx_hi, sgx_lo, o_gxh);
+                sgx_lo = __fadd_rn(sgx_lo, o_gxl);
+            }
+            const float a = __fmul_rn(__fadd_rn(sg_hi, sg_lo), inv_c);
+            const float b = __fmul_rn(__fadd_rn(sgx_hi, sgx_lo), inv_c);
+            #pragma unroll
+            for (int i = 0; i < V4; ++i) {
+                const int idx4 = sub_lane + i * TP;
+                float dx0 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 0], a), __fmul_rn(xhat[i * 4 + 0], b)), inv_d);
+                float dx1 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 1], a), __fmul_rn(xhat[i * 4 + 1], b)), inv_d);
+                float dx2 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 2], a), __fmul_rn(xhat[i * 4 + 2], b)), inv_d);
+                float dx3 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 3], a), __fmul_rn(xhat[i * 4 + 3], b)), inv_d);
+                if (res_grad) {
+                    const float4 rv = IoTr::load4(res_grad, base4 + idx4);
+                    dx0 = __fadd_rn(dx0, rv.x);
+                    dx1 = __fadd_rn(dx1, rv.y);
+                    dx2 = __fadd_rn(dx2, rv.z);
+                    dx3 = __fadd_rn(dx3, rv.w);
+                }
+                IoTr::store4(grad_input, base4 + idx4, make_float4(dx0, dx1, dx2, dx3));
+            }
+        }
+    }
+
+    if (needs_params) {
+        #pragma unroll
+        for (int i = 0; i < V4; ++i) {
+            const int c0 = (sub_lane + i * TP) * 4;
+            s_red[p_in_blk][c0 + 0] = pw[i * 4 + 0];
+            s_red[p_in_blk][c0 + 1] = pw[i * 4 + 1];
+            s_red[p_in_blk][c0 + 2] = pw[i * 4 + 2];
+            s_red[p_in_blk][c0 + 3] = pw[i * 4 + 3];
+        }
+        __syncthreads();
+        if (tid < Channels) {
+            float hi = 0.f, lo = 0.f;
+            #pragma unroll
+            for (int r = 0; r < PIX_PER_BLK; ++r)
+                two_sum_accumulate(hi, lo, s_red[r][tid]);
+            partials[(size_t(blockIdx.x) * 2 + 0) * Channels + tid] = __fadd_rn(hi, lo);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < V4; ++i) {
+            const int c0 = (sub_lane + i * TP) * 4;
+            s_red[p_in_blk][c0 + 0] = pb[i * 4 + 0];
+            s_red[p_in_blk][c0 + 1] = pb[i * 4 + 1];
+            s_red[p_in_blk][c0 + 2] = pb[i * 4 + 2];
+            s_red[p_in_blk][c0 + 3] = pb[i * 4 + 3];
+        }
+        __syncthreads();
+        if (tid < Channels) {
+            float hi = 0.f, lo = 0.f;
+            #pragma unroll
+            for (int r = 0; r < PIX_PER_BLK; ++r)
+                two_sum_accumulate(hi, lo, s_red[r][tid]);
+            partials[(size_t(blockIdx.x) * 2 + 1) * Channels + tid] = __fadd_rn(hi, lo);
+        }
+    }
+}
+
+template<class Fn>
+void dispatch_ln_io_single(at::ScalarType st, Fn&& fn) {
+    if (st == at::kFloat) fn(static_cast<float*>(nullptr));
+    else if (st == at::kHalf) fn(static_cast<__half*>(nullptr));
+    else if (st == at::kBFloat16) fn(static_cast<__nv_bfloat16*>(nullptr));
+    else TORCH_CHECK(false, "Unsupported dtype in layout bridge");
+}
+
 } // namespace
 
 at::Tensor channel_layernorm_cuda(const at::Tensor& input,const at::Tensor& weight,
@@ -782,6 +1263,188 @@ std::tuple<at::Tensor,at::Tensor,at::Tensor> channel_layernorm_backward_cuda(
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {grad_input,grad_weight,grad_bias};
+}
+
+at::Tensor layout_nchw_to_nhwc_cuda(const at::Tensor& x_nchw) {
+    const int B = int(x_nchw.size(0)), C = int(x_nchw.size(1));
+    const int hw = int(x_nchw.size(2) * x_nchw.size(3));
+    auto y_nhwc = at::empty({int64_t(B) * hw, C}, x_nchw.options());
+    if (y_nhwc.numel() == 0) return y_nhwc;
+    const dim3 grid(unsigned((hw + 31) / 32), unsigned((C + 31) / 32), unsigned(B));
+    const dim3 block(32, 8);
+    const auto stream = c10::cuda::getCurrentCUDAStream(x_nchw.get_device());
+    dispatch_ln_io_single(x_nchw.scalar_type(), [&](auto* tag) {
+        using IoT = std::remove_pointer_t<decltype(tag)>;
+        constexpr uintptr_t mask = converse2d::IoTraits<IoT>::vec4_align - 1u;
+        const bool vec4 = (C % 4 == 0) && (hw % 4 == 0) &&
+            ((reinterpret_cast<uintptr_t>(x_nchw.const_data_ptr()) & mask) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(y_nhwc.data_ptr()) & mask) == 0u);
+        if (vec4) {
+            layout_nchw_to_nhwc_kernel<IoT, true><<<grid, block, 0, stream>>>(
+                static_cast<const IoT*>(x_nchw.const_data_ptr()),
+                static_cast<IoT*>(y_nhwc.data_ptr()), B, C, hw);
+        } else {
+            layout_nchw_to_nhwc_kernel<IoT, false><<<grid, block, 0, stream>>>(
+                static_cast<const IoT*>(x_nchw.const_data_ptr()),
+                static_cast<IoT*>(y_nhwc.data_ptr()), B, C, hw);
+        }
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y_nhwc;
+}
+
+at::Tensor layout_nhwc_to_nchw_cuda(const at::Tensor& x_nhwc, int64_t B, int64_t H, int64_t W) {
+    const int C = int(x_nhwc.size(1)), hw = int(H * W);
+    auto y_nchw = at::empty({B, C, H, W}, x_nhwc.options());
+    if (y_nchw.numel() == 0) return y_nchw;
+    const dim3 grid(unsigned((hw + 31) / 32), unsigned((C + 31) / 32), unsigned(B));
+    const dim3 block(32, 8);
+    const auto stream = c10::cuda::getCurrentCUDAStream(x_nhwc.get_device());
+    dispatch_ln_io_single(x_nhwc.scalar_type(), [&](auto* tag) {
+        using IoT = std::remove_pointer_t<decltype(tag)>;
+        constexpr uintptr_t mask = converse2d::IoTraits<IoT>::vec4_align - 1u;
+        const bool vec4 = (C % 4 == 0) && (hw % 4 == 0) &&
+            ((reinterpret_cast<uintptr_t>(x_nhwc.const_data_ptr()) & mask) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(y_nchw.data_ptr()) & mask) == 0u);
+        if (vec4) {
+            layout_nhwc_to_nchw_kernel<IoT, true><<<grid, block, 0, stream>>>(
+                static_cast<const IoT*>(x_nhwc.const_data_ptr()),
+                static_cast<IoT*>(y_nchw.data_ptr()), int(B), C, hw);
+        } else {
+            layout_nhwc_to_nchw_kernel<IoT, false><<<grid, block, 0, stream>>>(
+                static_cast<const IoT*>(x_nhwc.const_data_ptr()),
+                static_cast<IoT*>(y_nchw.data_ptr()), int(B), C, hw);
+        }
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y_nchw;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_forward_cuda(
+    const at::Tensor& x_nhwc, const at::Tensor& weight, const at::Tensor& bias, double eps,
+    at::ScalarType out_dtype, bool return_stats) {
+    const int64_t pixels = x_nhwc.size(0), C = x_nhwc.size(1);
+    auto out = at::empty({pixels, C}, x_nhwc.options().dtype(out_dtype));
+    at::Tensor mean_t, den_t;
+    if (return_stats) {
+        mean_t = at::empty({pixels}, weight.options());
+        den_t = at::empty({pixels}, weight.options());
+    }
+    if (pixels == 0) return {out, mean_t, den_t};
+    const auto stream = c10::cuda::getCurrentCUDAStream(x_nhwc.get_device());
+    dispatch_ln_channels_and_io(C, x_nhwc.scalar_type(), out_dtype, [&](auto c_tag, auto* in_tag, auto* out_tag) {
+        constexpr int CH = decltype(c_tag)::value;
+        using InT = std::remove_pointer_t<decltype(in_tag)>;
+        using OutT = std::remove_pointer_t<decltype(out_tag)>;
+        constexpr int PIX_PER_BLK = 256 / pure_nhwc_tp<CH>();
+        const int blocks = int((pixels + PIX_PER_BLK - 1) / PIX_PER_BLK);
+        pure_nhwc_layernorm_fwd_kernel<CH, InT, OutT><<<blocks, 256, 0, stream>>>(
+            static_cast<const InT*>(x_nhwc.const_data_ptr()),
+            weight.const_data_ptr<float>(), bias.const_data_ptr<float>(),
+            static_cast<OutT*>(out.data_ptr()),
+            return_stats ? mean_t.data_ptr<float>() : nullptr,
+            return_stats ? den_t.data_ptr<float>() : nullptr,
+            int(pixels), float(eps));
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out, mean_t, den_t};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_backward_cuda(
+    const at::Tensor& grad_nhwc, const at::Tensor& x_nhwc, const at::Tensor& mean,
+    const at::Tensor& denominator, const at::Tensor& weight,
+    bool needs_input, bool needs_weight, bool needs_bias,
+    const at::Tensor* residual_grad_nhwc, at::Tensor* out_dx_opt) {
+    const int64_t pixels = x_nhwc.size(0), C = x_nhwc.size(1);
+    const bool needs_params = needs_weight || needs_bias;
+    const auto fp32_opts = weight.options();
+    at::Tensor grad_input, grad_weight, grad_bias;
+    if (needs_input) {
+        grad_input = (out_dx_opt && out_dx_opt->defined()) ? *out_dx_opt : at::empty_like(x_nhwc);
+    }
+    if (pixels == 0) {
+        if (needs_weight) grad_weight = at::zeros({C}, fp32_opts);
+        if (needs_bias) grad_bias = at::zeros({C}, fp32_opts);
+        return {grad_input, grad_weight, grad_bias};
+    }
+    const auto stream = c10::cuda::getCurrentCUDAStream(x_nhwc.get_device());
+    const void* res_raw = (residual_grad_nhwc && residual_grad_nhwc->defined())
+        ? residual_grad_nhwc->const_data_ptr() : nullptr;
+
+    at::Tensor partials;
+    int launched_blocks = 0;
+    dispatch_ln_channels_and_io(C, x_nhwc.scalar_type(), grad_nhwc.scalar_type(), [&](auto c_tag, auto* io_tag, auto* g_tag) {
+        constexpr int CH = decltype(c_tag)::value;
+        using IoT = std::remove_pointer_t<decltype(io_tag)>;
+        using GradT = std::remove_pointer_t<decltype(g_tag)>;
+        constexpr int PIX_PER_BLK = 256 / pure_nhwc_tp<CH>();
+        const int full_blocks = int((pixels + PIX_PER_BLK - 1) / PIX_PER_BLK);
+        launched_blocks = needs_params ? std::min(full_blocks, 256) : full_blocks;
+        if (needs_params) partials = at::empty({launched_blocks, 2, C}, fp32_opts);
+        pure_nhwc_layernorm_bwd_kernel<CH, IoT, GradT><<<launched_blocks, 256, 0, stream>>>(
+            static_cast<const GradT*>(grad_nhwc.const_data_ptr()),
+            static_cast<const IoT*>(x_nhwc.const_data_ptr()),
+            mean.const_data_ptr<float>(), denominator.const_data_ptr<float>(),
+            weight.const_data_ptr<float>(), static_cast<const IoT*>(res_raw),
+            needs_input ? static_cast<IoT*>(grad_input.data_ptr()) : nullptr,
+            needs_params ? partials.data_ptr<float>() : nullptr,
+            int(pixels), needs_input, needs_params);
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (needs_params) {
+        if (needs_weight) grad_weight = at::empty({C}, fp32_opts);
+        if (needs_bias) grad_bias = at::empty({C}, fp32_opts);
+        dispatch_channels(C, [&](auto c_tag) {
+            constexpr int CH = decltype(c_tag)::value;
+            constexpr int BX = (CH % 32 == 0) ? 32 : 16;
+            constexpr int BY = 256 / BX;
+            const dim3 rgrid(unsigned(CH / BX), 2);
+            const dim3 rblock(BX, BY);
+            layernorm_reduce_params<CH><<<rgrid, rblock, 0, stream>>>(
+                partials.const_data_ptr<float>(),
+                needs_weight ? grad_weight.data_ptr<float>() : nullptr,
+                needs_bias ? grad_bias.data_ptr<float>() : nullptr,
+                launched_blocks);
+        });
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {grad_input, grad_weight, grad_bias};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+alpha_residual_layernorm_pure_nhwc_forward_cuda(
+    const at::Tensor& alpha, const at::Tensor& branch_nhwc, const at::Tensor& residual_nhwc,
+    const at::Tensor& ln_weight, const at::Tensor& ln_bias, double eps,
+    at::ScalarType out_dtype, bool return_stats) {
+    const int64_t pixels = residual_nhwc.size(0), C = residual_nhwc.size(1);
+    auto x_out = at::empty_like(residual_nhwc);
+    auto ln_out = at::empty({pixels, C}, branch_nhwc.options().dtype(out_dtype));
+    at::Tensor mean_t, den_t;
+    if (return_stats) {
+        mean_t = at::empty({pixels}, ln_weight.options());
+        den_t = at::empty({pixels}, ln_weight.options());
+    }
+    if (pixels == 0) return {x_out, ln_out, mean_t, den_t};
+    const auto stream = c10::cuda::getCurrentCUDAStream(residual_nhwc.get_device());
+    dispatch_ln_channels_and_io(C, residual_nhwc.scalar_type(), branch_nhwc.scalar_type(), [&](auto c_tag, auto* r_tag, auto* b_tag) {
+        constexpr int CH = decltype(c_tag)::value;
+        using ResT = std::remove_pointer_t<decltype(r_tag)>;
+        using BranchT = std::remove_pointer_t<decltype(b_tag)>;
+        constexpr int PIX_PER_BLK = 256 / pure_nhwc_tp<CH>();
+        const int blocks = int((pixels + PIX_PER_BLK - 1) / PIX_PER_BLK);
+        pure_nhwc_alpha_res_layernorm_fwd_kernel<CH, BranchT, ResT><<<blocks, 256, 0, stream>>>(
+            alpha.const_data_ptr<float>(),
+            static_cast<const BranchT*>(branch_nhwc.const_data_ptr()),
+            static_cast<const ResT*>(residual_nhwc.const_data_ptr()),
+            ln_weight.const_data_ptr<float>(), ln_bias.const_data_ptr<float>(),
+            static_cast<ResT*>(x_out.data_ptr()),
+            static_cast<BranchT*>(ln_out.data_ptr()),
+            return_stats ? mean_t.data_ptr<float>() : nullptr,
+            return_stats ? den_t.data_ptr<float>() : nullptr,
+            int(pixels), float(eps));
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {x_out, ln_out, mean_t, den_t};
 }
 
 } // namespace converse2d::peripheral
