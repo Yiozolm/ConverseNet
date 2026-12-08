@@ -70,7 +70,7 @@ struct IoTraits<__half> {
 template <>
 struct IoTraits<__nv_bfloat16> {
     struct __align__(8) Pack4 {
-        __nv_bfloat16 x, y, z, w;
+        __nv_bfloat162 lo, hi;
     };
     static constexpr uintptr_t vec4_align = 8u;
     __device__ __forceinline__ static float to_float(__nv_bfloat16 v) {
@@ -93,14 +93,22 @@ struct IoTraits<__nv_bfloat16> {
         p[idx] = __float2bfloat16_rn(v);
     }
     __device__ __forceinline__ static float4 load4(const __nv_bfloat16 *p, size_t idx4) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
         const Pack4 pk = reinterpret_cast<const Pack4 *>(p)[idx4];
-        return make_float4(__bfloat162float(pk.x), __bfloat162float(pk.y),
-                           __bfloat162float(pk.z), __bfloat162float(pk.w));
+        const float2 f0 = __bfloat1622float2(pk.lo);
+        const float2 f1 = __bfloat1622float2(pk.hi);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+#else
+        return make_float4(0.f, 0.f, 0.f, 0.f);
+#endif
     }
     __device__ __forceinline__ static void store4(__nv_bfloat16 *p, size_t idx4, float4 v) {
-        Pack4 pk{__float2bfloat16_rn(v.x), __float2bfloat16_rn(v.y),
-                 __float2bfloat16_rn(v.z), __float2bfloat16_rn(v.w)};
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+        Pack4 pk;
+        pk.lo = __float22bfloat162_rn(make_float2(v.x, v.y));
+        pk.hi = __float22bfloat162_rn(make_float2(v.z, v.w));
         reinterpret_cast<Pack4 *>(p)[idx4] = pk;
+#endif
     }
 };
 
@@ -129,6 +137,285 @@ __device__ __forceinline__ float load_padded_sample_io(
     const int mr = map_pad_coord_io(sr, static_cast<int>(H0), pad_mode);
     const int mc = map_pad_coord_io(sc, static_cast<int>(W0), pad_mode);
     return IoTraits<IoT>::load(xp, static_cast<size_t>(mr) * W0 + static_cast<unsigned>(mc));
+}
+
+// Vectorized interior load + pure-SMEM halo fill for 1-pass padded planes.
+// Falls back to scalar mapping only for degenerate pad > H0/W0 edge cases.
+template <typename IoT, unsigned H, unsigned W, unsigned THREADS>
+__device__ __forceinline__ void load_padded_plane_vec(
+    float *__restrict__ real, const IoT *__restrict__ xp,
+    unsigned tid, unsigned H0, unsigned W0, unsigned pad, int pad_mode) {
+    using Tr = IoTraits<IoT>;
+    if (pad == 0u) {
+        const bool vec_ok =
+            ((reinterpret_cast<uintptr_t>(xp) & (Tr::vec4_align - 1u)) == 0u) && (W % 4u == 0u);
+        if (vec_ok) {
+            float4 *r4 = reinterpret_cast<float4 *>(real);
+            for (unsigned e = tid; e < (H * W) / 4u; e += THREADS)
+                r4[e] = Tr::load4(xp, e);
+        } else {
+            for (unsigned e = tid; e < H * W; e += THREADS)
+                real[e] = Tr::load(xp, e);
+        }
+        return;
+    }
+    if (pad > H0 || pad > W0 || (pad_mode == 2 && (pad >= H0 || pad >= W0))) {
+        for (unsigned e = tid; e < H * W; e += THREADS) {
+            const unsigned r = e / W, c = e - r * W;
+            real[e] = load_padded_sample_io(xp, r, c, H0, W0, pad, pad_mode);
+        }
+        return;
+    }
+
+    const bool vec_ok =
+        ((reinterpret_cast<uintptr_t>(xp) & (Tr::vec4_align - 1u)) == 0u) && ((W0 & 3u) == 0u);
+    if (vec_ok) {
+        const unsigned w0_4 = W0 >> 2;
+        const unsigned total4 = H0 * w0_4;
+        for (unsigned e = tid; e < total4; e += THREADS) {
+            const unsigned r0 = e / w0_4;
+            const unsigned c0 = (e - r0 * w0_4) << 2;
+            const float4 v = Tr::load4(xp, e);
+            float *dst = real + (r0 + pad) * W + (c0 + pad);
+            dst[0] = v.x;
+            dst[1] = v.y;
+            dst[2] = v.z;
+            dst[3] = v.w;
+        }
+    } else {
+        const unsigned total = H0 * W0;
+        for (unsigned e = tid; e < total; e += THREADS) {
+            const unsigned r0 = e / W0;
+            const unsigned c0 = e - r0 * W0;
+            real[(r0 + pad) * W + (c0 + pad)] = Tr::load(xp, e);
+        }
+    }
+    __syncthreads();
+
+    const unsigned side_elems = H0 * (2u * pad);
+    for (unsigned e = tid; e < side_elems; e += THREADS) {
+        const unsigned r0 = e / (2u * pad);
+        const unsigned k = e - r0 * (2u * pad);
+        const unsigned c = (k < pad) ? k : (W0 + pad + (k - pad));
+        const unsigned r = r0 + pad;
+        if (pad_mode == 3) {
+            real[r * W + c] = 0.f;
+        } else {
+            const int sc = static_cast<int>(c) - static_cast<int>(pad);
+            const int mc = map_pad_coord_io(sc, static_cast<int>(W0), pad_mode);
+            real[r * W + c] = real[r * W + static_cast<unsigned>(mc) + pad];
+        }
+    }
+    __syncthreads();
+
+    const unsigned tb_elems = (2u * pad) * W;
+    for (unsigned e = tid; e < tb_elems; e += THREADS) {
+        const unsigned k = e / W;
+        const unsigned c = e - k * W;
+        const unsigned r = (k < pad) ? k : (H0 + pad + (k - pad));
+        if (pad_mode == 3) {
+            real[r * W + c] = 0.f;
+        } else {
+            const int sr = static_cast<int>(r) - static_cast<int>(pad);
+            const int mr = map_pad_coord_io(sr, static_cast<int>(H0), pad_mode);
+            real[r * W + c] = real[(static_cast<unsigned>(mr) + pad) * W + c];
+        }
+    }
+}
+
+// Vectorized zero-embed load (H0 x W0 -> H x W) for backward grad_out.
+template <typename IoT, unsigned H, unsigned W, unsigned THREADS>
+__device__ __forceinline__ void load_zero_embed_vec(
+    float *__restrict__ real, const IoT *__restrict__ gop,
+    unsigned tid, unsigned H0, unsigned W0, unsigned pad) {
+    using Tr = IoTraits<IoT>;
+    if (pad == 0u) {
+        const bool vec_ok =
+            ((reinterpret_cast<uintptr_t>(gop) & (Tr::vec4_align - 1u)) == 0u) && (W % 4u == 0u);
+        if (vec_ok) {
+            float4 *r4 = reinterpret_cast<float4 *>(real);
+            for (unsigned e = tid; e < (H * W) / 4u; e += THREADS)
+                r4[e] = Tr::load4(gop, e);
+        } else {
+            for (unsigned e = tid; e < H * W; e += THREADS)
+                real[e] = Tr::load(gop, e);
+        }
+        return;
+    }
+    const bool vec_ok =
+        ((reinterpret_cast<uintptr_t>(gop) & (Tr::vec4_align - 1u)) == 0u) && ((W0 & 3u) == 0u);
+    if (vec_ok) {
+        const unsigned w0_4 = W0 >> 2;
+        const unsigned total4 = H0 * w0_4;
+        for (unsigned e = tid; e < total4; e += THREADS) {
+            const unsigned r0 = e / w0_4;
+            const unsigned c0 = (e - r0 * w0_4) << 2;
+            const float4 v = Tr::load4(gop, e);
+            float *dst = real + (r0 + pad) * W + (c0 + pad);
+            dst[0] = v.x;
+            dst[1] = v.y;
+            dst[2] = v.z;
+            dst[3] = v.w;
+        }
+    } else {
+        const unsigned total = H0 * W0;
+        for (unsigned e = tid; e < total; e += THREADS) {
+            const unsigned r0 = e / W0;
+            const unsigned c0 = e - r0 * W0;
+            real[(r0 + pad) * W + (c0 + pad)] = Tr::load(gop, e);
+        }
+    }
+    const unsigned side_elems = H0 * (2u * pad);
+    for (unsigned e = tid; e < side_elems; e += THREADS) {
+        const unsigned r0 = e / (2u * pad);
+        const unsigned k = e - r0 * (2u * pad);
+        const unsigned c = (k < pad) ? k : (W0 + pad + (k - pad));
+        real[(r0 + pad) * W + c] = 0.f;
+    }
+    const unsigned tb_elems = (2u * pad) * W;
+    for (unsigned e = tid; e < tb_elems; e += THREADS) {
+        const unsigned k = e / W;
+        const unsigned c = e - k * W;
+        const unsigned r = (k < pad) ? k : (H0 + pad + (k - pad));
+        real[r * W + c] = 0.f;
+    }
+}
+
+// Vectorized center crop store (H x W -> H0 x W0).
+template <typename IoT, unsigned H, unsigned W, unsigned THREADS>
+__device__ __forceinline__ void store_cropped_plane_vec(
+    IoT *__restrict__ op, const float *__restrict__ real,
+    unsigned tid, unsigned H0, unsigned W0, unsigned pad) {
+    using Tr = IoTraits<IoT>;
+    if (pad == 0u) {
+        const bool vec_ok =
+            ((reinterpret_cast<uintptr_t>(op) & (Tr::vec4_align - 1u)) == 0u) && (W % 4u == 0u);
+        if (vec_ok) {
+            const float4 *r4 = reinterpret_cast<const float4 *>(real);
+            for (unsigned e = tid; e < (H * W) / 4u; e += THREADS)
+                Tr::store4(op, e, r4[e]);
+        } else {
+            for (unsigned e = tid; e < H * W; e += THREADS)
+                Tr::store(op, e, real[e]);
+        }
+        return;
+    }
+    const bool vec_ok =
+        ((reinterpret_cast<uintptr_t>(op) & (Tr::vec4_align - 1u)) == 0u) && ((W0 & 3u) == 0u);
+    if (vec_ok) {
+        const unsigned w0_4 = W0 >> 2;
+        const unsigned total4 = H0 * w0_4;
+        for (unsigned e = tid; e < total4; e += THREADS) {
+            const unsigned r0 = e / w0_4;
+            const unsigned c0 = (e - r0 * w0_4) << 2;
+            const float *src = real + (r0 + pad) * W + (c0 + pad);
+            Tr::store4(op, e, make_float4(src[0], src[1], src[2], src[3]));
+        }
+    } else {
+        const unsigned total = H0 * W0;
+        for (unsigned e = tid; e < total; e += THREADS) {
+            const unsigned r0 = e / W0;
+            const unsigned c0 = e - r0 * W0;
+            Tr::store(op, e, real[(r0 + pad) * W + (c0 + pad)]);
+        }
+    }
+}
+
+// Separable pure-SMEM halo fold + vectorized interior store for backward grad_x.
+template <typename IoT, unsigned H, unsigned W, unsigned THREADS>
+__device__ __forceinline__ void fold_and_store_grad_x_vec(
+    IoT *__restrict__ gxp, float *__restrict__ real,
+    unsigned tid, unsigned H0, unsigned W0, unsigned pad, int pad_mode) {
+    if (pad == 0u || pad_mode == 3) {
+        store_cropped_plane_vec<IoT, H, W, THREADS>(gxp, real, tid, H0, W0, pad);
+        return;
+    }
+    if (pad > H0 || pad > W0 || (pad_mode == 2 && (pad >= H0 || pad >= W0))) {
+        using Tr = IoTraits<IoT>;
+        const unsigned total = H0 * W0;
+        for (unsigned e = tid; e < total; e += THREADS) {
+            const unsigned r0 = e / W0, c0 = e - r0 * W0;
+            auto row_sum = [&](unsigned r_idx) -> float {
+                const float *row_p = real + r_idx * W;
+                float s = row_p[c0 + pad];
+                if (pad_mode == 0) {
+                    if (c0 >= W0 - pad) s += row_p[c0 + pad - W0];
+                    if (c0 < pad) s += row_p[c0 + pad + W0];
+                } else if (pad_mode == 1) {
+                    if (c0 == 0u) for (unsigned p = 0; p < pad; ++p) s += row_p[p];
+                    if (c0 + 1u == W0) for (unsigned p = 0; p < pad; ++p) s += row_p[W0 + pad + p];
+                } else if (pad_mode == 2) {
+                    if (c0 >= 1u && c0 <= pad) s += row_p[pad - c0];
+                    if (c0 + 2u <= W0 && (W0 - 2u - c0) < pad) s += row_p[2u * W0 + pad - 2u - c0];
+                }
+                return s;
+            };
+            float acc = row_sum(r0 + pad);
+            if (pad_mode == 0) {
+                if (r0 >= H0 - pad) acc += row_sum(r0 + pad - H0);
+                if (r0 < pad) acc += row_sum(r0 + pad + H0);
+            } else if (pad_mode == 1) {
+                if (r0 == 0u) for (unsigned p = 0; p < pad; ++p) acc += row_sum(p);
+                if (r0 + 1u == H0) for (unsigned p = 0; p < pad; ++p) acc += row_sum(H0 + pad + p);
+            } else if (pad_mode == 2) {
+                if (r0 >= 1u && r0 <= pad) acc += row_sum(pad - r0);
+                if (r0 + 2u <= H0 && (H0 - 2u - r0) < pad) acc += row_sum(2u * H0 + pad - 2u - r0);
+            }
+            Tr::store(gxp, e, acc);
+        }
+        return;
+    }
+
+    for (unsigned c = tid; c < W; c += THREADS) {
+        if (pad_mode == 0) {
+            for (unsigned p = 0; p < pad; ++p) {
+                real[(H0 + p) * W + c] += real[p * W + c];
+                real[(pad + p) * W + c] += real[(H0 + pad + p) * W + c];
+            }
+        } else if (pad_mode == 1) {
+            float top_s = 0.f, bot_s = 0.f;
+            for (unsigned p = 0; p < pad; ++p) {
+                top_s += real[p * W + c];
+                bot_s += real[(H0 + pad + p) * W + c];
+            }
+            real[pad * W + c] += top_s;
+            real[(H0 + pad - 1u) * W + c] += bot_s;
+        } else {
+            for (unsigned p = 0; p < pad; ++p) {
+                const unsigned top_dst = pad + (pad - p);
+                const unsigned bot_dst = pad + H0 - 2u - p;
+                real[top_dst * W + c] += real[p * W + c];
+                real[bot_dst * W + c] += real[(H0 + pad + p) * W + c];
+            }
+        }
+    }
+    __syncthreads();
+
+    for (unsigned r0 = tid; r0 < H0; r0 += THREADS) {
+        float *row = real + (r0 + pad) * W;
+        if (pad_mode == 0) {
+            for (unsigned p = 0; p < pad; ++p) {
+                row[W0 + p] += row[p];
+                row[pad + p] += row[W0 + pad + p];
+            }
+        } else if (pad_mode == 1) {
+            float l_s = 0.f, r_s = 0.f;
+            for (unsigned p = 0; p < pad; ++p) {
+                l_s += row[p];
+                r_s += row[W0 + pad + p];
+            }
+            row[pad] += l_s;
+            row[W0 + pad - 1u] += r_s;
+        } else {
+            for (unsigned p = 0; p < pad; ++p) {
+                row[pad + (pad - p)] += row[p];
+                row[pad + W0 - 2u - p] += row[W0 + pad + p];
+            }
+        }
+    }
+    __syncthreads();
+
+    store_cropped_plane_vec<IoT, H, W, THREADS>(gxp, real, tid, H0, W0, pad);
 }
 
 } // namespace converse2d

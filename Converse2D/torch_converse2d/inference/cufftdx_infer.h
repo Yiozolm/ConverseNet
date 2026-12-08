@@ -65,7 +65,7 @@ cudaError_t launch_column(void *z, const void *gt, int64_t planes,
                           int64_t channels, int64_t h, int64_t w,
                           bool batch_kernels, int64_t plane_offset,
                           cudaStream_t stream, const TapTables *taps = nullptr,
-                          int dev = -1);
+                          int dev = -1, bool use_pdl = false);
 
 // Alias-coupled three-pass cuFFTDx column fusion for s in {2, 3}
 // (explicit prior x0 or implicit nearest prior when taps.uz != nullptr).
@@ -76,5 +76,6 @@ cudaError_t launch_alias_column(void *z, const void *fy, int64_t planes,
                                 int64_t channels, int64_t h, int64_t w,
                                 int64_t scale, bool batch_kernels,
                                 int64_t plane_offset, cudaStream_t stream,
-                                const TapTables &taps, int dev = -1);
+                                const TapTables &taps, int dev = -1,
+                                bool use_pdl = false);
 } // namespace converse2d::fixed_filter

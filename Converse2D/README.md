@@ -122,8 +122,20 @@ arithmetic.
     (`L2_per_SM >= 512 KiB/SM`, e.g. RTX 5060 Ti `0.89 MiB/SM`), three-pass
     launches tile planes to `<= 0.55 * M_L2` with `cudaStreamAttributeAccessPolicyWindow`
     persistence and clean `cudaLimitPersistingL2CacheSize` reset on cache clear
-    or path switch; HBM datacenter GPUs (e.g. A100 `0.37 MiB/SM`) stay
+    or path switch; HBM datacenter GPUs (e.g. A100 `0.37 MiB/SM`, H200) stay
     single-chunk to preserve SM wave utilization.
+  - **Portable `sm_90+` TMA & PDL (`CONVERSE2D_TMA=1|0`, `CONVERSE2D_PDL=1|0`)**:
+    on Hopper (`sm_90`) and Blackwell (`sm_120`) binaries compiled with `PTX >= 9.0`
+    (resolved at runtime via `cudaGetDriverEntryPointByVersion` with zero `-lcuda`
+    linker dependency), three-pass `s=1` and `s in {2, 3}` column passes use 3D
+    hardware-swizzled TMA G2S/S2G, native per-row `cuFFTDx` R2C/C2R + 1D TMA Bulk
+    row transforms eliminate intermediate FP16/BF16 cast buffers (`W in {128..1024}`
+    mixed I/O; `W >= 256` FP32), and Programmatic Dependent Launch (PDL) overlaps
+    adjacent row/column prologues across multi-pass chains. Single-pass `ZSplit`
+    training/inference kernels across all architectures (`sm_75+`) also fuse
+    vectorized interior loads/stores with pure-SMEM halo padding/folding, BF16x2
+    packed conversions, 90°/180° vertical twiddle symmetry, and strict IEEE-754
+    FP32 Knuth TwoSum warp reductions for scalar bias gradients.
 
   Eligible kernels are module parameters (trainable leaves outside inference
   mode) with at most 64 taps. Dynamic per-call kernels (USRNet's data module),

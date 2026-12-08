@@ -7,11 +7,14 @@
 #include <ATen/core/grad_mode.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/intrusive_ptr.h>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <torch/csrc/autograd/autograd.h>
 #include <torch/csrc/autograd/custom_function.h>
 #include <torch/csrc/autograd/function.h>
@@ -472,6 +475,15 @@ private:
     const int64_t b_, c_, h_, w_, pad_;
 };
 
+template <typename NodeT, typename... Args>
+auto make_autograd_node(Args&&... args) {
+    if constexpr (std::is_base_of_v<c10::intrusive_ptr_target, torch::autograd::Node>) {
+        return c10::make_intrusive<NodeT>(std::forward<Args>(args)...);
+    } else {
+        return std::make_shared<NodeT>(std::forward<Args>(args)...);
+    }
+}
+
 at::Tensor real_crop(at::Tensor z, int64_t pad) {
     TORCH_CHECK(
         z.defined() && z.scalar_type() == at::kComplexFloat &&
@@ -494,7 +506,7 @@ at::Tensor real_crop(at::Tensor z, int64_t pad) {
         !torch::autograd::compute_requires_grad(z) || z._fw_grad(0).defined())
         return output;
 
-    auto node = std::make_shared<RealCropBackward>(
+    auto node = make_autograd_node<RealCropBackward>(
         z.size(0), z.size(1), h, w, pad);
     node->set_next_edges(torch::autograd::collect_next_edges(z));
     // Only replace the current edge; preserve DifferentiableViewMeta and its
@@ -611,7 +623,7 @@ inline at::Tensor ifft2_real_crop(const at::Tensor& solved, int64_t pad) {
     auto output = at::real(z);
     if (pad > 0)
         output = output.slice(2, pad, h - pad).slice(3, pad, w - pad);
-    auto node = std::make_shared<RealCropIFFTBackward>(z.size(0), z.size(1), h, w, pad);
+    auto node = make_autograd_node<RealCropIFFTBackward>(z.size(0), z.size(1), h, w, pad);
     node->set_next_edges(torch::autograd::collect_next_edges(solved));
     // Same edge replacement as real_crop: the view metadata still points at z,
     // so an in-place rebase reconstructs the native chain through z's IFFT node.

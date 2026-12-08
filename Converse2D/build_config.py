@@ -28,6 +28,7 @@ HOST_SOURCES = (
 )
 CUDA_SOURCES = (
     'core/mixed_io.cu',
+    'core/cufftdx_row_tma.cu',
     'inference/spectral_inference.cu',
     'inference/psf_tables.cu',
     'inference/nearest_k2_s2.cu',

@@ -6,6 +6,7 @@
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
 #include "../../core/cufftdx_s1.cuh"
+#include "../../core/cufftdx_tma.cuh"
 #include "train_ops.cuh"
 
 #include <climits>
@@ -21,6 +22,7 @@
 namespace converse2d::half_training {
 namespace {
 namespace dx = converse2d::dx;
+namespace tma = converse2d::tma;
 
 template <class ColBase>
 struct TrainCol : ColBase {
@@ -31,7 +33,7 @@ struct TrainCol : ColBase {
                                     : EPT % 2 == 0 && H % 2 == 0 ? 2 : 1;
     static constexpr unsigned TW_N = H / turns;
     static constexpr unsigned red_bytes = dx::round16(F * ColBase::TX * 7u * 8u) +
-                                           dx::round16(ColBase::threads * 8u);
+                                           dx::round16(32u * 8u);
     static constexpr unsigned work_bytes = dx::umax(ColBase::smem_bytes, red_bytes);
     static constexpr unsigned tap_bytes = dx::round16(F * 7u * 8u);
     static constexpr unsigned twid_bytes = dx::round16(TW_N * 8u);
@@ -45,6 +47,44 @@ struct TrainCol : ColBase {
         return dx::column_min_blocks(arch, ColBase::threads, smem,
                                      base_regs + 4u * ColBase::storage);
     }
+};
+
+template <class P>
+struct TmaTrainColTraits {
+    static constexpr bool supported = false;
+};
+
+template <unsigned H, unsigned EPT, unsigned F, unsigned A, bool PG, bool VIO>
+struct TmaTrainColTraits<TrainCol<dx::Column<H, EPT, F, A, PG, VIO>>> {
+    static constexpr unsigned swz = (F == 4u) ? 32u : (F == 8u) ? 64u : (F == 16u) ? 128u : 0u;
+    static constexpr unsigned ch = tma::tma_chunk_h(H);
+    static constexpr bool supported =
+        (H >= 64u) && (H <= 1024u) && (swz != 0u) && (H % ch == 0u) &&
+        (ch == H || ((ch * F * 8u) % ((swz ? swz : 1u) * 8u)) == 0u);
+    struct TmaP : tma::TmaColumn<H, EPT, F, A, supported ? swz : 0u> {
+        using Base = tma::TmaColumn<H, EPT, F, A, supported ? swz : 0u>;
+        static constexpr unsigned turns =
+            (EPT % 4u == 0u && H % 4u == 0u) ? 4u
+                                             : ((EPT % 2u == 0u && H % 2u == 0u) ? 2u : 1u);
+        static constexpr unsigned TW_N = H / turns;
+        static constexpr unsigned red_bytes =
+            tma::round128(F * Base::TX * 7u * 8u + 32u * 8u);
+        static constexpr unsigned work_bytes_t = dx::umax(Base::buf_bytes, red_bytes);
+        static constexpr unsigned tap_bytes_t = tma::round128(F * 7u * 8u);
+        static constexpr unsigned twid_bytes_t = tma::round128(TW_N * 8u);
+        static constexpr unsigned bar_bytes_t = 128u;
+        static constexpr unsigned fwd_smem =
+            work_bytes_t + tap_bytes_t + twid_bytes_t + bar_bytes_t;
+        static constexpr unsigned bwd_dual_smem =
+            work_bytes_t + Base::tile_bytes + tap_bytes_t + twid_bytes_t + bar_bytes_t;
+        __host__ __device__ static constexpr unsigned min_blocks_t(
+            unsigned arch, unsigned smem, unsigned base_regs) {
+            if constexpr (dx::column_fft_factor(H) != 0 || EPT >= 16u)
+                return 1u;
+            return dx::column_min_blocks(arch, Base::threads, smem,
+                                         base_regs + 4u * Base::storage);
+        }
+    };
 };
 
 struct ColumnArgs {
@@ -207,9 +247,10 @@ col_s1_train_fwd_kernel(ColumnArgs a) {
 template <class P, int KH>
 __device__ __forceinline__ void reduce_gradients(
     const ColumnArgs &a, unsigned char *work, const float2 (&gt_acc)[KH],
-    double gd_sum, unsigned tid, unsigned v0, unsigned valid_f, int64_t plane, int64_t channel) {
+    float gd_hi, float gd_lo, unsigned tid, unsigned v0, unsigned valid_f,
+    int64_t plane, int64_t channel) {
     auto *s_gt = reinterpret_cast<float2 *>(work);
-    auto *s_gd = reinterpret_cast<double *>(work + dx::round16(P::F * P::TX * 7u * 8u));
+    auto *s_gd_warp = reinterpret_cast<float2 *>(work + dx::round16(P::F * P::TX * 7u * 8u));
     __syncthreads();
     if (a.grad_tab) {
 #pragma unroll
@@ -217,7 +258,7 @@ __device__ __forceinline__ void reduce_gradients(
             s_gt[tid * KH + m] = gt_acc[m];
     }
     if (a.grad_lam)
-        s_gd[tid] = gd_sum;
+        converse2d::warp_reduce_two_sum_f32<P::threads>(gd_hi, gd_lo, s_gd_warp, tid);
     __syncthreads();
     if (a.grad_tab) {
         for (unsigned e = tid; e < valid_f * KH; e += P::threads) {
@@ -232,17 +273,10 @@ __device__ __forceinline__ void reduce_gradients(
             a.grad_tab[(plane * a.half + v0 + f) * KH + m] = sum;
         }
     }
-    if (a.grad_lam && tid < 32) {
-        static_assert(P::threads >= 32);
-        double sum = 0.0;
-#pragma unroll
-        for (unsigned i = tid; i < P::threads; i += 32)
-            sum += s_gd[i];
-#pragma unroll
-        for (unsigned d = 16; d > 0; d /= 2)
-            sum += __shfl_down_sync(0xffffffffu, sum, d);
-        if (tid == 0)
-            a.grad_lam[((plane / a.channels) * gridDim.x + blockIdx.x) * a.channels + channel] = sum;
+    if (a.grad_lam) {
+        converse2d::warp0_finalize_two_sum_f32<P::threads>(
+            s_gd_warp, tid,
+            &a.grad_lam[((plane / a.channels) * gridDim.x + blockIdx.x) * a.channels + channel]);
     }
     __syncthreads();
 }
@@ -293,7 +327,7 @@ col_s1_train_bwd_kernel(ColumnArgs a) {
     ColF().execute(reg, smem);
     {
         float2 gt_acc[KH]{};
-        double gd_sum = 0.0;
+        float gd_hi = 0.f, gd_lo = 0.f;
         if (active) {
             float2 ctab[KH];
 #pragma unroll
@@ -323,7 +357,7 @@ col_s1_train_bwd_kernel(ColumnArgs a) {
                     const C r{rt.x * mult, rt.y * mult};
                     const float gd = -fmaf(r.x, q.x, r.y * q.y);
                     if (a.grad_lam)
-                        gd_sum += static_cast<double>(gd);
+                        converse2d::two_sum_f32(gd_hi, gd_lo, gd);
                     if (a.grad_tab) {
                         const C gm{g.x * mult, g.y * mult};
                         const float gr = fmaf(2.0f * gd, kv.x,
@@ -338,12 +372,310 @@ col_s1_train_bwd_kernel(ColumnArgs a) {
             }
         }
         if (yp)
-            reduce_gradients<P>(a, smem, gt_acc, gd_sum, tid, v0, valid_f, plane, channel);
+            reduce_gradients<P>(a, smem, gt_acc, gd_hi, gd_lo, tid, v0, valid_f, plane, channel);
     }
     if (!a.need_x)
         return;
     ColI().execute(reg, smem);
     store_column<P>(reg, up, tile, tid, tx, f_lane, v0, valid_f, a.pitch, a.inv_w);
+}
+
+// ---------------------------------------------------------------------------
+// Portable sm_90+ TMA 3D training forward/backward column kernels.
+// Uses residual-form IEEE-754 Full-G and Full-VJP so writeback is a pure
+// async TMA 3D S2G overwrite (zero 2nd global read of zp/up).
+// ---------------------------------------------------------------------------
+template <class P>
+__device__ __forceinline__ float2 tma_sym_twid(const float2 *stwid, unsigned tx, unsigned i) {
+    constexpr unsigned period = P::EPT_ / P::turns;
+    const float2 tw = stwid[tx + (i % period) * P::TX];
+    if constexpr (P::turns == 4u) {
+        switch (i / period) {
+        case 1u: return make_float2(tw.y, -tw.x);
+        case 2u: return make_float2(-tw.x, -tw.y);
+        case 3u: return make_float2(-tw.y, tw.x);
+        }
+    } else if constexpr (P::turns == 2u) {
+        if (i >= period)
+            return make_float2(-tw.x, -tw.y);
+    }
+    return tw;
+}
+
+template <class P, int KH, bool USE_PDL>
+#ifdef __CUDA_ARCH__
+__global__ void __launch_bounds__(P::threads, P::min_blocks_t(__CUDA_ARCH__, P::fwd_smem, 64u))
+#else
+__global__ void __launch_bounds__(P::threads, 1)
+#endif
+    col_s1_train_fwd_tma_kernel(const __grid_constant__ CUtensorMap tmap_u,
+                                ColumnArgs a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    using ColF = typename P::ColF;
+    using ColI = typename P::ColI;
+    using C = typename P::complex_type;
+    constexpr unsigned F = P::FF, EPT = P::EPT_;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    C *tile = reinterpret_cast<C *>(smem);
+    float2 *stab = reinterpret_cast<float2 *>(smem + P::work_bytes_t);
+    float2 *stwid = reinterpret_cast<float2 *>(smem + P::work_bytes_t + P::tap_bytes_t);
+    uint64_t *mbar = reinterpret_cast<uint64_t *>(
+        smem + P::work_bytes_t + P::tap_bytes_t + P::twid_bytes_t);
+
+    const unsigned tid = dx::column_tid<ColF>();
+    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
+    const unsigned v0 = blockIdx.x * F;
+    const unsigned valid_f = min(F, a.half - v0);
+    const bool active = f_lane < valid_f;
+    const int64_t plane = a.first + blockIdx.y;
+    const int64_t channel = plane % a.channels;
+
+    if (tid == 0u) {
+        tma::tma_init_mbar(mbar, 1u);
+        tma::tma_fence_mbar_init();
+    }
+    const int64_t tplane = a.batch_kernels ? plane : channel;
+    const float2 *gtab = a.tab + (tplane * a.half + v0) * KH;
+    for (unsigned e = tid; e < valid_f * static_cast<unsigned>(KH); e += P::threads)
+        stab[e] = __ldg(gtab + e);
+    for (unsigned e = tid; e < P::TW_N; e += P::threads)
+        stwid[e] = __ldg(a.twid + e);
+    __syncthreads();
+
+    if constexpr (USE_PDL) {
+        cudaGridDependencySynchronize();
+    }
+
+    if (tid == 0u) {
+        uint64_t tok = 0;
+        tma::issue_s1_g2s<P>(tile, &tmap_u, v0, blockIdx.y, mbar, tok);
+        tma::tma_wait_mbar(mbar, tok);
+    }
+    __syncthreads();
+
+    C reg[P::storage];
+#pragma unroll
+    for (unsigned i = 0; i < EPT; ++i)
+        reg[i] = active ? tma::tma_c_cref<P::SWIZZLE, F>(tile, tx + i * P::TX, f_lane)
+                        : C{0.f, 0.f};
+    __syncthreads();
+
+    ColF().execute(reg, smem);
+    if (active) {
+        float2 ctab[KH];
+#pragma unroll
+        for (int k = 0; k < KH; ++k)
+            ctab[k] = stab[f_lane * KH + k];
+        const float lam = __ldg(a.lam + channel);
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i) {
+            const float2 fb = dx::eval_taps<KH>(ctab, tma_sym_twid<P>(stwid, tx, i));
+            const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
+            const float inv_d = __fdiv_rn(1.0f, power + lam);
+            const float gr = fmaf(fb.x - power, inv_d, 1.0f) * a.inv_hw;
+            const float gi = (-fb.y * inv_d) * a.inv_hw;
+            reg[i] = dx::cmul(reg[i], C{gr, gi});
+        }
+    }
+    ColI().execute(reg, smem);
+    __syncthreads();
+
+#pragma unroll
+    for (unsigned i = 0; i < EPT; ++i)
+        tma::tma_c_ref<P::SWIZZLE, F>(tile, tx + i * P::TX, f_lane) = reg[i];
+    tma::tma_fence_proxy_shared();
+    __syncthreads();
+
+    if (tid == 0u) {
+        tma::issue_s1_s2g<P>(tile, &tmap_u, v0, blockIdx.y);
+        tma::tma_wait_s2g_read<0>();
+    }
+    if constexpr (USE_PDL) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+}
+
+template <class P, int KH, bool USE_PDL>
+#ifdef __CUDA_ARCH__
+__global__ void __launch_bounds__(P::threads, P::min_blocks_t(__CUDA_ARCH__, P::bwd_dual_smem, 96u))
+#else
+__global__ void __launch_bounds__(P::threads, 1)
+#endif
+    col_s1_train_bwd_tma_kernel(const __grid_constant__ CUtensorMap tmap_u,
+                                const __grid_constant__ CUtensorMap tmap_y,
+                                ColumnArgs a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    using ColF = typename P::ColF;
+    using ColI = typename P::ColI;
+    using C = typename P::complex_type;
+    constexpr unsigned F = P::FF, EPT = P::EPT_;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    C *tile = reinterpret_cast<C *>(smem);
+    C *y_tile = reinterpret_cast<C *>(smem + P::work_bytes_t);
+    unsigned char *tail = smem + P::work_bytes_t + P::tile_bytes;
+    float2 *stab = reinterpret_cast<float2 *>(tail);
+    float2 *stwid = reinterpret_cast<float2 *>(tail + P::tap_bytes_t);
+    uint64_t *mbar = reinterpret_cast<uint64_t *>(tail + P::tap_bytes_t + P::twid_bytes_t);
+
+    const unsigned tid = dx::column_tid<ColF>();
+    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
+    const unsigned v0 = blockIdx.x * F, v = v0 + f_lane;
+    const unsigned valid_f = min(F, a.half - v0);
+    const bool active = f_lane < valid_f;
+    const int64_t plane = a.first + blockIdx.y;
+    const int64_t channel = plane % a.channels;
+    const bool has_y = (a.y != nullptr);
+
+    if (tid == 0u) {
+        tma::tma_init_mbar(mbar, 1u);
+        tma::tma_fence_mbar_init();
+    }
+    const int64_t tplane = a.batch_kernels ? plane : channel;
+    const float2 *gtab = a.tab + (tplane * a.half + v0) * KH;
+    for (unsigned e = tid; e < valid_f * static_cast<unsigned>(KH); e += P::threads)
+        stab[e] = __ldg(gtab + e);
+    for (unsigned e = tid; e < P::TW_N; e += P::threads)
+        stwid[e] = __ldg(a.twid + e);
+    __syncthreads();
+
+    if constexpr (USE_PDL) {
+        cudaGridDependencySynchronize();
+    }
+
+    C reg[P::storage];
+    if (has_y) {
+        if (tid == 0u) {
+            uint64_t tok_y = 0;
+            tma::issue_s1_g2s<P>(tile, &tmap_y, v0, blockIdx.y, mbar, tok_y);
+            tma::tma_wait_mbar(mbar, tok_y);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i)
+            reg[i] = active ? tma::tma_c_cref<P::SWIZZLE, F>(tile, tx + i * P::TX, f_lane)
+                            : C{0.f, 0.f};
+        __syncthreads();
+        ColF().execute(reg, smem);
+        __syncthreads();
+        if (active) {
+#pragma unroll
+            for (unsigned i = 0; i < EPT; ++i)
+                tma::tma_c_ref<P::SWIZZLE, F>(y_tile, tx + i * P::TX, f_lane) = reg[i];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        uint64_t tok_u = 0;
+        tma::issue_s1_g2s<P>(tile, &tmap_u, v0, blockIdx.y, mbar, tok_u);
+        tma::tma_wait_mbar(mbar, tok_u);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (unsigned i = 0; i < EPT; ++i)
+        reg[i] = active ? tma::tma_c_cref<P::SWIZZLE, F>(tile, tx + i * P::TX, f_lane)
+                        : C{0.f, 0.f};
+    __syncthreads();
+    ColF().execute(reg, smem);
+
+    {
+        float2 gt_acc[KH]{};
+        float gd_hi = 0.f, gd_lo = 0.f;
+        if (active) {
+            float2 ctab[KH];
+#pragma unroll
+            for (int k = 0; k < KH; ++k)
+                ctab[k] = stab[f_lane * KH + k];
+            const float lam = __ldg(a.lam + channel);
+            const float mult = (v == 0u || 2u * v == a.W) ? 1.0f : 2.0f;
+#pragma unroll
+            for (unsigned i = 0; i < EPT; ++i) {
+                const unsigned u_row = tx + i * P::TX;
+                const float2 tw = tma_sym_twid<P>(stwid, tx, i);
+                const float2 kv = dx::eval_taps<KH>(ctab, tw);
+                const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
+                const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};
+                const C kg{fmaf(kv.x, g.x, -kv.y * g.y), fmaf(kv.x, g.y, kv.y * g.x)};
+                const C rt{kg.x * inv_d, kg.y * inv_d};
+                const C kcr{fmaf(kv.x, rt.x, kv.y * rt.y), fmaf(kv.x, rt.y, -kv.y * rt.x)};
+                reg[i] = C{rt.x + (g.x - kcr.x), rt.y + (g.y - kcr.y)};
+                if (has_y) {
+                    const C y = tma::tma_c_cref<P::SWIZZLE, F>(y_tile, u_row, f_lane);
+                    const C ky{fmaf(kv.x, y.x, -kv.y * y.y), fmaf(kv.x, y.y, kv.y * y.x)};
+                    const C q{(y.x - ky.x) * inv_d, (y.y - ky.y) * inv_d};
+                    const C r{rt.x * mult, rt.y * mult};
+                    const float gd = -fmaf(r.x, q.x, r.y * q.y);
+                    if (a.grad_lam)
+                        converse2d::two_sum_f32(gd_hi, gd_lo, gd);
+                    if (a.grad_tab) {
+                        const C gm{g.x * mult, g.y * mult};
+                        const float gr = fmaf(2.0f * gd, kv.x,
+                                              fmaf(gm.x, q.x, gm.y * q.y) -
+                                              fmaf(y.x, r.x, y.y * r.y));
+                        const float gi = fmaf(2.0f * gd, kv.y,
+                                              fmaf(gm.x, q.y, -gm.y * q.x) -
+                                              fmaf(y.x, r.y, -y.y * r.x));
+                        accumulate_tap_gradient(gt_acc, tw, gr, gi);
+                    }
+                }
+            }
+        }
+        if (has_y) {
+            auto *s_gt = reinterpret_cast<float2 *>(smem);
+            auto *s_gd_warp = reinterpret_cast<float2 *>(smem + dx::round16(F * P::TX * 7u * 8u));
+            __syncthreads();
+            if (a.grad_tab) {
+#pragma unroll
+                for (int m = 0; m < KH; ++m)
+                    s_gt[tid * KH + m] = gt_acc[m];
+            }
+            if (a.grad_lam)
+                converse2d::warp_reduce_two_sum_f32<P::threads>(gd_hi, gd_lo, s_gd_warp, tid);
+            __syncthreads();
+            if (a.grad_tab) {
+                for (unsigned e = tid; e < valid_f * static_cast<unsigned>(KH); e += P::threads) {
+                    const unsigned f = e / KH, m = e - f * KH;
+                    float2 sum{0.f, 0.f};
+#pragma unroll 1
+                    for (unsigned tx_i = 0; tx_i < P::TX; ++tx_i) {
+                        const float2 tval = s_gt[(f * P::TX + tx_i) * KH + m];
+                        sum.x += tval.x;
+                        sum.y += tval.y;
+                    }
+                    a.grad_tab[(plane * a.half + v0 + f) * KH + m] = sum;
+                }
+            }
+            if (a.grad_lam) {
+                converse2d::warp0_finalize_two_sum_f32<P::threads>(
+                    s_gd_warp, tid,
+                    &a.grad_lam[((plane / a.channels) * gridDim.x + blockIdx.x) * a.channels + channel]);
+            }
+            __syncthreads();
+        }
+    }
+    if (!a.need_x)
+        return;
+
+    ColI().execute(reg, smem);
+    __syncthreads();
+#pragma unroll
+    for (unsigned i = 0; i < EPT; ++i)
+        tma::tma_c_ref<P::SWIZZLE, F>(tile, tx + i * P::TX, f_lane) = reg[i];
+    tma::tma_fence_proxy_shared();
+    __syncthreads();
+    if (tid == 0u) {
+        tma::issue_s1_s2g<P>(tile, &tmap_u, v0, blockIdx.y);
+        tma::tma_wait_s2g_read<0>();
+    }
+    if constexpr (USE_PDL) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 }
 
 template <unsigned H, unsigned EPT, unsigned F>
@@ -400,6 +732,33 @@ constexpr bool needs_single_variant = P::bwd_dual_smem + 1024 > 64 * 1024;
 
 template <class P, int KH>
 cudaError_t configure(bool backward, bool dual, cudaStream_t stream, int dev) {
+    if constexpr (TmaTrainColTraits<P>::supported) {
+        using TmaP = typename TmaTrainColTraits<P>::TmaP;
+        if (!backward) {
+            constexpr auto k0 = col_s1_train_fwd_tma_kernel<TmaP, KH, false>;
+            constexpr auto k1 = col_s1_train_fwd_tma_kernel<TmaP, KH, true>;
+            if (tma::tma_3d_ready<k0>(dev)) {
+                if (const auto err = dx::configure_smem<k0>(TmaP::fwd_smem, stream, dev))
+                    return err;
+                if (tma::pdl_ready<k1>(dev)) {
+                    if (const auto err = dx::configure_smem<k1>(TmaP::fwd_smem, stream, dev))
+                        return err;
+                }
+            }
+        } else if (dual) {
+            constexpr auto k0 = col_s1_train_bwd_tma_kernel<TmaP, KH, false>;
+            constexpr auto k1 = col_s1_train_bwd_tma_kernel<TmaP, KH, true>;
+            if (tma::tma_3d_ready<k0>(dev) &&
+                TmaP::bwd_dual_smem + 1024u <= static_cast<unsigned>(max_optin_smem_bytes(dev))) {
+                if (const auto err = dx::configure_smem<k0>(TmaP::bwd_dual_smem, stream, dev))
+                    return err;
+                if (tma::pdl_ready<k1>(dev)) {
+                    if (const auto err = dx::configure_smem<k1>(TmaP::bwd_dual_smem, stream, dev))
+                        return err;
+                }
+            }
+        }
+    }
     if (!backward)
         return dx::configure_smem<col_s1_train_fwd_kernel<P, KH>>(P::fwd_smem, stream, dev);
     if constexpr (needs_single_variant<P>) {
@@ -407,8 +766,10 @@ cudaError_t configure(bool backward, bool dual, cudaStream_t stream, int dev) {
             return dx::configure_smem<col_s1_train_bwd_kernel<P, false, KH>>(
                 P::bwd_single_smem, stream, dev);
     }
-    return dx::configure_smem<col_s1_train_bwd_kernel<P, true, KH>>(
-        P::bwd_dual_smem, stream, dev);
+    if (P::bwd_dual_smem + 1024u <= static_cast<unsigned>(max_optin_smem_bytes(dev)))
+        return dx::configure_smem<col_s1_train_bwd_kernel<P, true, KH>>(
+            P::bwd_dual_smem, stream, dev);
+    return cudaSuccess;
 }
 
 ColumnArgs column_args(const DxColS1TrainArgs &a) {
@@ -423,9 +784,62 @@ ColumnArgs column_args(const DxColS1TrainArgs &a) {
 }
 
 template <class P, bool Backward, int KH>
-cudaError_t launch(const DxColS1TrainArgs &a, bool dual, cudaStream_t stream) {
+cudaError_t launch(const DxColS1TrainArgs &a, bool dual, cudaStream_t stream,
+                   int dev, bool use_pdl) {
     const auto args = column_args(a);
     const dim3 grid((args.half + P::F - 1) / P::F, static_cast<unsigned>(a.count));
+    if constexpr (TmaTrainColTraits<P>::supported) {
+        using TmaP = typename TmaTrainColTraits<P>::TmaP;
+        const bool aligned =
+            (reinterpret_cast<uintptr_t>(a.u) & 15u) == 0u &&
+            (!a.y || (reinterpret_cast<uintptr_t>(a.y) & 15u) == 0u);
+        if (aligned && a.count > 0) {
+            if constexpr (!Backward) {
+                constexpr auto k0 = col_s1_train_fwd_tma_kernel<TmaP, KH, false>;
+                constexpr auto k1 = col_s1_train_fwd_tma_kernel<TmaP, KH, true>;
+                if (tma::tma_3d_ready<k0>(dev)) {
+                    CUtensorMap tmap_u{};
+                    if (tma::make_complex_3d_tmap(
+                            tmap_u, a.u, args.half, args.pitch, TmaP::height,
+                            static_cast<unsigned>(a.count), TmaP::FF, TmaP::CHUNK_H,
+                            tma::tma_swizzle_enum<TmaP::SWIZZLE>()) == CUDA_SUCCESS) {
+                        const bool run_pdl = use_pdl && tma::pdl_ready<k1>(dev);
+                        return run_pdl
+                            ? tma::launch_optional_pdl(k1, grid, TmaP::block_dim, TmaP::fwd_smem,
+                                                       stream, true, tmap_u, args)
+                            : tma::launch_optional_pdl(k0, grid, TmaP::block_dim, TmaP::fwd_smem,
+                                                       stream, false, tmap_u, args);
+                    }
+                }
+            } else if (dual && TmaP::bwd_dual_smem + 1024u <=
+                                   static_cast<unsigned>(max_optin_smem_bytes(dev))) {
+                constexpr auto k0 = col_s1_train_bwd_tma_kernel<TmaP, KH, false>;
+                constexpr auto k1 = col_s1_train_bwd_tma_kernel<TmaP, KH, true>;
+                if (tma::tma_3d_ready<k0>(dev)) {
+                    CUtensorMap tmap_u{}, tmap_y{};
+                    const bool ok_u =
+                        tma::make_complex_3d_tmap(
+                            tmap_u, a.u, args.half, args.pitch, TmaP::height,
+                            static_cast<unsigned>(a.count), TmaP::FF, TmaP::CHUNK_H,
+                            tma::tma_swizzle_enum<TmaP::SWIZZLE>()) == CUDA_SUCCESS;
+                    const bool ok_y =
+                        !a.y ||
+                        tma::make_complex_3d_tmap(
+                            tmap_y, a.y, args.half, args.pitch, TmaP::height,
+                            static_cast<unsigned>(a.count), TmaP::FF, TmaP::CHUNK_H,
+                            tma::tma_swizzle_enum<TmaP::SWIZZLE>()) == CUDA_SUCCESS;
+                    if (ok_u && ok_y) {
+                        const bool run_pdl = use_pdl && tma::pdl_ready<k1>(dev);
+                        return run_pdl
+                            ? tma::launch_optional_pdl(k1, grid, TmaP::block_dim, TmaP::bwd_dual_smem,
+                                                       stream, true, tmap_u, tmap_y, args)
+                            : tma::launch_optional_pdl(k0, grid, TmaP::block_dim, TmaP::bwd_dual_smem,
+                                                       stream, false, tmap_u, tmap_y, args);
+                    }
+                }
+            }
+        }
+    }
     if constexpr (!Backward) {
         col_s1_train_fwd_kernel<P, KH><<<grid, P::block_dim, P::fwd_smem, stream>>>(args);
     } else {
@@ -505,7 +919,13 @@ int64_t dx_col_s1_train_groups(int64_t H, int64_t W) {
 bool dx_col_s1_train_dual_smem(int64_t H, int dev) {
     const auto max_smem = static_cast<unsigned>(max_optin_smem_bytes(dev));
     return visit_height(H, false, [=](auto shape) {
-        return decltype(shape)::bwd_dual_smem + 1024 <= max_smem;
+        using P = decltype(shape);
+        if constexpr (TmaTrainColTraits<P>::supported) {
+            using TmaP = typename TmaTrainColTraits<P>::TmaP;
+            if (tma::tma_3d_ready<col_s1_train_bwd_tma_kernel<TmaP, 3, false>>(dev))
+                return TmaP::bwd_dual_smem + 1024 <= max_smem;
+        }
+        return P::bwd_dual_smem + 1024 <= max_smem;
     });
 }
 
@@ -519,19 +939,23 @@ cudaError_t configure_dx_col_s1_train(int64_t H, int kh, bool backward,
 }
 
 cudaError_t launch_dx_col_s1_train_forward(const DxColS1TrainArgs &args,
-                                           int kh, cudaStream_t stream) {
+                                           int kh, cudaStream_t stream,
+                                           int dev, bool use_pdl) {
     return visit_height(args.H, cudaErrorInvalidValue, [&](auto shape) {
         return visit_taps(kh, [&](auto taps) {
-            return launch<decltype(shape), false, decltype(taps)::value>(args, false, stream);
+            return launch<decltype(shape), false, decltype(taps)::value>(
+                args, false, stream, dev, use_pdl);
         });
     });
 }
 
 cudaError_t launch_dx_col_s1_train_backward(const DxColS1TrainArgs &args,
-                                            int kh, bool dual_smem, cudaStream_t stream) {
+                                            int kh, bool dual_smem, cudaStream_t stream,
+                                            int dev, bool use_pdl) {
     return visit_height(args.H, cudaErrorInvalidValue, [&](auto shape) {
         return visit_taps(kh, [&](auto taps) {
-            return launch<decltype(shape), true, decltype(taps)::value>(args, dual_smem, stream);
+            return launch<decltype(shape), true, decltype(taps)::value>(
+                args, dual_smem, stream, dev, use_pdl);
         });
     });
 }
@@ -565,10 +989,10 @@ bool dx_col_s1_train_dual_smem(int64_t, int) { return false; }
 cudaError_t configure_dx_col_s1_train(int64_t, int, bool, bool, cudaStream_t, int) {
     return cudaErrorNotSupported;
 }
-cudaError_t launch_dx_col_s1_train_forward(const DxColS1TrainArgs &, int, cudaStream_t) {
+cudaError_t launch_dx_col_s1_train_forward(const DxColS1TrainArgs &, int, cudaStream_t, int, bool) {
     return cudaErrorNotSupported;
 }
-cudaError_t launch_dx_col_s1_train_backward(const DxColS1TrainArgs &, int, bool, cudaStream_t) {
+cudaError_t launch_dx_col_s1_train_backward(const DxColS1TrainArgs &, int, bool, cudaStream_t, int, bool) {
     return cudaErrorNotSupported;
 }
 cudaError_t launch_dx_col_pad2d(const float *, float *, int64_t, DxColPadding, cudaStream_t) {

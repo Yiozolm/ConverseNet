@@ -100,23 +100,8 @@ __device__ __forceinline__ void
             stab[e] = __ldg(gtab + e);
     }
 
-    if (pad == 0u) {
-        const bool vec_ok = ((reinterpret_cast<uintptr_t>(xp) & (Traits::vec4_align - 1u)) == 0u) &&
-                            (W % 4u == 0u);
-        if (vec_ok) {
-            float4 *r4 = reinterpret_cast<float4 *>(real);
-            for (unsigned e = tid; e < H * W / 4u; e += P::threads)
-                r4[e] = Traits::load4(xp, e);
-        } else {
-            for (unsigned e = tid; e < H * W; e += P::threads)
-                real[e] = Traits::load(xp, e);
-        }
-    } else {
-        for (unsigned e = tid; e < H * W; e += P::threads) {
-            const unsigned r = e / W, c = e - r * W;
-            real[e] = converse2d::load_padded_sample_io(xp, r, c, H0, W0, pad, pad_mode);
-        }
-    }
+    converse2d::load_padded_plane_vec<IoT, H, W, P::threads>(
+        real, xp, tid, H0, W0, pad, pad_mode);
     __syncthreads();
 
     const bool pair = j < P::PAIRS;
@@ -197,23 +182,8 @@ __device__ __forceinline__ void
         }
     __syncthreads();
 
-    if (pad == 0u) {
-        const bool vec_ok = ((reinterpret_cast<uintptr_t>(op) & (Traits::vec4_align - 1u)) == 0u) &&
-                            (W % 4u == 0u);
-        if (vec_ok) {
-            const float4 *r4 = reinterpret_cast<const float4 *>(real);
-            for (unsigned e = tid; e < H * W / 4u; e += P::threads)
-                Traits::store4(op, e, r4[e]);
-        } else {
-            for (unsigned e = tid; e < H * W; e += P::threads)
-                Traits::store(op, e, real[e]);
-        }
-    } else {
-        for (unsigned e = tid; e < H0 * W0; e += P::threads) {
-            const unsigned r0 = e / W0, c0 = e - r0 * W0;
-            Traits::store(op, e, real[(r0 + pad) * W + (c0 + pad)]);
-        }
-    }
+    converse2d::store_cropped_plane_vec<IoT, H, W, P::threads>(
+        op, real, tid, H0, W0, pad);
 }
 
 template <class P, typename IoT, bool BATCH_KERNELS, bool TAPS, int KH = 3>

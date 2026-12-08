@@ -10,6 +10,77 @@ constexpr int64_t row_pitch(int64_t w) { return (w / 2 + 1 + 7) / 8 * 8; }
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 
+namespace converse2d {
+
+// Strict IEEE-754 error-free Knuth TwoSum accumulation in FP32.
+// Avoids sm_120's 1/64-rate FP64 pipeline in training inner loops while
+// preserving ~48-bit effective mantissa precision for scalar bias gradients.
+__device__ __forceinline__ void two_sum_f32(float &hi, float &lo, float v) {
+    const float s = __fadd_rn(hi, v);
+    const float bb = __fsub_rn(s, hi);
+    const float err = __fadd_rn(__fsub_rn(hi, __fsub_rn(s, bb)), __fsub_rn(v, bb));
+    hi = s;
+    lo = __fadd_rn(lo, err);
+}
+
+// Stage 1 of block-wide compensated FP32 TwoSum reduction: reduce within each
+// warp (handling non-multiple-of-32 block sizes without partial-warp shuffle UB)
+// and store warp partials into s_gd_warp[0..nwarps-1]. Caller must __syncthreads()
+// before calling warp0_finalize_two_sum_f32.
+template <unsigned THREADS>
+__device__ __forceinline__ void warp_reduce_two_sum_f32(
+    float gd_hi, float gd_lo, float2 *s_gd_warp, unsigned tid) {
+    static_assert(THREADS >= 32u && THREADS <= 1024u, "block size must be in [32, 1024]");
+    constexpr unsigned nwarps = (THREADS + 31u) / 32u;
+    constexpr unsigned tail_lanes = THREADS & 31u;
+    const unsigned lane = tid & 31u, warp = tid >> 5;
+    const bool partial = (tail_lanes != 0u) && (warp == nwarps - 1u);
+    const unsigned active_lanes = partial ? tail_lanes : 32u;
+    const unsigned mask = partial ? ((1u << tail_lanes) - 1u) : 0xffffffffu;
+#pragma unroll
+    for (unsigned off = 16u; off > 0u; off >>= 1u) {
+        const float ohi = __shfl_down_sync(mask, gd_hi, off);
+        const float olo = __shfl_down_sync(mask, gd_lo, off);
+        if (lane + off < active_lanes) {
+            two_sum_f32(gd_hi, gd_lo, ohi);
+            gd_lo = __fadd_rn(gd_lo, olo);
+        }
+    }
+    if (lane == 0u)
+        s_gd_warp[warp] = make_float2(gd_hi, gd_lo);
+}
+
+// Stage 2 of block-wide compensated FP32 TwoSum reduction: warp 0 folds warp
+// partials and writes a single IEEE-754 double at tid == 0.
+template <unsigned THREADS>
+__device__ __forceinline__ void warp0_finalize_two_sum_f32(
+    const float2 *s_gd_warp, unsigned tid, double *out_dst) {
+    constexpr unsigned nwarps = (THREADS + 31u) / 32u;
+    if (tid < 32u) {
+        float whi = (tid < nwarps) ? s_gd_warp[tid].x : 0.f;
+        float wlo = (tid < nwarps) ? s_gd_warp[tid].y : 0.f;
+#pragma unroll
+        for (unsigned off = 16u; off > 0u; off >>= 1u) {
+            const float ohi = __shfl_down_sync(0xffffffffu, whi, off);
+            const float olo = __shfl_down_sync(0xffffffffu, wlo, off);
+            two_sum_f32(whi, wlo, ohi);
+            wlo = __fadd_rn(wlo, olo);
+        }
+        if (tid == 0u)
+            *out_dst = static_cast<double>(whi) + static_cast<double>(wlo);
+    }
+}
+
+template <unsigned THREADS>
+__device__ __forceinline__ void block_reduce_two_sum_f32(
+    float gd_hi, float gd_lo, float2 *s_gd_warp, unsigned tid, double *out_dst) {
+    warp_reduce_two_sum_f32<THREADS>(gd_hi, gd_lo, s_gd_warp, tid);
+    __syncthreads();
+    warp0_finalize_two_sum_f32<THREADS>(s_gd_warp, tid, out_dst);
+}
+
+} // namespace converse2d
+
 namespace converse2d::taps_detail {
 
 template <int S>

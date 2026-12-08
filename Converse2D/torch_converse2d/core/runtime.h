@@ -115,10 +115,10 @@ void rows_inverse_ptr(void *z, float *out, int device, int64_t rows, int64_t w,
 // cuFFT plans and a single shared workspace outside the chunk loop, and pin
 // the intermediate HR spectrum `z` in L2 via L2PersistGuard.
 using FixedColumnPass = std::function<void(void *z, int64_t count, int64_t first,
-                                           cudaStream_t stream)>;
+                                           bool use_pdl, cudaStream_t stream)>;
 using FixedAliasColumnPass = std::function<void(void *z, const void *fy,
                                                 int64_t count, int64_t first,
-                                                cudaStream_t stream)>;
+                                                bool use_pdl, cudaStream_t stream)>;
 
 bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
                              int64_t chunk, const L2TilePlan &l2plan,
@@ -133,9 +133,9 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
 using TrainSpatialPass =
     std::function<void(const float *, float *, int64_t, cudaStream_t)>;
 using TrainColumnForward =
-    std::function<void(void *, int64_t, int64_t, cudaStream_t)>;
+    std::function<void(void *, int64_t, int64_t, bool, cudaStream_t)>;
 using TrainColumnBackward =
-    std::function<void(void *, void *, int64_t, int64_t, cudaStream_t)>;
+    std::function<void(void *, void *, int64_t, int64_t, bool, cudaStream_t)>;
 using TrainAliasForward =
     std::function<void(void *, const void *, int64_t, int64_t, cudaStream_t)>;
 using TrainAliasBackward =

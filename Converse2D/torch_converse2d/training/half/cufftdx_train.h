@@ -78,9 +78,11 @@ struct DxColS1TrainArgs {
 };
 
 cudaError_t launch_dx_col_s1_train_forward(const DxColS1TrainArgs &args,
-                                           int kh, cudaStream_t stream);
+                                           int kh, cudaStream_t stream,
+                                           int dev = -1, bool use_pdl = false);
 cudaError_t launch_dx_col_s1_train_backward(const DxColS1TrainArgs &args,
-                                            int kh, bool dual_smem, cudaStream_t stream);
+                                            int kh, bool dual_smem, cudaStream_t stream,
+                                            int dev = -1, bool use_pdl = false);
 
 struct DxColPadding {
     unsigned H0, W0, pad;

@@ -385,13 +385,13 @@ class ColumnS1Train : public torch::autograd::Function<ColumnS1Train> {
         };
         const bool batch_kernels = weight.size(0) == B && B > 1;
         DxTrainTapPrep prep;
-        const auto col_cb = [&](void *z, int64_t count, int64_t first, cudaStream_t s) {
+        const auto col_cb = [&](void *z, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
             if (first == 0)
                 prep = dx_train_prepare_taps(weight, bias, H, W, C, eps);
             C10_CUDA_CHECK(launch_dx_col_s1_train_forward(
                 {z, nullptr, prep.tab.const_data_ptr(), prep.twid.const_data_ptr(),
                  prep.lam.const_data_ptr<float>(), nullptr, nullptr,
-                 count, first, C, H, W, batch_kernels, false}, kh, s));
+                 count, first, C, H, W, batch_kernels, false}, kh, s, dev, use_pdl));
         };
         auto out = at::empty_like(x);
         const int64_t groups = dx_col_s1_train_groups(H, W);
@@ -461,11 +461,11 @@ class ColumnS1Train : public torch::autograd::Function<ColumnS1Train> {
         const auto fold_cb = [=](const float *in, float *out, int64_t count, cudaStream_t s) {
             C10_CUDA_CHECK(launch_dx_col_fold_pad2d(in, out, count, padding, s));
         };
-        const auto col_cb = [&](void *u, void *y, int64_t count, int64_t first, cudaStream_t s) {
+        const auto col_cb = [&](void *u, void *y, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
             C10_CUDA_CHECK(launch_dx_col_s1_train_backward(
                 {u, y, tab.const_data_ptr(), twid.const_data_ptr(), lam.const_data_ptr<float>(),
                  need_k ? gt.data_ptr() : nullptr, need_b ? gd.data_ptr<double>() : nullptr,
-                 count, first, C, H, W, KB == B && B > 1, need_x}, kh, dual, s));
+                 count, first, C, H, W, KB == B && B > 1, need_x}, kh, dual, s, dev, use_pdl));
         };
         if (!converse2d::runtime::run_s1_row_column_backward(x, g, gx, pad, groups, need_k || need_b,
                                                               pad_cb, zero_embed_cb, fold_cb, col_cb))

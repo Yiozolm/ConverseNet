@@ -13,6 +13,7 @@
 #ifdef CONVERSE2D_WITH_CUFFTDX
 #include "train_ops.cuh"
 #include "../../core/cufftdx_s1.cuh"
+#include "../../core/mixed_io.cuh"
 
 #ifndef CONVERSE2D_DX_ARCH
 #ifdef CONVERSE2D_FIXED_FILTER_SM
@@ -37,17 +38,22 @@ struct ZSplitTrain : FusedBase {
     static constexpr unsigned PS_ = PS;
     static constexpr unsigned HH = cufftdx::size_of<typename FusedBase::ColF>::value;
     static constexpr unsigned WW = cufftdx::size_of<typename FusedBase::RowF>::value;
+    static constexpr unsigned EPT_C = FusedBase::ColF::elements_per_thread;
+    static constexpr unsigned TURNS =
+        (EPT_C % 4u == 0u && HH % 4u == 0u) ? 4u
+                                            : ((EPT_C % 2u == 0u && HH % 2u == 0u) ? 2u : 1u);
+    static constexpr unsigned TW_N = HH / TURNS;
     static_assert(PS >= FusedBase::WH && 2 * PS >= WW, "Z rows must fit two pitches");
     static_assert(FusedBase::TX % 2 == 0, "row parity must be threadIdx.x parity");
 
     static constexpr unsigned red_bytes =
-        dx::round16(FusedBase::WH * FusedBase::TX * 7u * 8u + FusedBase::threads * 8u);
+        dx::round16(FusedBase::WH * FusedBase::TX * 7u * 8u) + dx::round16(32u * 8u);
     static constexpr unsigned buf_bytes =
         dx::round16(dx::umax(dx::umax(dx::umax(HH * PS * 8u, HH * WW * 4u),
                                       FusedBase::work_bytes),
                              red_bytes));
     static constexpr unsigned tap_bytes = dx::round16(FusedBase::WH * 7u * 8u);
-    static constexpr unsigned twid_bytes = dx::round16(HH * 8u);
+    static constexpr unsigned twid_bytes = dx::round16(TW_N * 8u);
     static constexpr unsigned fwd_smem = buf_bytes + tap_bytes + twid_bytes;
     static constexpr unsigned bwd_dual_smem = 2u * buf_bytes + tap_bytes + twid_bytes;
     static constexpr unsigned bwd_single_smem = fwd_smem;
@@ -82,6 +88,23 @@ struct ZSplitTrain : FusedBase {
                    : 1u;
     }
 };
+
+template <class P>
+__device__ __forceinline__ float2 sym_twid_zsplit(const float2 *stwid, unsigned t, unsigned i) {
+    constexpr unsigned period = P::EPT_C / P::TURNS;
+    const float2 tw = stwid[t + (i % period) * P::TX];
+    if constexpr (P::TURNS == 4u) {
+        switch (i / period) {
+        case 1u: return make_float2(tw.y, -tw.x);
+        case 2u: return make_float2(-tw.x, -tw.y);
+        case 3u: return make_float2(-tw.y, tw.x);
+        }
+    } else if constexpr (P::TURNS == 2u) {
+        if (i >= period)
+            return make_float2(-tw.x, -tw.y);
+    }
+    return tw;
+}
 
 template <class P, bool BATCH_KERNELS, int KH>
 #ifdef __CUDA_ARCH__
@@ -128,29 +151,15 @@ __global__ void __launch_bounds__(P::threads, P::fwd_min_blocks(CONVERSE2D_SM_CC
     const unsigned t = threadIdx.x, j = threadIdx.y, tid = t + j * TX;
     C reg[P::storage];
 
-    // 0. Preload Chebyshev tap table, vertical twiddles, and circular-padded x.
+    // 0. Preload Chebyshev tap table, symmetric vertical twiddles, and padded x.
     const float2 *gtab = tab + static_cast<size_t>(gplane) * WH * KH;
     for (unsigned e = tid; e < WH * static_cast<unsigned>(KH); e += P::threads)
         stab[e] = __ldg(gtab + e);
-    for (unsigned e = tid; e < H; e += P::threads)
+    for (unsigned e = tid; e < P::TW_N; e += P::threads)
         stwid[e] = __ldg(twid + e);
 
-    if (pad == 0u) {
-        if (((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u) && (W % 4u == 0u)) {
-            const float4 *xp4 = reinterpret_cast<const float4 *>(xp);
-            float4 *r4 = reinterpret_cast<float4 *>(real);
-            for (unsigned e = tid; e < H * W / 4u; e += P::threads)
-                r4[e] = xp4[e];
-        } else {
-            for (unsigned e = tid; e < H * W; e += P::threads)
-                real[e] = xp[e];
-        }
-    } else {
-        for (unsigned e = tid; e < H * W; e += P::threads) {
-            const unsigned r = e / W, c = e - r * W;
-            real[e] = load_padded_sample(xp, r, c, H0, W0, pad, pad_mode);
-        }
-    }
+    converse2d::load_padded_plane_vec<float, H, W, P::threads>(
+        real, xp, tid, H0, W0, pad, pad_mode);
     __syncthreads();
 
     // 1. Packed real row pairs: Z_j = FFT(x[2j] + i x[2j+1]).
@@ -198,7 +207,7 @@ __global__ void __launch_bounds__(P::threads, P::fwd_min_blocks(CONVERSE2D_SM_CC
         const float lam = __ldg(lamv + chan);
 #pragma unroll
         for (unsigned i = 0; i < ColF::elements_per_thread; ++i) {
-            const float2 fb = eval_taps<KH>(ctab_local, stwid[t + i * TX]);
+            const float2 fb = eval_taps<KH>(ctab_local, sym_twid_zsplit<P>(stwid, t, i));
             const float r = inv_hw / fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, lam));
             reg[i] = dx::cmul(reg[i], C{(lam + fb.x) * r, -fb.y * r});
         }
@@ -243,22 +252,8 @@ __global__ void __launch_bounds__(P::threads, P::fwd_min_blocks(CONVERSE2D_SM_CC
     }
     __syncthreads();
 
-    if (pad == 0u) {
-        if (((reinterpret_cast<uintptr_t>(op) & 15u) == 0u) && (W % 4u == 0u)) {
-            const float4 *r4 = reinterpret_cast<const float4 *>(real);
-            float4 *op4 = reinterpret_cast<float4 *>(op);
-            for (unsigned e = tid; e < H * W / 4u; e += P::threads)
-                op4[e] = r4[e];
-        } else {
-            for (unsigned e = tid; e < H * W; e += P::threads)
-                op[e] = real[e];
-        }
-    } else {
-        for (unsigned e = tid; e < H0 * W0; e += P::threads) {
-            const unsigned r0 = e / W0, c0 = e - r0 * W0;
-            op[e] = real[(r0 + pad) * W + (c0 + pad)];
-        }
-    }
+    converse2d::store_cropped_plane_vec<float, H, W, P::threads>(
+        op, real, tid, H0, W0, pad);
 }
 
 template <class P, bool BATCH_KERNELS, bool DUAL_SMEM, int KH>
@@ -325,27 +320,13 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC
     const float2 *gtab = tab + static_cast<size_t>(gplane) * WH * KH;
     for (unsigned e = tid; e < WH * static_cast<unsigned>(KH); e += P::threads)
         stab[e] = __ldg(gtab + e);
-    for (unsigned e = tid; e < H; e += P::threads)
+    for (unsigned e = tid; e < P::TW_N; e += P::threads)
         stwid[e] = __ldg(twid + e);
 
     if (need_k || need_b) {
         float *x_real = reinterpret_cast<float *>(buf0);
-        if (pad == 0u) {
-            if (((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u) && (W % 4u == 0u)) {
-                const float4 *xp4 = reinterpret_cast<const float4 *>(xp);
-                float4 *r4 = reinterpret_cast<float4 *>(x_real);
-                for (unsigned e = tid; e < H * W / 4u; e += P::threads)
-                    r4[e] = xp4[e];
-            } else {
-                for (unsigned e = tid; e < H * W; e += P::threads)
-                    x_real[e] = xp[e];
-            }
-        } else {
-            for (unsigned e = tid; e < H * W; e += P::threads) {
-                const unsigned r = e / W, c = e - r * W;
-                x_real[e] = load_padded_sample(xp, r, c, H0, W0, pad, pad_mode);
-            }
-        }
+        converse2d::load_padded_plane_vec<float, H, W, P::threads>(
+            x_real, xp, tid, H0, W0, pad, pad_mode);
         __syncthreads();
 
 #pragma unroll
@@ -397,27 +378,8 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC
 
     // 1. Zero-embed grad_out into buf1 and transform U = rfft2(zero_embed(grad_out)).
     float *g_real = reinterpret_cast<float *>(buf1);
-    if (pad == 0u) {
-        if (((reinterpret_cast<uintptr_t>(gop) & 15u) == 0u) && (W % 4u == 0u)) {
-            const float4 *gp4 = reinterpret_cast<const float4 *>(gop);
-            float4 *r4 = reinterpret_cast<float4 *>(g_real);
-            for (unsigned e = tid; e < H * W / 4u; e += P::threads)
-                r4[e] = gp4[e];
-        } else {
-            for (unsigned e = tid; e < H * W; e += P::threads)
-                g_real[e] = gop[e];
-        }
-    } else {
-        for (unsigned e = tid; e < H * W; e += P::threads) {
-            const unsigned r = e / W, c = e - r * W;
-            const int sr = static_cast<int>(r) - static_cast<int>(pad);
-            const int sc = static_cast<int>(c) - static_cast<int>(pad);
-            g_real[e] = (sr >= 0 && sr < static_cast<int>(H0) &&
-                         sc >= 0 && sc < static_cast<int>(W0))
-                            ? gop[static_cast<unsigned>(sr) * W0 + static_cast<unsigned>(sc)]
-                            : 0.f;
-        }
-    }
+    converse2d::load_zero_embed_vec<float, H, W, P::threads>(
+        g_real, gop, tid, H0, W0, pad);
     __syncthreads();
 
 #pragma unroll
@@ -456,17 +418,26 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC
     // 2. Analytic column VJP + immediate SMEM reduction before ColI/RowI so
     //    gt_acc and gd_sum never overlap live ranges with inverse FFT butterflies.
     {
-        float2 gt_acc[KH];
-#pragma unroll
-        for (int m = 0; m < KH; ++m)
-            gt_acc[m] = make_float2(0.f, 0.f);
-        double gd_sum = 0.0;
-
-        if (column) {
-            float2 ctab_local[KH];
+        constexpr bool smem_gt = (KH >= 7 && P::EPT_C >= 16u);
+        float2 *s_gt = reinterpret_cast<float2 *>(buf1);
+        [[maybe_unused]] float2 gt_acc[smem_gt ? 1 : KH];
+        if constexpr (!smem_gt) {
 #pragma unroll
             for (int m = 0; m < KH; ++m)
-                ctab_local[m] = stab[j * KH + m];
+                gt_acc[m] = make_float2(0.f, 0.f);
+        } else if (need_k) {
+            __syncthreads();
+            if (column) {
+                float2 *dst = s_gt + (j * TX + t) * KH;
+#pragma unroll
+                for (int m = 0; m < KH; ++m)
+                    dst[m] = make_float2(0.f, 0.f);
+            }
+        }
+        float gd_hi = 0.f, gd_lo = 0.f;
+
+        if (column) {
+            const float2 *ctab_smem = stab + j * KH;
             const float lam = __ldg(lamv + chan);
             const float mult = (j == 0u || 2u * j == W) ? 1.0f : 2.0f;
             const C *y_col = DUAL_SMEM
@@ -475,63 +446,74 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC
             constexpr unsigned y_stride = DUAL_SMEM ? PS : WH;
 
 #pragma unroll
-            for (unsigned i = 0; i < ColF::elements_per_thread; ++i) {
-                const unsigned u = t + i * TX;
-                const float2 t1 = stwid[u];
-                const float2 kv = eval_taps<KH>(ctab_local, t1);
-                const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
-                const float inv_d = 1.0f / d;
-                const C u_val = reg[i];
-                const C g_tilde{u_val.x * inv_hw, u_val.y * inv_hw};
-                const C kg{fmaf(kv.x, g_tilde.x, -kv.y * g_tilde.y),
-                           fmaf(kv.x, g_tilde.y, kv.y * g_tilde.x)};
-                const C r_tilde{kg.x * inv_d, kg.y * inv_d};
-                const C kcr{fmaf(kv.x, r_tilde.x, kv.y * r_tilde.y),
-                            fmaf(kv.x, r_tilde.y, -kv.y * r_tilde.x)};
-                reg[i] = C{r_tilde.x + (g_tilde.x - kcr.x),
-                           r_tilde.y + (g_tilde.y - kcr.y)};
+            for (unsigned r_idx = 0; r_idx < P::EPT_C / P::TURNS; ++r_idx) {
+                const float2 tw0 = stwid[t + r_idx * TX];
+#pragma unroll
+                for (unsigned q_idx = 0; q_idx < P::TURNS; ++q_idx) {
+                    const unsigned i = r_idx + q_idx * (P::EPT_C / P::TURNS);
+                    const unsigned u = t + i * TX;
+                    float2 t1 = tw0;
+                    if constexpr (P::TURNS == 4u) {
+                        if (q_idx == 1u) t1 = make_float2(tw0.y, -tw0.x);
+                        else if (q_idx == 2u) t1 = make_float2(-tw0.x, -tw0.y);
+                        else if (q_idx == 3u) t1 = make_float2(-tw0.y, tw0.x);
+                    } else if constexpr (P::TURNS == 2u) {
+                        if (q_idx == 1u) t1 = make_float2(-tw0.x, -tw0.y);
+                    }
+                    const float2 kv = eval_taps<KH>(ctab_smem, t1);
+                    const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
+                    const float inv_d = 1.0f / d;
+                    const C u_val = reg[i];
+                    const C g_tilde{u_val.x * inv_hw, u_val.y * inv_hw};
+                    const C kg{fmaf(kv.x, g_tilde.x, -kv.y * g_tilde.y),
+                               fmaf(kv.x, g_tilde.y, kv.y * g_tilde.x)};
+                    const C r_tilde{kg.x * inv_d, kg.y * inv_d};
+                    const C kcr{fmaf(kv.x, r_tilde.x, kv.y * r_tilde.y),
+                                fmaf(kv.x, r_tilde.y, -kv.y * r_tilde.x)};
+                    reg[i] = C{r_tilde.x + (g_tilde.x - kcr.x),
+                               r_tilde.y + (g_tilde.y - kcr.y)};
 
-                if (need_k || need_b) {
-                    const C y_uv = y_col[u * y_stride];
-                    const C ky{fmaf(kv.x, y_uv.x, -kv.y * y_uv.y),
-                               fmaf(kv.x, y_uv.y, kv.y * y_uv.x)};
-                    const C q{(y_uv.x - ky.x) * inv_d, (y_uv.y - ky.y) * inv_d};
-                    const C r{r_tilde.x * mult, r_tilde.y * mult};
-                    const float gd = -fmaf(r.x, q.x, r.y * q.y);
-                    if (need_b)
-                        gd_sum += static_cast<double>(gd);
-                    if (need_k) {
-                        const C g{g_tilde.x * mult, g_tilde.y * mult};
-                        const float gkr = fmaf(
-                            2.0f * gd, kv.x,
-                            fmaf(g.x, q.x, g.y * q.y) -
-                                fmaf(y_uv.x, r.x, y_uv.y * r.y));
-                        const float gki = fmaf(
-                            2.0f * gd, kv.y,
-                            fmaf(g.x, q.y, -g.y * q.x) -
-                                fmaf(y_uv.x, r.y, -y_uv.y * r.x));
-                        gt_acc[0].x += gkr;
-                        gt_acc[0].y += gki;
-                        if constexpr (KH >= 3) {
-                            gt_acc[1].x = fmaf(t1.x, gkr, gt_acc[1].x);
-                            gt_acc[1].y = fmaf(t1.x, gki, gt_acc[1].y);
-                            gt_acc[2].x = fmaf(t1.y, gkr, gt_acc[2].x);
-                            gt_acc[2].y = fmaf(t1.y, gki, gt_acc[2].y);
-                        }
-                        if constexpr (KH >= 5) {
-                            const float c2 = fmaf(2.0f * t1.x, t1.x, -1.0f);
-                            const float s2 = 2.0f * t1.x * t1.y;
-                            gt_acc[3].x = fmaf(c2, gkr, gt_acc[3].x);
-                            gt_acc[3].y = fmaf(c2, gki, gt_acc[3].y);
-                            gt_acc[4].x = fmaf(s2, gkr, gt_acc[4].x);
-                            gt_acc[4].y = fmaf(s2, gki, gt_acc[4].y);
-                            if constexpr (KH >= 7) {
+                    if (need_k || need_b) {
+                        const C y_uv = y_col[u * y_stride];
+                        const C ky{fmaf(kv.x, y_uv.x, -kv.y * y_uv.y),
+                                   fmaf(kv.x, y_uv.y, kv.y * y_uv.x)};
+                        const C q{(y_uv.x - ky.x) * inv_d, (y_uv.y - ky.y) * inv_d};
+                        const C r{r_tilde.x * mult, r_tilde.y * mult};
+                        const float gd = -fmaf(r.x, q.x, r.y * q.y);
+                        if (need_b)
+                            converse2d::two_sum_f32(gd_hi, gd_lo, gd);
+                        if (need_k) {
+                            const C g{g_tilde.x * mult, g_tilde.y * mult};
+                            const float gkr = fmaf(
+                                2.0f * gd, kv.x,
+                                fmaf(g.x, q.x, g.y * q.y) -
+                                    fmaf(y_uv.x, r.x, y_uv.y * r.y));
+                            const float gki = fmaf(
+                                2.0f * gd, kv.y,
+                                fmaf(g.x, q.y, -g.y * q.x) -
+                                    fmaf(y_uv.x, r.y, -y_uv.y * r.x));
+                            if constexpr (smem_gt) {
+                                float2 *dst = s_gt + (j * TX + t) * KH;
+                                dst[0].x += gkr;
+                                dst[0].y += gki;
+                                dst[1].x = fmaf(t1.x, gkr, dst[1].x);
+                                dst[1].y = fmaf(t1.x, gki, dst[1].y);
+                                dst[2].x = fmaf(t1.y, gkr, dst[2].x);
+                                dst[2].y = fmaf(t1.y, gki, dst[2].y);
+                                const float c2 = fmaf(2.0f * t1.x, t1.x, -1.0f);
+                                const float s2 = 2.0f * t1.x * t1.y;
+                                dst[3].x = fmaf(c2, gkr, dst[3].x);
+                                dst[3].y = fmaf(c2, gki, dst[3].y);
+                                dst[4].x = fmaf(s2, gkr, dst[4].x);
+                                dst[4].y = fmaf(s2, gki, dst[4].y);
                                 const float c3 = fmaf(2.0f * t1.x, c2, -t1.x);
                                 const float s3 = fmaf(2.0f * t1.x, s2, -t1.y);
-                                gt_acc[5].x = fmaf(c3, gkr, gt_acc[5].x);
-                                gt_acc[5].y = fmaf(c3, gki, gt_acc[5].y);
-                                gt_acc[6].x = fmaf(s3, gkr, gt_acc[6].x);
-                                gt_acc[6].y = fmaf(s3, gki, gt_acc[6].y);
+                                dst[5].x = fmaf(c3, gkr, dst[5].x);
+                                dst[5].y = fmaf(c3, gki, dst[5].y);
+                                dst[6].x = fmaf(s3, gkr, dst[6].x);
+                                dst[6].y = fmaf(s3, gki, dst[6].y);
+                            } else {
+                                accumulate_tap_gradient<KH>(gt_acc, t1, gkr, gki);
                             }
                         }
                     }
@@ -540,18 +522,22 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC
         }
 
         if (need_k || need_b) {
-            __syncthreads();
-            float2 *s_gt = reinterpret_cast<float2 *>(buf1);
-            double *s_gd = reinterpret_cast<double *>(
+            if constexpr (!smem_gt)
+                __syncthreads();
+            else if (!need_k)
+                __syncthreads();
+            float2 *s_gd_warp = reinterpret_cast<float2 *>(
                 buf1 + dx::round16(WH * TX * static_cast<unsigned>(KH) * 8u));
-            if (need_k && column) {
-                float2 *dst = s_gt + (j * TX + t) * KH;
+            if constexpr (!smem_gt) {
+                if (need_k && column) {
+                    float2 *dst = s_gt + (j * TX + t) * KH;
 #pragma unroll
-                for (int m = 0; m < KH; ++m)
-                    dst[m] = gt_acc[m];
+                    for (int m = 0; m < KH; ++m)
+                        dst[m] = gt_acc[m];
+                }
             }
             if (need_b)
-                s_gd[tid] = gd_sum;
+                converse2d::warp_reduce_two_sum_f32<P::threads>(gd_hi, gd_lo, s_gd_warp, tid);
             __syncthreads();
 
             if (need_k) {
@@ -573,20 +559,8 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC
                 }
             }
             if (need_b) {
-                for (unsigned s_step = 512u; s_step >= 32u; s_step >>= 1u) {
-                    if (P::threads > s_step) {
-                        if (tid < s_step && tid + s_step < P::threads)
-                            s_gd[tid] += s_gd[tid + s_step];
-                        __syncthreads();
-                    }
-                }
-                if (tid == 0u) {
-                    const unsigned rem = P::threads < 32u ? P::threads : 32u;
-                    double total = 0.0;
-                    for (unsigned k = 0; k < rem; ++k)
-                        total += s_gd[k];
-                    grad_lam_partials[plane] = total;
-                }
+                converse2d::warp0_finalize_two_sum_f32<P::threads>(
+                    s_gd_warp, tid, &grad_lam_partials[plane]);
             }
         }
         if (!need_x)
@@ -638,22 +612,8 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC
     __syncthreads();
 
     float *gxp = grad_x + static_cast<size_t>(plane) * H0 * W0;
-    if (pad == 0u) {
-        if (((reinterpret_cast<uintptr_t>(gxp) & 15u) == 0u) && (W % 4u == 0u)) {
-            const float4 *r4 = reinterpret_cast<const float4 *>(real);
-            float4 *gp4 = reinterpret_cast<float4 *>(gxp);
-            for (unsigned e = tid; e < H * W / 4u; e += P::threads)
-                gp4[e] = r4[e];
-        } else {
-            for (unsigned e = tid; e < H * W; e += P::threads)
-                gxp[e] = real[e];
-        }
-    } else {
-        for (unsigned e = tid; e < H0 * W0; e += P::threads) {
-            const unsigned r0 = e / W0, c0 = e - r0 * W0;
-            gxp[e] = fold_padded_grad(real, r0, c0, H0, W0, W, pad, pad_mode);
-        }
-    }
+    converse2d::fold_and_store_grad_x_vec<float, H, W, P::threads>(
+        gxp, real, tid, H0, W0, pad, pad_mode);
 }
 
 using Train32x40 = ZSplitTrain<dx::FusedPairs<32, 40, 8, 10, 21, ARCH>, 23>;

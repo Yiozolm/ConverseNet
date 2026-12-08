@@ -1,6 +1,7 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "cufftdx_inference.h"
 #include "../core/cache.h"
+#include "../core/cufftdx_row_tma.h"
 #include "../core/mixed_io.h"
 #include "../core/runtime.h"
 #include "cufftdx_infer.h"
@@ -349,12 +350,15 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const int64_t planes = B * C, pitch = ff::pitch(Ws);
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
+    const bool hr_row_tma =
+        converse2d::row_tma::supported(dev, Hs, Ws, io_dt) &&
+        (nearest || converse2d::row_tma::supported(dev, Hs, Ws, io_dt, x0.const_data_ptr()));
     L2TilePlan l2plan{planes, false, 0};
     if (!capturing && (io_dt != MixedDtype::Float32 || hw.l2_per_sm >= kHighL2PerSmThreshold)) {
         const int64_t plane_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
         const int64_t lr_plane_bytes = H * (W / 2 + 1) * static_cast<int64_t>(sizeof(float2));
         const int64_t io_extra_bytes = io_dt != MixedDtype::Float32
-            ? (Hs * Ws + H * W) * static_cast<int64_t>(sizeof(float))
+            ? ((hr_row_tma ? 0 : Hs * Ws) + H * W) * static_cast<int64_t>(sizeof(float))
             : 0;
         l2plan = plan_l2_tiling(dev, planes, plane_bytes + lr_plane_bytes + io_extra_bytes,
                                 plane_bytes, ff::alias_groups(Hs, Ws, scale, nearest));
@@ -367,9 +371,9 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     auto out = at::empty({B, C, Hs, Ws}, x.options());
     const bool ok = run_fixed_alias_row_column(
         x, x0, out, l2plan.chunk, l2plan,
-        [&](void *z, const void *fy, int64_t count, int64_t first, cudaStream_t s) {
+        [&](void *z, const void *fy, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
             C10_CUDA_CHECK(ff::launch_alias_column(
-                z, fy, count, C, H, W, scale, batch_kernels, first, s, taps, dev));
+                z, fy, count, C, H, W, scale, batch_kernels, first, s, taps, dev, use_pdl));
         });
     if (!ok)
         return nearest ? spectral_fallback() : Tensor();
@@ -475,9 +479,13 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
         if (col_smem <= 0 ||
             (hw.max_smem > 0 && col_smem > static_cast<int64_t>(hw.max_smem)))
             return Tensor();
-        if (!capturing && (io_dt != MixedDtype::Float32 || hw.l2_per_sm >= kHighL2PerSmThreshold)) {
+        const bool zero_cast_row_tma =
+            converse2d::row_tma::supported(dev, H, W, io_dt, x.const_data_ptr());
+        if (!capturing &&
+            ((io_dt != MixedDtype::Float32 && !zero_cast_row_tma) ||
+             hw.l2_per_sm >= kHighL2PerSmThreshold)) {
             const int64_t plane_bytes = H * pitch * static_cast<int64_t>(sizeof(float2));
-            const int64_t io_plane_bytes = io_dt != MixedDtype::Float32
+            const int64_t io_plane_bytes = (io_dt != MixedDtype::Float32 && !zero_cast_row_tma)
                 ? H * W * static_cast<int64_t>(sizeof(float))
                 : 0;
             l2plan = plan_l2_tiling(dev, planes, plane_bytes + io_plane_bytes,
@@ -550,10 +558,10 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
     const void *gptr = gt.defined() ? gt.const_data_ptr() : nullptr;
     const bool ok = run_fixed_s1_row_column(
         x, out, l2plan.chunk, l2plan,
-        [&](void *z, int64_t count, int64_t first, cudaStream_t s) {
+        [&](void *z, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
             C10_CUDA_CHECK(ff::launch_column(
                 z, gptr, count, C, H, W, batch_kernels, first, s,
-                use_taps ? &taps : nullptr, dev));
+                use_taps ? &taps : nullptr, dev, use_pdl));
         });
     if (!ok)
         return Tensor();

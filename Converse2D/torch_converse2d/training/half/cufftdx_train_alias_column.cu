@@ -37,7 +37,7 @@ struct TrainAlias : Base {
     static constexpr unsigned EPT = Base::EPT_;
     static constexpr unsigned turns = Base::height / Base::TW_N;
     static constexpr unsigned red_taps = dx::round16(Base::threads * 7u * sizeof(float2));
-    static constexpr unsigned red_bytes = red_taps + dx::round16(Base::threads * sizeof(double));
+    static constexpr unsigned red_bytes = red_taps + dx::round16(32u * sizeof(float2));
     template <bool Nearest>
     using Partial = std::conditional_t<Nearest, NearestPartial, IndepPartial>;
     // Each prior row has one spare complex entry for bank padding. On
@@ -337,10 +337,10 @@ col_alias_train_fwd_kernel(Args a) {
 
 template <class P, int KH>
 __device__ __forceinline__ void reduce_gradients(
-        const Args &a, unsigned char *work, const float2 (&gt)[KH], double gd,
+        const Args &a, unsigned char *work, const float2 (&gt)[KH], float gd_hi, float gd_lo,
         unsigned tid, unsigned w0, int64_t plane, unsigned channel) {
     auto *s_gt = reinterpret_cast<float2 *>(work);
-    auto *s_gd = reinterpret_cast<double *>(work + P::red_taps);
+    auto *s_gd_warp = reinterpret_cast<float2 *>(work + P::red_taps);
     __syncthreads();
     if (a.grad_tab) {
 #pragma unroll
@@ -348,7 +348,7 @@ __device__ __forceinline__ void reduce_gradients(
             s_gt[tid * KH + m] = gt[m];
     }
     if (a.grad_lam)
-        s_gd[tid] = gd;
+        converse2d::warp_reduce_two_sum_f32<P::threads>(gd_hi, gd_lo, s_gd_warp, tid);
     __syncthreads();
     if (a.grad_tab) {
         for (unsigned e = tid; e < P::F * KH; e += P::threads) {
@@ -367,17 +367,10 @@ __device__ __forceinline__ void reduce_gradients(
             }
         }
     }
-    if (a.grad_lam && tid < 32) {
-        static_assert(P::threads >= 32);
-        double sum = 0.0;
-#pragma unroll 1
-        for (unsigned i = tid; i < P::threads; i += 32)
-            sum += s_gd[i];
-#pragma unroll
-        for (unsigned d = 16; d > 0; d /= 2)
-            sum += __shfl_down_sync(0xffffffffu, sum, d);
-        if (tid == 0)
-            a.grad_lam[((plane / a.channels) * gridDim.x + blockIdx.x) * a.channels + channel] = sum;
+    if (a.grad_lam) {
+        converse2d::warp0_finalize_two_sum_f32<P::threads>(
+            s_gd_warp, tid,
+            &a.grad_lam[((plane / a.channels) * gridDim.x + blockIdx.x) * a.channels + channel]);
     }
 }
 
@@ -456,7 +449,7 @@ col_alias_train_bwd_kernel(Args a) {
     }
     __syncthreads();
 
-    double gd_sum = 0.0;
+    float gd_hi = 0.f, gd_lo = 0.f;
     float2 gt_acc[KH]{};
     if (col.active) {
         const float lam = a.lam[channel];
@@ -500,7 +493,8 @@ col_alias_train_bwd_kernel(Args a) {
                                              fmaf(-inv_s2, pred.y, y.y) / den);
                 const float gd = -fmaf(rt.x, q.x, rt.y * q.y);
                 if (a.grad_lam && lr_owner)
-                    gd_sum += static_cast<double>(gd) * ((w == 0u || 2u * w == a.W) ? 1.0 : 2.0);
+                    converse2d::two_sum_f32(gd_hi, gd_lo,
+                                            gd * ((w == 0u || 2u * w == a.W) ? 1.0f : 2.0f));
                 if (a.grad_tab && col.owner) {
                     const float2 rm = make_float2(r_div.x * hr_mult, r_div.y * hr_mult);
                     const float power_grad = 2.f * inv_s2 * hr_mult * gd;
@@ -541,7 +535,7 @@ col_alias_train_bwd_kernel(Args a) {
     }
 
     if (need_kb)
-        reduce_gradients<P, KH>(a, work, gt_acc, gd_sum, tid, w0, plane, channel);
+        reduce_gradients<P, KH>(a, work, gt_acc, gd_hi, gd_lo, tid, w0, plane, channel);
     if constexpr (!Nearest) {
         if (a.need_p)
             store_column<P, true>(a, u, reg, work, tid, tx, f_lane, w0);

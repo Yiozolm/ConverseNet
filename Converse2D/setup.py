@@ -18,7 +18,7 @@ if has_cu and "TORCH_CUDA_ARCH_LIST" not in os.environ:
         major, minor = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}+PTX"
     else:
-        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.0;8.6;8.9+PTX")
+        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.0;8.6;8.9;9.0;12.0+PTX")
 cxx, nvcc = config.compile_flags()
 fingerprint = hashlib.sha256(json.dumps(config.source_hashes(has_cu),sort_keys=True).encode()).hexdigest()
 revision = "-DCONVERSE2D_SOURCE_REV=0x" + fingerprint[:12]
