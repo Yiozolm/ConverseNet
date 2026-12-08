@@ -13,6 +13,7 @@ from models import util_converse
 class ScalarField:
     """A constant-valued tensor stand-in with independently chosen numel."""
 
+    dtype = torch.float32
     value: float
     elements: int
     requires_grad: bool = False

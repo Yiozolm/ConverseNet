@@ -1,6 +1,8 @@
 #include "pointwise_lt.h"
 #include "../core/mixed_io.h"
 #include "../core/runtime.h"
+#include <ATen/Context.h>
+#include <ATen/core/grad_mode.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -45,6 +47,7 @@ at::Tensor fallback_mm(const at::Tensor& a, const at::Tensor& b,
 
 at::Tensor fallback_wgrad(const at::Tensor& dy, const at::Tensor& x,
                           const at::Tensor* acc) {
+    const at::NoTF32Guard strict_fp32;
     const at::Tensor dy_f = (dy.scalar_type() == at::kFloat) ? dy : dy.to(at::kFloat);
     const at::Tensor x_f = (x.scalar_type() == at::kFloat) ? x : x.to(at::kFloat);
     if (acc && acc->defined()) {
@@ -117,6 +120,7 @@ struct CachedAlgo {
     cublasLtMatmulAlgo_t algo{};
     size_t workspace_size = 0;
     bool valid = false;
+    bool use_aten = false;
 };
 
 struct LtCache {
@@ -142,6 +146,18 @@ struct ScopedPref {
     ~ScopedPref() { if (pref) cublasLtMatmulPreferenceDestroy(pref); }
 };
 
+void* lt_workspace(size_t bytes, bool capturing, const at::TensorOptions& opts,
+                   at::Tensor& temporary) {
+    if (bytes == 0) return nullptr;
+    // A captured graph can replay concurrently with work on its capture stream.
+    // Keep its scratch in the graph allocator's pool.
+    if (!capturing && bytes <= at::cuda::getCUDABlasLtWorkspaceSize()) {
+        return at::cuda::getCUDABlasLtWorkspace();
+    }
+    temporary = at::empty({static_cast<int64_t>(bytes)}, opts);
+    return temporary.data_ptr();
+}
+
 bool run_lt_gemm(
     const GemmKey& key,
     cublasOperation_t opA, cublasOperation_t opB,
@@ -150,7 +166,17 @@ bool run_lt_gemm(
     void* C_ptr, void* D_ptr, cudaDataType_t D_dt, int64_t D_rows, int64_t D_cols, int64_t D_ld,
     const void* bias_ptr, cudaDataType_t bias_dt,
     float alpha, float beta,
-    const at::TensorOptions& byte_opts, const at::TensorOptions& out_opts) {
+    const at::TensorOptions& byte_opts, const at::TensorOptions& out_opts,
+    const at::Tensor* wgrad_dy = nullptr, const at::Tensor* wgrad_x = nullptr) {
+    CachedAlgo chosen;
+    {
+        auto& cache = lt_cache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto it = cache.map.find(key);
+        if (it != cache.map.end()) chosen = it->second;
+    }
+    if (chosen.use_aten) return false;
+
     cublasLtHandle_t handle = at::cuda::getCurrentCUDABlasLtHandle();
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(key.dev).stream();
 
@@ -172,7 +198,8 @@ bool run_lt_gemm(
         }
     }
     if (bias_ptr) {
-        if (cublasLtMatmulDescSetAttribute(opDesc.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)) != CUBLAS_STATUS_SUCCESS) {
+        if (cublasLtMatmulDescSetAttribute(opDesc.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatmulDescSetAttribute(opDesc.desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_dt, sizeof(bias_dt)) != CUBLAS_STATUS_SUCCESS) {
             return false;
         }
     }
@@ -184,35 +211,28 @@ bool run_lt_gemm(
         return false;
     }
 
-    CachedAlgo chosen;
-    {
-        auto& cache = lt_cache();
-        std::lock_guard<std::mutex> lk(cache.mu);
-        auto it = cache.map.find(key);
-        if (it != cache.map.end()) {
-            chosen = it->second;
-        }
-    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (!chosen.valid || chosen.workspace_size > 0) &&
+        cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone;
 
     if (!chosen.valid) {
-        constexpr size_t kMaxWorkspace = 4u * 1024u * 1024u;
+        const int cc = converse2d::device_sm_cc(key.dev);
+        const size_t max_workspace = (cc >= 90 ? 32u : cc >= 80 ? 8u : 4u) * 1024u * 1024u;
         ScopedPref pref;
         if (cublasLtMatmulPreferenceCreate(&pref.pref) != CUBLAS_STATUS_SUCCESS) return false;
         if (cublasLtMatmulPreferenceSetAttribute(
-                pref.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kMaxWorkspace, sizeof(kMaxWorkspace)) != CUBLAS_STATUS_SUCCESS) {
+                pref.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_workspace, sizeof(max_workspace)) != CUBLAS_STATUS_SUCCESS) {
             return false;
         }
         // Exclude INPLACE atomic split-K reductions to guarantee bitwise determinism.
         uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE |
                             CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE |
                             CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE;
-        (void)cublasLtMatmulPreferenceSetAttribute(
-            pref.pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask));
-
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        const bool capturing =
-            (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-             cap_status != cudaStreamCaptureStatusNone);
+        if (cublasLtMatmulPreferenceSetAttribute(
+                pref.pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask)) != CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
 
         constexpr int kMaxCandidates = 16;
         cublasLtMatmulHeuristicResult_t results[kMaxCandidates];
@@ -226,6 +246,8 @@ bool run_lt_gemm(
         }
 
         if (capturing) {
+            if (results[0].state != CUBLAS_STATUS_SUCCESS || results[0].workspaceSize > max_workspace)
+                return false;
             chosen.algo = results[0].algo;
             chosen.workspace_size = results[0].workspaceSize;
             chosen.valid = true;
@@ -233,53 +255,93 @@ bool run_lt_gemm(
             at::Tensor bench_out = (beta != 0.0f)
                 ? at::zeros({D_cols, D_rows}, out_opts)
                 : at::empty({D_cols, D_rows}, out_opts);
-            at::Tensor ws_buf = at::empty({static_cast<int64_t>(kMaxWorkspace)}, byte_opts);
+            const int probe_limit = std::min(returned, 12);
+            // A faster wgrad can change accumulation error by widening the
+            // reduction partition. Keep at least the heuristic's split count.
+            int32_t min_split_k = 0;
+            if (wgrad_dy && (results[0].state != CUBLAS_STATUS_SUCCESS ||
+                cublasLtMatmulAlgoConfigGetAttribute(
+                    &results[0].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &min_split_k,
+                    sizeof(min_split_k), nullptr) != CUBLAS_STATUS_SUCCESS)) {
+                return false;
+            }
+            bool eligible[kMaxCandidates]{};
+            size_t bench_bytes = 0;
+            for (int i = 0; i < probe_limit; ++i) {
+                if (results[i].state != CUBLAS_STATUS_SUCCESS || results[i].workspaceSize > max_workspace)
+                    continue;
+                if (min_split_k > 1) {
+                    int32_t split_k = 0;
+                    if (cublasLtMatmulAlgoConfigGetAttribute(
+                            &results[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k,
+                            sizeof(split_k), nullptr) != CUBLAS_STATUS_SUCCESS || split_k < min_split_k) {
+                        continue;
+                    }
+                }
+                eligible[i] = true;
+                bench_bytes = std::max(bench_bytes, results[i].workspaceSize);
+            }
+            at::Tensor ws_buf;
             void* bench_ptr = bench_out.data_ptr();
-            void* ws_ptr = ws_buf.data_ptr();
+            void* ws_ptr = lt_workspace(bench_bytes, false, byte_opts, ws_buf);
 
             cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
-            bool events_ok = (cudaEventCreate(&ev_start) == cudaSuccess &&
-                              cudaEventCreate(&ev_stop) == cudaSuccess);
-            float best_ms = std::numeric_limits<float>::infinity();
-            int best_idx = -1;
-            const int probe_limit = std::min(returned, 10);
-
-            for (int i = 0; i < probe_limit; ++i) {
-                if (results[i].state != CUBLAS_STATUS_SUCCESS) continue;
-                const size_t ws_sz = results[i].workspaceSize;
-                if (ws_sz > kMaxWorkspace) continue;
-                void* cur_ws = (ws_sz > 0) ? ws_ptr : nullptr;
-                // Warmup + validity check
-                cublasStatus_t st = cublasLtMatmul(
+            const bool events_ok = (cudaEventCreate(&ev_start) == cudaSuccess &&
+                                    cudaEventCreate(&ev_stop) == cudaSuccess);
+            const auto measure = [&](const auto& launch) {
+                const float failed = std::numeric_limits<float>::infinity();
+                if (cudaEventRecord(ev_start, stream) != cudaSuccess) return failed;
+                for (int it = 0; it < 7; ++it) {
+                    if (!launch()) return failed;
+                }
+                float ms = 0.f;
+                if (cudaEventRecord(ev_stop, stream) != cudaSuccess ||
+                    cudaEventSynchronize(ev_stop) != cudaSuccess ||
+                    cudaEventElapsedTime(&ms, ev_start, ev_stop) != cudaSuccess) {
+                    return failed;
+                }
+                return ms;
+            };
+            const auto launch_candidate = [&](int i) {
+                const size_t bytes = results[i].workspaceSize;
+                return cublasLtMatmul(
                     handle, opDesc.desc, &alpha, A_ptr, Adesc.layout, B_ptr, Bdesc.layout,
                     &beta, bench_ptr, Ddesc.layout, bench_ptr, Ddesc.layout,
-                    &results[i].algo, cur_ws, ws_sz, stream);
-                if (st != CUBLAS_STATUS_SUCCESS) continue;
+                    &results[i].algo, bytes ? ws_ptr : nullptr, bytes, stream) == CUBLAS_STATUS_SUCCESS;
+            };
+            float best_ms = std::numeric_limits<float>::infinity();
+            int best_idx = -1;
+
+            for (int i = 0; i < probe_limit; ++i) {
+                if (!eligible[i] || !launch_candidate(i)) continue;
                 if (!events_ok) {
                     best_idx = i;
                     break;
                 }
-                if (cudaEventRecord(ev_start, stream) != cudaSuccess) continue;
-                bool ok = true;
-                for (int it = 0; it < 3; ++it) {
-                    if (cublasLtMatmul(
-                            handle, opDesc.desc, &alpha, A_ptr, Adesc.layout, B_ptr, Bdesc.layout,
-                            &beta, bench_ptr, Ddesc.layout, bench_ptr, Ddesc.layout,
-                            &results[i].algo, cur_ws, ws_sz, stream) != CUBLAS_STATUS_SUCCESS) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (!ok) continue;
-                if (cudaEventRecord(ev_stop, stream) != cudaSuccess ||
-                    cudaEventSynchronize(ev_stop) != cudaSuccess) {
-                    continue;
-                }
-                float ms = 0.f;
-                if (cudaEventElapsedTime(&ms, ev_start, ev_stop) == cudaSuccess && ms < best_ms) {
+                const float ms = measure([&] { return launch_candidate(i); });
+                if (ms < best_ms) {
                     best_ms = ms;
                     best_idx = i;
                 }
+            }
+            // ATen can choose a faster FP32 split-K configuration for a tall wgrad.
+            if (events_ok && best_idx >= 0 && wgrad_dy && A_dt == CUDA_R_32F) {
+                const at::NoGradGuard no_grad;
+                const at::NoTF32Guard strict_fp32;
+                const auto dy_t = wgrad_dy->t();
+                const auto launch_aten = [&] {
+                    if (beta == 0.0f) {
+                        at::mm_out(bench_out, dy_t, *wgrad_x);
+                    } else {
+                        bench_out.addmm_(dy_t, *wgrad_x);
+                    }
+                    return true;
+                };
+                launch_aten();
+                const float aten_ms = measure(launch_aten);
+                const float lt_ms = measure([&] { return launch_candidate(best_idx); });
+                chosen.use_aten = aten_ms <= lt_ms * 1.02f &&
+                                  aten_ms < std::numeric_limits<float>::infinity();
             }
             if (ev_start) cudaEventDestroy(ev_start);
             if (ev_stop) cudaEventDestroy(ev_stop);
@@ -291,16 +353,13 @@ bool run_lt_gemm(
 
             auto& cache = lt_cache();
             std::lock_guard<std::mutex> lk(cache.mu);
-            cache.map[key] = chosen;
+            chosen = cache.map.try_emplace(key, chosen).first->second;
+            if (chosen.use_aten) return false;
         }
     }
 
     at::Tensor ws;
-    void* ws_ptr = nullptr;
-    if (chosen.workspace_size > 0) {
-        ws = at::empty({static_cast<int64_t>(chosen.workspace_size)}, byte_opts);
-        ws_ptr = ws.data_ptr();
-    }
+    void* ws_ptr = lt_workspace(chosen.workspace_size, capturing, byte_opts, ws);
     const cublasStatus_t status = cublasLtMatmul(
         handle, opDesc.desc, &alpha, A_ptr, Adesc.layout, B_ptr, Bdesc.layout,
         &beta, C_ptr, Ddesc.layout, D_ptr, Ddesc.layout,
@@ -408,7 +467,7 @@ at::Tensor pointwise_lt_wgrad(const at::Tensor& dy, const at::Tensor& x) {
                 dy.const_data_ptr(), in_dt, N, M, N,
                 out.data_ptr(), out.data_ptr(), CUDA_R_32F, K, N, K,
                 nullptr, CUDA_R_32F,
-                1.0f, 0.0f, byte_opts, fp32_opts)) {
+                1.0f, 0.0f, byte_opts, fp32_opts, &dy, &x)) {
             return out;
         }
     }
@@ -441,7 +500,7 @@ void pointwise_lt_wgrad_acc(const at::Tensor& dy, const at::Tensor& x, at::Tenso
                 dy.const_data_ptr(), in_dt, N, M, N,
                 acc.data_ptr(), acc.data_ptr(), CUDA_R_32F, K, N, K,
                 nullptr, CUDA_R_32F,
-                1.0f, 1.0f, byte_opts, fp32_opts)) {
+                1.0f, 1.0f, byte_opts, fp32_opts, &dy, &x)) {
             return;
         }
     }

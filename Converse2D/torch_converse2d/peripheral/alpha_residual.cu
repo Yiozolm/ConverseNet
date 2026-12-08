@@ -324,7 +324,7 @@ __global__ void __launch_bounds__(256) alpha_res_nhwc_bwd_kernel(
         g_nchw, alpha, branch_nhwc, db_nhwc, partials, B, C, hw, needs_alpha, needs_bias);
 }
 
-template <typename BranchT, typename ResT, bool Vec4>
+template <typename BranchT, typename ResT, int Width>
 __global__ void __launch_bounds__(256) alpha_res_pure_nhwc_fwd_kernel(
     const float* __restrict__ alpha, const BranchT* __restrict__ branch_nhwc,
     const ResT* __restrict__ residual_nhwc, ResT* __restrict__ out_nhwc,
@@ -336,21 +336,28 @@ __global__ void __launch_bounds__(256) alpha_res_pure_nhwc_fwd_kernel(
     {
         using BTr = converse2d::IoTraits<BranchT>;
         using RTr = converse2d::IoTraits<ResT>;
-        if constexpr (Vec4) {
-            const int C4 = C >> 2;
-            const int c4 = int(blockIdx.y) * 8 + int(threadIdx.x);
-            if (c4 >= C4) return;
-            const float4 a4 = __ldg(reinterpret_cast<const float4*>(alpha) + c4);
+        if constexpr (Width > 1) {
+            constexpr int lanes = 8;
+            const int Cvec = C / Width;
+            const int cvec = int(blockIdx.y) * lanes + int(threadIdx.x);
+            if (cvec >= Cvec) return;
+            float4 av[Width / 4];
+            converse2d::load_io_vectors<Width>(alpha, cvec * (Width / 4), av);
             const int64_t stride = int64_t(gridDim.x) * 32;
             for (int64_t p = int64_t(blockIdx.x) * 32 + int(threadIdx.y); p < pixels; p += stride) {
-                const size_t idx4 = size_t(p) * C4 + c4;
-                const float4 bv = BTr::load4(branch_nhwc, idx4);
-                const float4 rv = RTr::load4(residual_nhwc, idx4);
-                RTr::store4(out_nhwc, idx4, make_float4(
-                    __fadd_rn(__fmul_rn(a4.x, bv.x), rv.x),
-                    __fadd_rn(__fmul_rn(a4.y, bv.y), rv.y),
-                    __fadd_rn(__fmul_rn(a4.z, bv.z), rv.z),
-                    __fadd_rn(__fmul_rn(a4.w, bv.w), rv.w)));
+                const size_t idx4 = (size_t(p) * Cvec + cvec) * (Width / 4);
+                float4 bv[Width / 4], rv[Width / 4];
+                converse2d::load_io_vectors<Width>(branch_nhwc, idx4, bv);
+                converse2d::load_io_vectors<Width>(residual_nhwc, idx4, rv);
+                #pragma unroll
+                for (int v = 0; v < Width / 4; ++v) {
+                    rv[v] = make_float4(
+                        __fadd_rn(__fmul_rn(av[v].x, bv[v].x), rv[v].x),
+                        __fadd_rn(__fmul_rn(av[v].y, bv[v].y), rv[v].y),
+                        __fadd_rn(__fmul_rn(av[v].z, bv[v].z), rv[v].z),
+                        __fadd_rn(__fmul_rn(av[v].w, bv[v].w), rv[v].w));
+                }
+                converse2d::store_io_vectors<Width>(out_nhwc, idx4, rv);
             }
         } else {
             const int c = int(blockIdx.y) * 32 + int(threadIdx.x);
@@ -448,7 +455,7 @@ __global__ void __launch_bounds__(256) alpha_res_pure_nhwc_to_nchw_kernel(
     }
 }
 
-template <typename BranchT, typename GradT, bool Vec4>
+template <typename BranchT, typename GradT, int Width>
 __global__ void __launch_bounds__(256) alpha_res_pure_nhwc_bwd_kernel(
     const GradT* __restrict__ grad_nhwc, const float* __restrict__ alpha,
     const BranchT* __restrict__ branch_nhwc, BranchT* __restrict__ db_nhwc,
@@ -462,48 +469,59 @@ __global__ void __launch_bounds__(256) alpha_res_pure_nhwc_bwd_kernel(
         using BTr = converse2d::IoTraits<BranchT>;
         using GTr = converse2d::IoTraits<GradT>;
         __shared__ float s_red[4][8][32];
-        if constexpr (Vec4) {
+        if constexpr (Width > 1) {
             const int x = int(threadIdx.x), y = int(threadIdx.y);
-            const int tid = y * 8 + x;
-            const int C4 = C >> 2;
-            const int c4 = int(blockIdx.y) * 8 + x;
-            const bool active_c = (c4 < C4);
-            float ahi[4] = {0.f, 0.f, 0.f, 0.f};
-            float alo[4] = {0.f, 0.f, 0.f, 0.f};
-            float bhi[4] = {0.f, 0.f, 0.f, 0.f};
-            float blo[4] = {0.f, 0.f, 0.f, 0.f};
+            constexpr int lanes = 32 / Width;
+            const int Cvec = C / Width;
+            const int cvec = int(blockIdx.y) * lanes + x;
+            const int tid = y * lanes + x;
+            const bool active_c = (cvec < Cvec);
+            float ahi[Width]{};
+            float alo[Width]{};
+            float bhi[Width]{};
+            float blo[Width]{};
             if (active_c) {
                 const int64_t stride = int64_t(gridDim.x) * 32;
                 for (int64_t n = int64_t(blockIdx.x) * 32 + y; n < N; n += stride) {
-                    const size_t idx4 = size_t(n) * C4 + c4;
-                    const float4 gv = GTr::load4(grad_nhwc, idx4);
+                    const size_t idx4 = (size_t(n) * Cvec + cvec) * (Width / 4);
+                    float4 gv[Width / 4];
+                    converse2d::load_io_vectors<Width>(grad_nhwc, idx4, gv);
                     if (db_nhwc || needs_bias) {
-                        const float4 a4 = __ldg(reinterpret_cast<const float4*>(alpha) + c4);
-                        const float4 dbv = make_float4(
-                            __fmul_rn(gv.x, a4.x), __fmul_rn(gv.y, a4.y),
-                            __fmul_rn(gv.z, a4.z), __fmul_rn(gv.w, a4.w));
-                        if (db_nhwc) BTr::store4(db_nhwc, idx4, dbv);
-                        if (needs_bias) {
-                            two_sum_accumulate(bhi[0], blo[0], dbv.x);
-                            two_sum_accumulate(bhi[1], blo[1], dbv.y);
-                            two_sum_accumulate(bhi[2], blo[2], dbv.z);
-                            two_sum_accumulate(bhi[3], blo[3], dbv.w);
+                        float4 av[Width / 4], dbv[Width / 4];
+                        converse2d::load_io_vectors<Width>(alpha, cvec * (Width / 4), av);
+                        #pragma unroll
+                        for (int v = 0; v < Width / 4; ++v) {
+                            const float4 d = make_float4(
+                                __fmul_rn(gv[v].x, av[v].x), __fmul_rn(gv[v].y, av[v].y),
+                                __fmul_rn(gv[v].z, av[v].z), __fmul_rn(gv[v].w, av[v].w));
+                            dbv[v] = d;
+                            if (needs_bias) {
+                                two_sum_accumulate(bhi[4*v], blo[4*v], d.x);
+                                two_sum_accumulate(bhi[4*v+1], blo[4*v+1], d.y);
+                                two_sum_accumulate(bhi[4*v+2], blo[4*v+2], d.z);
+                                two_sum_accumulate(bhi[4*v+3], blo[4*v+3], d.w);
+                            }
                         }
+                        if (db_nhwc) converse2d::store_io_vectors<Width>(db_nhwc, idx4, dbv);
                     }
                     if (needs_alpha) {
-                        const float4 bv = BTr::load4(branch_nhwc, idx4);
-                        two_sum_accumulate(ahi[0], alo[0], __fmul_rn(gv.x, bv.x));
-                        two_sum_accumulate(ahi[1], alo[1], __fmul_rn(gv.y, bv.y));
-                        two_sum_accumulate(ahi[2], alo[2], __fmul_rn(gv.z, bv.z));
-                        two_sum_accumulate(ahi[3], alo[3], __fmul_rn(gv.w, bv.w));
+                        float4 bv[Width / 4];
+                        converse2d::load_io_vectors<Width>(branch_nhwc, idx4, bv);
+                        #pragma unroll
+                        for (int v = 0; v < Width / 4; ++v) {
+                            two_sum_accumulate(ahi[4*v], alo[4*v], __fmul_rn(gv[v].x, bv[v].x));
+                            two_sum_accumulate(ahi[4*v+1], alo[4*v+1], __fmul_rn(gv[v].y, bv[v].y));
+                            two_sum_accumulate(ahi[4*v+2], alo[4*v+2], __fmul_rn(gv[v].z, bv[v].z));
+                            two_sum_accumulate(ahi[4*v+3], alo[4*v+3], __fmul_rn(gv[v].w, bv[v].w));
+                        }
                     }
                 }
             }
             if (partials) {
                 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < Width; ++k) {
                     #pragma unroll
-                    for (int off = 16; off >= 8; off >>= 1) {
+                    for (int off = 2 * lanes; off >= lanes; off >>= 1) {
                         if (needs_alpha) {
                             const float oh = __shfl_xor_sync(0xffffffffu, ahi[k], off);
                             const float ol = __shfl_xor_sync(0xffffffffu, alo[k], off);
@@ -521,11 +539,11 @@ __global__ void __launch_bounds__(256) alpha_res_pure_nhwc_bwd_kernel(
                 const int warp = y >> 2;
                 if ((y & 3) == 0) {
                     #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        s_red[0][warp][x * 4 + k] = ahi[k];
-                        s_red[1][warp][x * 4 + k] = alo[k];
-                        s_red[2][warp][x * 4 + k] = bhi[k];
-                        s_red[3][warp][x * 4 + k] = blo[k];
+                    for (int k = 0; k < Width; ++k) {
+                        s_red[0][warp][x * Width + k] = ahi[k];
+                        s_red[1][warp][x * Width + k] = alo[k];
+                        s_red[2][warp][x * Width + k] = bhi[k];
+                        s_red[3][warp][x * Width + k] = blo[k];
                     }
                 }
                 __syncthreads();
@@ -804,7 +822,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_nhwc_backward_cuda
     const int ctiles = (c + 31) / 32;
     const int sm = device_sm_count(grad_output.get_device());
     const int target_bx = (sm * 8 + b * ctiles - 1) / std::max(b * ctiles, 1);
-    const int blocks_x = need_reduce ? std::clamp(target_bx, 1, std::min(num_ptiles, 64)) : num_ptiles;
+    const int max_bx = std::max(64, std::min(256, target_bx));
+    const int blocks_x = need_reduce ? std::clamp(target_bx, 1, std::min(num_ptiles, max_bx)) : num_ptiles;
     const int slots = b * blocks_x;
     at::Tensor partials;
     if (need_reduce) partials = at::empty({slots, 4, c}, fp32_opts);
@@ -842,7 +861,6 @@ at::Tensor alpha_residual_pure_nhwc_forward_cuda(const at::Tensor& alpha, const 
     if (output.numel() == 0) return output;
     const int64_t pixels = residual_nhwc.size(0);
     const int C = int(residual_nhwc.size(1));
-    const int ctiles = (C + 31) / 32;
     const auto stream = c10::cuda::getCurrentCUDAStream(residual_nhwc.get_device());
     dispatch_branch_res(branch_nhwc.scalar_type(), residual_nhwc.scalar_type(), [&](auto* btag, auto* rtag) {
         using BranchT = std::remove_pointer_t<decltype(btag)>;
@@ -854,24 +872,31 @@ at::Tensor alpha_residual_pure_nhwc_forward_cuda(const at::Tensor& alpha, const 
             ((reinterpret_cast<uintptr_t>(branch_nhwc.const_data_ptr()) & bmask) == 0u) &&
             ((reinterpret_cast<uintptr_t>(residual_nhwc.const_data_ptr()) & rmask) == 0u) &&
             ((reinterpret_cast<uintptr_t>(output.data_ptr()) & rmask) == 0u);
-        if (vec4) {
-            const int blocks_p = int(std::min<int64_t>((pixels + 31) / 32, 4096));
-            const dim3 grid{static_cast<unsigned>(blocks_p), static_cast<unsigned>(ctiles)};
-            const dim3 block(8, 32);
-            alpha_res_pure_nhwc_fwd_kernel<BranchT, ResT, true><<<grid, block, 0, stream>>>(
+        const bool vec8 = vec4 && (sizeof(BranchT) == 2 || sizeof(ResT) == 2) && C >= 64 && C % 8 == 0 &&
+            ((reinterpret_cast<uintptr_t>(branch_nhwc.const_data_ptr()) |
+              reinterpret_cast<uintptr_t>(residual_nhwc.const_data_ptr()) |
+              reinterpret_cast<uintptr_t>(output.data_ptr())) & 15u) == 0u;
+        const auto launch = [&](auto tag) {
+            constexpr int Width = decltype(tag)::value;
+            constexpr int c_tile = Width == 1 ? 32 : Width * 8;
+            const int rows = Width == 1 ? 8 : 32;
+            const int blocks_p = int(std::min<int64_t>((pixels + rows - 1) / rows, 4096));
+            const int ctiles_w = (C + c_tile - 1) / c_tile;
+            const dim3 grid{static_cast<unsigned>(blocks_p), static_cast<unsigned>(ctiles_w)};
+            const dim3 block(Width == 1 ? 32 : 8, Width == 1 ? 8 : 32);
+            alpha_res_pure_nhwc_fwd_kernel<BranchT, ResT, Width><<<grid, block, 0, stream>>>(
                 alpha.const_data_ptr<float>(),
                 static_cast<const BranchT*>(branch_nhwc.const_data_ptr()),
                 static_cast<const ResT*>(residual_nhwc.const_data_ptr()),
                 static_cast<ResT*>(output.data_ptr()), pixels, C);
+        };
+        if (vec8) {
+            if constexpr (sizeof(BranchT) == 2 || sizeof(ResT) == 2)
+                launch(std::integral_constant<int, 8>{});
+        } else if (vec4) {
+            launch(std::integral_constant<int, 4>{});
         } else {
-            const int blocks_p = int(std::min<int64_t>((pixels + 7) / 8, 4096));
-            const dim3 grid{static_cast<unsigned>(blocks_p), static_cast<unsigned>(ctiles)};
-            const dim3 block(32, 8);
-            alpha_res_pure_nhwc_fwd_kernel<BranchT, ResT, false><<<grid, block, 0, stream>>>(
-                alpha.const_data_ptr<float>(),
-                static_cast<const BranchT*>(branch_nhwc.const_data_ptr()),
-                static_cast<const ResT*>(residual_nhwc.const_data_ptr()),
-                static_cast<ResT*>(output.data_ptr()), pixels, C);
+            launch(std::integral_constant<int, 1>{});
         }
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -929,8 +954,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_pure_nhwc_backward
     const int ctiles = (C + 31) / 32;
     const int sm = device_sm_count(grad_nhwc.get_device());
     const int target_bx = (sm * 8 + ctiles - 1) / std::max(ctiles, 1);
+    const int max_bx = std::max(256, std::min(1024, target_bx));
     const int blocks_x = need_reduce
-        ? std::clamp(target_bx, 1, std::min(num_ntiles, 256))
+        ? std::clamp(target_bx, 1, std::min(num_ntiles, max_bx))
         : std::min(num_ntiles, 4096);
     at::Tensor partials;
     if (need_reduce) partials = at::empty({blocks_x, 4, C}, fp32_opts);
@@ -946,24 +972,28 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alpha_residual_pure_nhwc_backward
             ((reinterpret_cast<uintptr_t>(grad_nhwc.const_data_ptr()) & gmask) == 0u) &&
             (!needs_alpha || ((reinterpret_cast<uintptr_t>(branch_nhwc.const_data_ptr()) & bmask) == 0u)) &&
             (!needs_branch || ((reinterpret_cast<uintptr_t>(db_nhwc.data_ptr()) & bmask) == 0u));
-        if (vec4) {
-            const dim3 block(8, 32);
-            alpha_res_pure_nhwc_bwd_kernel<BranchT, GradT, true><<<grid, block, 0, stream>>>(
+        const bool vec8 = vec4 && (sizeof(BranchT) == 2 || sizeof(GradT) == 2) && C % 8 == 0 &&
+            (reinterpret_cast<uintptr_t>(grad_nhwc.const_data_ptr()) & 15u) == 0u &&
+            (!needs_alpha || (reinterpret_cast<uintptr_t>(branch_nhwc.const_data_ptr()) & 15u) == 0u) &&
+            (!needs_branch || (reinterpret_cast<uintptr_t>(db_nhwc.data_ptr()) & 15u) == 0u);
+        const auto launch = [&](auto tag) {
+            constexpr int Width = decltype(tag)::value;
+            const dim3 block(32 / Width, Width == 1 ? 8 : 32);
+            alpha_res_pure_nhwc_bwd_kernel<BranchT, GradT, Width><<<grid, block, 0, stream>>>(
                 static_cast<const GradT*>(grad_nhwc.const_data_ptr()),
                 alpha.const_data_ptr<float>(),
                 needs_alpha ? static_cast<const BranchT*>(branch_nhwc.const_data_ptr()) : nullptr,
                 needs_branch ? static_cast<BranchT*>(db_nhwc.data_ptr()) : nullptr,
                 need_reduce ? partials.data_ptr<float>() : nullptr,
                 N, C, needs_alpha, needs_bias);
+        };
+        if (vec8) {
+            if constexpr (sizeof(BranchT) == 2 || sizeof(GradT) == 2)
+                launch(std::integral_constant<int, 8>{});
+        } else if (vec4) {
+            launch(std::integral_constant<int, 4>{});
         } else {
-            const dim3 block(32, 8);
-            alpha_res_pure_nhwc_bwd_kernel<BranchT, GradT, false><<<grid, block, 0, stream>>>(
-                static_cast<const GradT*>(grad_nhwc.const_data_ptr()),
-                alpha.const_data_ptr<float>(),
-                needs_alpha ? static_cast<const BranchT*>(branch_nhwc.const_data_ptr()) : nullptr,
-                needs_branch ? static_cast<BranchT*>(db_nhwc.data_ptr()) : nullptr,
-                need_reduce ? partials.data_ptr<float>() : nullptr,
-                N, C, needs_alpha, needs_bias);
+            launch(std::integral_constant<int, 1>{});
         }
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();

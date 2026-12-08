@@ -78,9 +78,8 @@ __global__ void __launch_bounds__(512) reduce_bias_twosum(
 }
 
 // Mode 0: NHWC -> NHWC exact GELU backward + fused deterministic TwoSum d_bias.
-// Vec4=true uses coalesced 16B/8B load4/store4 with warp-shuffle reduction;
-// Vec4=false preserves the scalar fallback for odd channel counts or unaligned ptrs.
-template <typename IoT, bool Vec4>
+// Vector paths reduce the same four-pixel groups before the shared-memory merge.
+template <typename IoT, int Width>
 __global__ void __launch_bounds__(256) gelu_nhwc_bwd_bias_kernel(
     const IoT* __restrict__ dy_nhwc, const IoT* __restrict__ x_nhwc,
     IoT* __restrict__ dx_nhwc, float* __restrict__ partials, int64_t N, int C) {
@@ -91,37 +90,43 @@ __global__ void __launch_bounds__(256) gelu_nhwc_bwd_bias_kernel(
     {
         using Traits = converse2d::IoTraits<IoT>;
         __shared__ float s_hi[8][32], s_lo[8][32];
-        if constexpr (Vec4) {
+        if constexpr (Width > 1) {
             const int x = int(threadIdx.x), y = int(threadIdx.y);
-            const int tid = y * 8 + x;
-            const int C4 = C >> 2;
-            const int c4 = int(blockIdx.y) * 8 + x;
-            const bool active_c = (c4 < C4);
-            float bhi[4] = {0.f, 0.f, 0.f, 0.f};
-            float blo[4] = {0.f, 0.f, 0.f, 0.f};
+            constexpr int lanes = 32 / Width;
+            const int Cvec = C / Width;
+            const int cvec = int(blockIdx.y) * lanes + x;
+            const int tid = y * lanes + x;
+            const bool active_c = (cvec < Cvec);
+            float bhi[Width]{};
+            float blo[Width]{};
             if (active_c) {
                 const int64_t stride = int64_t(gridDim.x) * 32;
                 for (int64_t n = int64_t(blockIdx.x) * 32 + y; n < N; n += stride) {
-                    const size_t idx4 = size_t(n) * C4 + c4;
-                    const float4 dyv = Traits::load4(dy_nhwc, idx4);
-                    const float4 xv = Traits::load4(x_nhwc, idx4);
-                    const float4 dxv = make_float4(
-                        gelu_bwd_exact(dyv.x, xv.x), gelu_bwd_exact(dyv.y, xv.y),
-                        gelu_bwd_exact(dyv.z, xv.z), gelu_bwd_exact(dyv.w, xv.w));
-                    Traits::store4(dx_nhwc, idx4, dxv);
-                    if (partials) {
-                        two_sum_accumulate(bhi[0], blo[0], dxv.x);
-                        two_sum_accumulate(bhi[1], blo[1], dxv.y);
-                        two_sum_accumulate(bhi[2], blo[2], dxv.z);
-                        two_sum_accumulate(bhi[3], blo[3], dxv.w);
+                    const size_t idx4 = (size_t(n) * Cvec + cvec) * (Width / 4);
+                    float4 dyv[Width / 4], xv[Width / 4];
+                    converse2d::load_io_vectors<Width>(dy_nhwc, idx4, dyv);
+                    converse2d::load_io_vectors<Width>(x_nhwc, idx4, xv);
+                    #pragma unroll
+                    for (int v = 0; v < Width / 4; ++v) {
+                        const float4 d = make_float4(
+                            gelu_bwd_exact(dyv[v].x, xv[v].x), gelu_bwd_exact(dyv[v].y, xv[v].y),
+                            gelu_bwd_exact(dyv[v].z, xv[v].z), gelu_bwd_exact(dyv[v].w, xv[v].w));
+                        dyv[v] = d;
+                        if (partials) {
+                            two_sum_accumulate(bhi[4*v], blo[4*v], d.x);
+                            two_sum_accumulate(bhi[4*v+1], blo[4*v+1], d.y);
+                            two_sum_accumulate(bhi[4*v+2], blo[4*v+2], d.z);
+                            two_sum_accumulate(bhi[4*v+3], blo[4*v+3], d.w);
+                        }
                     }
+                    converse2d::store_io_vectors<Width>(dx_nhwc, idx4, dyv);
                 }
             }
             if (partials) {
                 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < Width; ++k) {
                     #pragma unroll
-                    for (int off = 16; off >= 8; off >>= 1) {
+                    for (int off = 2 * lanes; off >= lanes; off >>= 1) {
                         const float oh = __shfl_xor_sync(0xffffffffu, bhi[k], off);
                         const float ol = __shfl_xor_sync(0xffffffffu, blo[k], off);
                         two_sum_accumulate(bhi[k], blo[k], oh);
@@ -131,9 +136,9 @@ __global__ void __launch_bounds__(256) gelu_nhwc_bwd_bias_kernel(
                 const int warp = y >> 2;
                 if ((y & 3) == 0) {
                     #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        s_hi[warp][x * 4 + k] = bhi[k];
-                        s_lo[warp][x * 4 + k] = blo[k];
+                    for (int k = 0; k < Width; ++k) {
+                        s_hi[warp][x * Width + k] = bhi[k];
+                        s_lo[warp][x * Width + k] = blo[k];
                     }
                 }
                 __syncthreads();
@@ -608,9 +613,10 @@ std::tuple<at::Tensor, at::Tensor> fused_gelu_nhwc_bwd_bias_cuda(
     const int ctiles = (C + 31) / 32;
     const int sm = device_sm_count(x_nhwc.get_device());
     const int target_bn = (sm * 12 + ctiles - 1) / std::max(ctiles, 1);
+    const int max_bn = std::max(256, std::min(1024, target_bn));
     const int num_ntiles = int((N + 31) / 32);
     const int blocks_n = needs_bias
-        ? std::clamp(target_bn, 1, std::min(num_ntiles, 256))
+        ? std::clamp(target_bn, 1, std::min(num_ntiles, max_bn))
         : std::clamp(num_ntiles, 1, 4096);
     at::Tensor partials;
     if (needs_bias) partials = at::empty({blocks_n, 2, C}, fp32_opts);
@@ -623,20 +629,19 @@ std::tuple<at::Tensor, at::Tensor> fused_gelu_nhwc_bwd_bias_cuda(
             ((reinterpret_cast<uintptr_t>(dy_nhwc.const_data_ptr()) & mask) == 0u) &&
             ((reinterpret_cast<uintptr_t>(x_nhwc.const_data_ptr()) & mask) == 0u) &&
             ((reinterpret_cast<uintptr_t>(dx_nhwc.data_ptr()) & mask) == 0u);
+        const auto launch = [&](auto tag) {
+            constexpr int Width = decltype(tag)::value;
+            const dim3 block(32 / Width, Width == 1 ? 8 : 32);
+            gelu_nhwc_bwd_bias_kernel<IoT, Width><<<grid, block, 0, stream>>>(
+                static_cast<const IoT*>(dy_nhwc.const_data_ptr()),
+                static_cast<const IoT*>(x_nhwc.const_data_ptr()),
+                static_cast<IoT*>(dx_nhwc.data_ptr()),
+                needs_bias ? partials.data_ptr<float>() : nullptr, N, C);
+        };
         if (vec4) {
-            const dim3 block(8, 32);
-            gelu_nhwc_bwd_bias_kernel<IoT, true><<<grid, block, 0, stream>>>(
-                static_cast<const IoT*>(dy_nhwc.const_data_ptr()),
-                static_cast<const IoT*>(x_nhwc.const_data_ptr()),
-                static_cast<IoT*>(dx_nhwc.data_ptr()),
-                needs_bias ? partials.data_ptr<float>() : nullptr, N, C);
+            launch(std::integral_constant<int, 4>{});
         } else {
-            const dim3 block(32, 8);
-            gelu_nhwc_bwd_bias_kernel<IoT, false><<<grid, block, 0, stream>>>(
-                static_cast<const IoT*>(dy_nhwc.const_data_ptr()),
-                static_cast<const IoT*>(x_nhwc.const_data_ptr()),
-                static_cast<IoT*>(dx_nhwc.data_ptr()),
-                needs_bias ? partials.data_ptr<float>() : nullptr, N, C);
+            launch(std::integral_constant<int, 1>{});
         }
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -694,7 +699,8 @@ std::tuple<at::Tensor, at::Tensor> fused_gelu_nhwc_to_nchw_bwd_cuda(
     const int ctiles = (C + 31) / 32;
     const int sm = device_sm_count(dy_nchw.get_device());
     const int target_bx = (sm * 8 + B * ctiles - 1) / std::max(B * ctiles, 1);
-    const int blocks_x = needs_bias ? std::clamp(target_bx, 1, std::min(num_ptiles, 64)) : num_ptiles;
+    const int max_bx = std::max(64, std::min(256, target_bx));
+    const int blocks_x = needs_bias ? std::clamp(target_bx, 1, std::min(num_ptiles, max_bx)) : num_ptiles;
     const int slots = B * blocks_x;
     at::Tensor partials;
     if (needs_bias) partials = at::empty({slots, 2, C}, fp32_opts);

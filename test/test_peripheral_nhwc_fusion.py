@@ -2,13 +2,54 @@
 import copy
 import os
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
 
-from numerical_policy import comparison
+from numerical_policy import SEEDED_MIN_SEEDS, comparison, seeded_comparison
 from support import CUDATestCase
+
+
+class PeripheralHardwarePolicy(unittest.TestCase):
+    def test_ampere_nn_workaround_excludes_ada(self):
+        import models.util_converse as util
+
+        dev = torch.device("cuda", 0)
+        for cc, expected in (((8, 0), True), ((8, 6), True), ((8, 9), False),
+                             ((9, 0), False), ((12, 0), False)):
+            with self.subTest(cc=cc), patch.dict(util._AMPERE_NN_CAP_CACHE, {}, clear=True), \
+                 patch.object(torch.cuda, "get_device_capability", return_value=cc) as capability:
+                self.assertIs(util._is_ampere_device(dev), expected)
+                self.assertIs(util._is_ampere_device(dev), expected)
+                capability.assert_called_once_with(0)
+
+    def test_tensor_core_to_fp32_ratios(self):
+        from models.util_converse import _sm_tc_fp32_mult
+
+        for cc, expected in (((7, 5), 8.0), ((8, 0), 16.0), ((8, 6), 2.0), ((8, 9), 4.0),
+                             ((9, 0), 15.0), ((10, 0), 16.0), ((12, 0), 2.0), ((12, 1), 2.0)):
+            with self.subTest(cc=cc):
+                self.assertEqual(_sm_tc_fp32_mult(*cc), expected)
+
+    def test_cublaslt_gelu_bias_epilogue_disabled_on_turing(self):
+        import models.util_converse as util
+
+        dev = torch.device("cuda", 0)
+        for cc, dtype, expected in (
+            ((7, 5), torch.float16, False),
+            ((8, 0), torch.float16, True),
+            ((8, 9), torch.bfloat16, True),
+            ((9, 0), torch.float16, True),
+            ((12, 0), torch.float16, True),
+            ((12, 0), torch.float32, False),
+        ):
+            with self.subTest(cc=cc, dtype=dtype), \
+                 patch.dict(util._SM_CC_CACHE, {}, clear=True), \
+                 patch.object(torch.cuda, "get_device_capability", return_value=cc), \
+                 patch.object(util, "_use_cublaslt", return_value=True):
+                self.assertIs(util._should_fuse_lt_gelu(dtype, dev), expected)
 
 
 class PeripheralNHWCFusionCUDA(CUDATestCase):
@@ -53,7 +94,7 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
     def test_alpha_residual_fused_and_nhwc_dbias(self):
         ops = torch.ops.converse2d
         g = torch.Generator(device="cuda").manual_seed(6201)
-        for B, C, H, W in ((2, 64, 33, 31), (4, 64, 48, 48)):
+        for B, C, H, W in ((2, 64, 33, 31), (4, 64, 48, 48), (1, 32, 96, 96)):
             alpha = torch.randn((1, C, 1, 1), generator=g, device="cuda")
             branch = torch.randn((B, C, H, W), generator=g, device="cuda")
             res = torch.randn((B, C, H, W), generator=g, device="cuda")
@@ -85,10 +126,17 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
             dpb_64 = db64.sum(dim=(0, 2, 3))
             self.assertTrue(comparison(dpb_n, dpb_ref, dpb_64)["passed"])
 
+            up_nhwc = ops._layout_nchw_to_nhwc(up)
+            da_pure, dbr_pure, dpb_pure = ops._alpha_residual_pure_nhwc_backward(
+                up_nhwc, alpha, br_nhwc, True, True, True)
+            self.assert_bytes_equal(dbr_pure, dbr_n, "alpha_res_pure_nhwc d_br")
+            self.assertTrue(comparison(da_pure, da0, da64)["passed"])
+            self.assertTrue(comparison(dpb_pure, dpb_ref, dpb_64)["passed"])
+
     def test_fused_exact_gelu_layout_bridges_and_dbias(self):
         ops = torch.ops.converse2d
         g = torch.Generator(device="cuda").manual_seed(6301)
-        for B, C, H, W in ((2, 64, 33, 31), (4, 128, 32, 32)):
+        for B, C, H, W in ((2, 64, 33, 31), (4, 128, 32, 32), (1, 32, 96, 96)):
             x_nchw = torch.randn((B, C, H, W), generator=g, device="cuda")
             x_nhwc = x_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C)
             dy_nchw = torch.randn((B, C, H, W), generator=g, device="cuda")
@@ -245,18 +293,51 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CONVERSE2D_L2_SLAB_BUDGET", None)
             with patch.object(util, "_device_fp32_ridge_point", return_value=12.53), \
-                 patch.object(util, "_device_l2_bytes", return_value=40 * 1024 * 1024):
+                 patch.object(util, "_device_l2_bytes", return_value=40 * 1024 * 1024), \
+                 patch.object(util, "_device_sm_count", return_value=36):
                 self.assertEqual(util._batch_slab_ranges(16, 64, 96, 96, dev, live_planes=3), ((0, 16),))
 
             # Bandwidth-bound GDDR ridge (> C/3) derives balanced L2-resident slabs.
             with patch.object(util, "_device_fp32_ridge_point", return_value=54.14), \
-                 patch.object(util, "_device_l2_bytes", return_value=32 * 1024 * 1024):
+                 patch.object(util, "_device_l2_bytes", return_value=32 * 1024 * 1024), \
+                 patch.object(util, "_device_sm_count", return_value=36):
                 train_slabs = util._batch_slab_ranges(16, 64, 96, 96, dev, live_planes=3)
                 inf_slabs = util._batch_slab_ranges(16, 64, 96, 96, dev, live_planes=5)
                 odd_slabs = util._batch_slab_ranges(10, 64, 96, 96, dev, live_planes=3)
+                oversized_sample = util._batch_slab_ranges(4, 64, 512, 512, dev, live_planes=3)
                 self.assertEqual(train_slabs, ((0, 4), (4, 8), (8, 12), (12, 16)))
                 self.assertEqual(inf_slabs, tuple((i, i + 2) for i in range(0, 16, 2)))
                 self.assertEqual(odd_slabs, ((0, 4), (4, 7), (7, 10)))
+                self.assertEqual(oversized_sample, ((0, 4),))
+
+    def test_l2_slab_policy_by_hardware_and_dtype(self):
+        import models.util_converse as util
+
+        dev = torch.device("cuda", 0)
+        profiles = (
+            ((7, 5), 40, 4, 25.0, False),
+            ((8, 0), 108, 40, 12.53, False),
+            ((8, 9), 58, 48, 40.0, True),
+            ((9, 0), 132, 60, 14.8, False),
+            ((12, 0), 36, 32, 54.14, True),
+        )
+        for cc, sms, l2_mib, ridge, should_slab in profiles:
+            with self.subTest(cc=cc), patch.dict(os.environ, {}, clear=False), \
+                 patch.object(util, "_device_sm_count", return_value=sms), \
+                 patch.object(util, "_device_l2_bytes", return_value=l2_mib * 1024 * 1024), \
+                 patch.object(util, "_device_fp32_ridge_point", return_value=ridge), \
+                 patch.object(torch.cuda, "get_device_capability", return_value=cc), \
+                 patch.dict(util._SM_CC_CACHE, {}, clear=True):
+                os.environ.pop("CONVERSE2D_L2_SLAB_BUDGET", None)
+                mixed_dtype = torch.float16 if cc == (7, 5) else torch.bfloat16
+                for dtype in (torch.float32, mixed_dtype):
+                    with self.subTest(dtype=dtype):
+                        args = (16, 64, 96, 96, dev)
+                        slabs = util._batch_slab_ranges(*args, branch_dtype=dtype)
+                        self.assertEqual(len(slabs) > 1, should_slab)
+                        with patch.dict(os.environ, {"CONVERSE2D_L2_SLAB_BUDGET": "0.0625"}):
+                            forced = util._batch_slab_ranges(*args, branch_dtype=dtype)
+                        self.assertEqual(forced, tuple((i, i + 1) for i in range(16)))
 
     def test_layernorm_two_stage_reduction_and_backward_into_bitwise(self):
         ops = torch.ops.converse2d
@@ -518,6 +599,95 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
         torch.testing.assert_close(da_o.view(C_odd), (dy_odd * br_odd).sum(0), atol=2e-5, rtol=2e-5)
         torch.testing.assert_close(db_o, dbr_o.sum(0), atol=2e-5, rtol=2e-5)
 
+    def test_pure_nhwc_16bit_aligned_and_vec4_fallback(self):
+        ops = torch.ops.converse2d
+        g = torch.Generator(device="cuda").manual_seed(6953)
+        dtypes = [torch.float16]
+        if torch.cuda.get_device_capability() >= (8, 0):
+            dtypes.append(torch.bfloat16)
+
+        def vec4_aligned(t):
+            storage = t.new_empty(t.numel() + 4)
+            v = storage[4:].view_as(t)
+            v.copy_(t)
+            self.assertEqual(v.data_ptr() % 16, 8)
+            return v
+
+        def exact(actual, reference):
+            self.assertTrue(torch.equal(actual.view(torch.int16), reference.view(torch.int16)))
+
+        with patch.dict(os.environ, {"CONVERSE2D_AMP_MODE": "io"}):
+            for c in (32, 48, 64, 96, 128, 192):
+                w, b, a = (torch.randn(c, generator=g, device="cuda") for _ in range(3))
+                alpha = a.view(1, c, 1, 1)
+                for dt in dtypes:
+                    with self.subTest(channels=c, dtype=dt):
+                        x, branch, dy = (torch.randn(137, c, generator=g, device="cuda").to(dt) for _ in range(3))
+                        x4, branch4, dy4 = (vec4_aligned(t) for t in (x, branch, dy))
+                        z = ops._alpha_residual_pure_nhwc_forward(alpha, branch, x)
+                        z4 = ops._alpha_residual_pure_nhwc_forward(alpha, branch4, x4)
+                        exact(z, z4)
+                        exact(z, (a * branch.float() + x.float()).to(dt))
+                        da, dbranch, dbias = ops._alpha_residual_pure_nhwc_backward(dy, alpha, branch, True, True, True)
+                        da4, dbranch4, dbias4 = ops._alpha_residual_pure_nhwc_backward(dy4, alpha, branch4, True, True, True)
+                        exact(dbranch, dbranch4)
+                        exact(dbranch, (dy.float() * a).to(dt))
+                        self.assert_bytes_equal(da, da4, "alpha gradient reduction order")
+                        self.assert_bytes_equal(dbias, dbias4, "alpha bias gradient reduction order")
+                        torch.testing.assert_close(da.double().view(c), (dy.double() * branch.double()).sum(0), atol=1e-5, rtol=1e-6)
+                        torch.testing.assert_close(dbias.double(), (dy.double() * a.double()).sum(0), atol=1e-5, rtol=1e-6)
+
+                        dx, db = ops._fused_gelu_nhwc_bwd_bias(dy, x, True)
+                        dx4, db4 = ops._fused_gelu_nhwc_bwd_bias(dy4, x4, True)
+                        exact(dx, dx4)
+                        self.assert_bytes_equal(db, db4, "GELU bias gradient reduction order")
+                        xr = x.double().requires_grad_()
+                        gelu = torch.autograd.grad(torch.nn.functional.gelu(xr), xr, dy.double())[0]
+                        torch.testing.assert_close(db.double(), gelu.sum(0), atol=1e-5, rtol=1e-6)
+                        eps = torch.finfo(dt).eps
+                        torch.testing.assert_close(dx.float(), gelu.float(), atol=eps, rtol=eps)
+
+                        y, mean, den = ops._channel_layernorm_pure_nhwc_forward_stats(x, w, b, 1e-5)
+                        y4, _, _ = ops._channel_layernorm_pure_nhwc_forward_stats(x4, w, b, 1e-5)
+                        torch.testing.assert_close(y.float(), y4.float(), atol=eps, rtol=eps)
+                        dx, dw, db = ops._channel_layernorm_pure_nhwc_backward(dy, x, mean, den, w, None, True, True, True)
+                        wr, br = w.double().requires_grad_(), b.double().requires_grad_()
+                        yr = torch.nn.functional.layer_norm(xr, (c,), wr, br, 1e-5)
+                        dxr, dwr, dbr = torch.autograd.grad(yr, (xr, wr, br), dy.double())
+                        torch.testing.assert_close(y.float(), yr.float(), atol=eps, rtol=eps)
+                        torch.testing.assert_close(dx.float(), dxr.float(), atol=eps, rtol=eps)
+                        torch.testing.assert_close(dw.double(), dwr, atol=2e-5, rtol=2e-6)
+                        torch.testing.assert_close(db.double(), dbr, atol=2e-5, rtol=2e-6)
+                        fused_z, fused_y, _, _ = ops._alpha_residual_layernorm_pure_nhwc_forward(
+                            alpha, branch, x, w, b, 1e-5, None, True)
+                        exact(fused_z, z)
+                        expected = torch.nn.functional.layer_norm(z.double(), (c,), w.double(), b.double(), 1e-5)
+                        torch.testing.assert_close(fused_y.float(), expected.float(), atol=eps, rtol=eps)
+
+    def test_pure_nhwc_layernorm_large_backward_fp64_budget(self):
+        ops = torch.ops.converse2d
+        g = torch.Generator(device="cuda").manual_seed(6952)
+        C, eps = 64, 1e-5
+        w, b = (torch.randn(C, generator=g, device="cuda") for _ in range(2))
+        # 32 pixels per CTA at C=64. The large case uses two stages above 42 SMs.
+        for pixels in (64 * 64, 8 * 64 * 64):
+            with self.subTest(pixels=pixels):
+                x, dy = (torch.randn((pixels, C), generator=g, device="cuda") for _ in range(2))
+                _, mean, den = ops._channel_layernorm_pure_nhwc_forward_stats(x, w, b, eps)
+                grads = ops._channel_layernorm_pure_nhwc_backward(
+                    dy, x, mean, den, w, None, True, True, True)
+
+                def reference(dtype):
+                    xi, wi, bi = (t.detach().to(dtype).requires_grad_() for t in (x, w, b))
+                    centered = xi - xi.mean(dim=1, keepdim=True)
+                    norm = centered / (centered.square().mean(dim=1, keepdim=True) + eps).sqrt()
+                    return torch.autograd.grad(norm * wi + bi, (xi, wi, bi), dy.to(dtype))
+
+                fp32, fp64 = reference(torch.float32), reference(torch.float64)
+                for name, result, baseline, expected in zip(("dx", "dw", "db"), grads, fp32, fp64):
+                    report = comparison(result, baseline, expected)
+                    self.assertTrue(report["passed"], (name, report))
+
     def test_pointwise_lt_strict_fp32_mixed_and_cuda_graph(self):
         ops = torch.ops.converse2d
         g = torch.Generator(device="cuda").manual_seed(6961)
@@ -574,6 +744,43 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
         torch.cuda.synchronize()
         self.assert_bytes_equal(yg, y_lin, "pointwise_lt cuda graph replay")
         graph.reset()
+
+    def test_wgrad_helpers_dispatch_and_accumulate_in_fp32(self):
+        import models.util_converse as util
+
+        util._try_import_converse2d_ext()
+        ops = torch.ops.converse2d
+        g = torch.Generator(device="cuda").manual_seed(6962)
+        mixed = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
+        shapes = ((4096, 64, 128), (4 * 96 * 96, 64, 128), (4 * 96 * 96, 128, 64))
+        for dtype, (pixels, c_in, c_out) in product((torch.float32, mixed), shapes):
+            mode = "off" if dtype == torch.float32 else "io"
+            with self.subTest(dtype=dtype, pixels=pixels, c_in=c_in, c_out=c_out), \
+                 patch.dict(os.environ, {"CONVERSE2D_AMP_MODE": mode}):
+                rows, acc_rows = [], []
+                for _ in range(SEEDED_MIN_SEEDS):
+                    x = torch.randn((pixels, c_in), generator=g, device="cuda").to(dtype)
+                    dy = torch.randn((pixels, c_out), generator=g, device="cuda").to(dtype)
+                    with patch.dict(os.environ, {"CONVERSE2D_CUBLASLT": "0"}):
+                        baseline = util._wgrad_mm(dy, x)
+                        baseline_acc = util._acc_wgrad(torch.ones_like(baseline), dy, x)
+                    reference = dy.double().t() @ x.double()
+                    with (
+                        patch.dict(os.environ, {"CONVERSE2D_CUBLASLT": "1"}),
+                        patch.object(ops, "_pointwise_lt_wgrad", wraps=ops._pointwise_lt_wgrad) as wgrad,
+                        patch.object(ops, "_pointwise_lt_wgrad_acc", wraps=ops._pointwise_lt_wgrad_acc) as wgrad_acc,
+                    ):
+                        result = util._wgrad_mm(dy, x)
+                        acc = torch.ones_like(baseline)
+                        self.assertIs(util._acc_wgrad(acc, dy, x), acc)
+                        wgrad.assert_called_once_with(dy, x)
+                        wgrad_acc.assert_called_once_with(dy, x, acc)
+                    rows.append(comparison(result, baseline, reference))
+                    acc_rows.append(comparison(acc, baseline_acc, 1.0 + reference))
+                # Independent, cancelling dot products are sensitive to reduction order.
+                for comparisons in (rows, acc_rows):
+                    report = seeded_comparison(comparisons)
+                    self.assertTrue(report["passed"], report)
 
     def test_multi_block_nhwc_highway_inference_training_and_recompute(self):
         from models.converse_usrnet import MultiConverseBlockAlphaVariant

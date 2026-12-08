@@ -735,20 +735,22 @@ def _aten_channels_first_ln(x, w, b, eps):
 
 _AMPERE_NN_CAP_CACHE = {}
 _L2_CACHE_BYTES_CACHE = {}
+_SM_COUNT_CACHE = {}
 _RIDGE_POINT_CACHE = {}
 
 
 def _is_ampere_device(device):
-    idx = device.index
+    idx = device.index if device.index is not None else torch.cuda.current_device()
     flag = _AMPERE_NN_CAP_CACHE.get(idx)
     if flag is None:
-        flag = (torch.cuda.get_device_capability(idx)[0] == 8)
+        major, minor = torch.cuda.get_device_capability(idx)
+        flag = major == 8 and minor < 9
         _AMPERE_NN_CAP_CACHE[idx] = flag
     return flag
 
 
 def _device_l2_bytes(device):
-    idx = device.index
+    idx = device.index if device.index is not None else torch.cuda.current_device()
     val = _L2_CACHE_BYTES_CACHE.get(idx)
     if val is None:
         val = int(torch.cuda.get_device_properties(idx).L2_cache_size)
@@ -756,8 +758,34 @@ def _device_l2_bytes(device):
     return val
 
 
+def _device_sm_count(device):
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    val = _SM_COUNT_CACHE.get(idx)
+    if val is None:
+        val = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _SM_COUNT_CACHE[idx] = val
+    return val
+
+
+def _device_l2_per_sm(device):
+    return _device_l2_bytes(device) // max(_device_sm_count(device), 1)
+
+
+def _sm_tc_fp32_mult(major, minor):
+    """Dense FP16/BF16 Tensor Core throughput with FP32 accumulation vs FP32."""
+    if (major, minor) == (7, 5):
+        return 8.0
+    if (major, minor) == (8, 0) or 10 <= major < 12:
+        return 16.0
+    if (major, minor) == (9, 0):
+        return 15.0
+    if major == 12 or (major, minor) == (8, 6):
+        return 2.0
+    return 4.0
+
+
 def _device_fp32_ridge_point(device):
-    idx = device.index
+    idx = device.index if device.index is not None else torch.cuda.current_device()
     val = _RIDGE_POINT_CACHE.get(idx)
     if val is None:
         ops = torch.ops.converse2d
@@ -770,10 +798,9 @@ def _batch_slab_ranges(B, C, H, W, device, live_planes=3,
                        branch_dtype=torch.float32, res_dtype=torch.float32):
     """Derive balanced L2-resident batch slabs via Roofline bandwidth gating + hardware L2 size.
 
-    Batch slabbing activates when the GPU's DRAM ridge point exceeds the
-    pointwise 1x1 arithmetic intensity, i.e. GDDR bandwidth-bound GPUs rather
-    than HBM compute-bound GPUs (A100/H100). Override via CONVERSE2D_L2_SLAB_BUDGET
-    (default 0.85; <= 0 disables).
+    A minimum L2 capacity per SM keeps slabs large enough to fill the GPU.
+    The DRAM ridge point must also exceed pointwise 1x1 arithmetic intensity.
+    Override via CONVERSE2D_L2_SLAB_BUDGET (default 0.85; <= 0 disables).
 
     `live_planes` is the number of C-channel planes simultaneously live in L2:
       - Training sub-blocks (Pre/Post/FFN): 3 planes (1 residual + 2C expanded branch).
@@ -782,19 +809,23 @@ def _batch_slab_ranges(B, C, H, W, device, live_planes=3,
     if B <= 1:
         return ((0, B),)
     env_budget = os.environ.get("CONVERSE2D_L2_SLAB_BUDGET")
-    if env_budget is not None and env_budget.strip() != "":
+    explicit_budget = env_budget is not None and env_budget.strip() != ""
+    if explicit_budget:
         budget_frac = float(env_budget)
         if budget_frac <= 0.0:
             return ((0, B),)
     else:
+        # Match the C++ high-L2-per-SM threshold in core/runtime.h.
+        if 0 < _device_l2_per_sm(device) < 512 * 1024:
+            return ((0, B),)
         ridge = _device_fp32_ridge_point(device)
         if branch_dtype == torch.float32:
             # Pointwise 1x1 (C <-> 2C) arithmetic intensity: (2*C*2C) / (3*C*4) = C / 3 FLOP/Byte.
             if ridge > 0.0 and ridge <= (C / 3.0):
                 return ((0, B),)
         else:
-            cap = torch.cuda.get_device_capability(device.index)
-            tc_mult = 16.0 if cap == (8, 0) else 4.0
+            major, minor = divmod(_device_cc_int(device), 10)
+            tc_mult = _sm_tc_fp32_mult(major, minor)
             if ridge > 0.0 and (ridge * tc_mult) <= ((2.0 * C) / 3.0):
                 return ((0, B),)
         budget_frac = 0.85
@@ -810,6 +841,8 @@ def _batch_slab_ranges(B, C, H, W, device, live_planes=3,
     res_b = 4 if res_dtype == torch.float32 else 2
     branch_b = 4 if branch_dtype == torch.float32 else 2
     sample_working_bytes = C * H * W * (res_b + (live_planes - 1) * branch_b)
+    if not explicit_budget and sample_working_bytes > budget_frac * l2_bytes:
+        return ((0, B),)
     max_slab = max(1, int((budget_frac * l2_bytes) // sample_working_bytes))
     if B <= max_slab:
         return ((0, B),)
@@ -839,7 +872,7 @@ def _want_lt_nn(x, w2):
 
 
 def _use_nn_weight_transpose(x):
-    # On sm_8x (Ampere) with large M (>= 16384), cuBLAS's TN heuristic for tall-skinny
+    # On Ampere with large M (>= 16384), cuBLAS's TN heuristic for tall-skinny
     # FP32 F.linear selects ampere_sgemm_32x128_tn (~3.1x slower than NN dgrad).
     # For FP16/BF16 Tensor Cores, TN (F.linear) is the native unit-K-stride MMA layout.
     return x.dtype == torch.float32 and x.shape[0] >= 16384 and _is_ampere_device(x.device)
@@ -911,7 +944,7 @@ def _nhwc_linear(x, w2, bias, wt=None, fuse_gelu=False):
         if _use_nn_weight_transpose(x) or _want_lt_nn(x, w2):
             return ops._pointwise_lt_mm(x, w2.t().contiguous(), bias, fuse_gelu)
         return ops._pointwise_lt_linear(x, w2, bias, fuse_gelu)
-    # On sm_8x (Ampere), torch.addmm(bias, x, wt) with beta=1 triggers ampere_sgemm_64x64_nn
+    # On Ampere, torch.addmm(bias, x, wt) with beta=1 triggers ampere_sgemm_64x64_nn
     # (~3.1x slower on [M, 128] @ [128, 64]) whereas beta=0 torch.mm selects ampere_sgemm_32x128_nn.
     if wt is not None:
         out = torch.mm(x, wt)
@@ -940,7 +973,18 @@ def _acc_param(acc, val):
     return acc
 
 
+def _can_use_lt_wgrad(dy, x):
+    return (dy.is_cuda and x.device == dy.device and dy.dtype == x.dtype
+            and dy.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and dy.is_contiguous() and x.is_contiguous()
+            and not (dy.is_neg() or x.is_neg())
+            and _use_cublaslt())
+
+
 def _wgrad_mm(dy_nhwc, x_nhwc):
+    ops = torch.ops.converse2d
+    if _can_use_lt_wgrad(dy_nhwc, x_nhwc) and hasattr(ops, "_pointwise_lt_wgrad"):
+        return ops._pointwise_lt_wgrad(dy_nhwc, x_nhwc)
     if dy_nhwc.dtype == torch.float32:
         return torch.matmul(dy_nhwc.t(), x_nhwc)
     return torch.mm(dy_nhwc.t(), x_nhwc, out_dtype=torch.float32)
@@ -949,6 +993,12 @@ def _wgrad_mm(dy_nhwc, x_nhwc):
 def _acc_wgrad(acc, dy_nhwc, x_nhwc):
     if acc is None:
         return _wgrad_mm(dy_nhwc, x_nhwc)
+    ops = torch.ops.converse2d
+    if (acc.device == dy_nhwc.device and acc.dtype == torch.float32
+            and acc.is_contiguous() and not acc.is_neg()
+            and _can_use_lt_wgrad(dy_nhwc, x_nhwc) and hasattr(ops, "_pointwise_lt_wgrad_acc")):
+        ops._pointwise_lt_wgrad_acc(dy_nhwc, x_nhwc, acc)
+        return acc
     if dy_nhwc.dtype == torch.float32:
         acc.addmm_(dy_nhwc.t(), x_nhwc)
         return acc
@@ -2010,11 +2060,18 @@ def _multi_nhwc_highway_eligible(x, blocks, mode=None):
     return True
 
 
+def _should_fuse_lt_gelu(branch_dtype, device):
+    # Turing (sm_75) lacks a native Tensor Core GELU_BIAS epilogue in cuBLASLt
+    # (2.2-3.4x slower than separate GEMM + F.gelu on T4).
+    return (branch_dtype in (torch.float16, torch.bfloat16)
+            and _device_cc_int(device) >= 80 and _use_cublaslt())
+
+
 def _multi_block_nhwc_inference(x, blocks, mode):
     B, C, H, W = x.shape
     ops = torch.ops.converse2d
     branch_dtype = _resolve_block_branch_dtype(x, mode=mode)
-    fuse_ffn_gelu = (branch_dtype in (torch.float16, torch.bfloat16)) and _use_cublaslt()
+    fuse_ffn_gelu = _should_fuse_lt_gelu(branch_dtype, x.device)
     can_slab_conv = all(
         isinstance(blk.conv1[3], Converse2D) and blk.conv1[3].weight.shape[0] == 1
         for blk in blocks

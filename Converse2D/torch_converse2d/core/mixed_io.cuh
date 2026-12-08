@@ -7,6 +7,8 @@
 
 namespace converse2d {
 
+struct Float8 { float4 lo, hi; };
+
 template <typename IoT>
 struct IoTraits;
 
@@ -30,6 +32,13 @@ struct IoTraits<float> {
     __device__ __forceinline__ static void store4(float *p, size_t idx4, float4 v) {
         reinterpret_cast<float4 *>(p)[idx4] = v;
     }
+    __device__ __forceinline__ static Float8 load8(const float *p, size_t idx8) {
+        return {load4(p, 2 * idx8), load4(p, 2 * idx8 + 1)};
+    }
+    __device__ __forceinline__ static void store8(float *p, size_t idx8, Float8 v) {
+        store4(p, 2 * idx8, v.lo);
+        store4(p, 2 * idx8 + 1, v.hi);
+    }
 };
 
 template <>
@@ -38,6 +47,7 @@ struct IoTraits<__half> {
         __half2 lo, hi;
     };
     static constexpr uintptr_t vec4_align = 8u;
+    static constexpr uintptr_t vec8_align = 16u;
     __device__ __forceinline__ static float to_float(__half v) {
         return __half2float(v);
     }
@@ -65,6 +75,26 @@ struct IoTraits<__half> {
         pk.hi = __float22half2_rn(make_float2(v.z, v.w));
         reinterpret_cast<Pack4 *>(p)[idx4] = pk;
     }
+    __device__ __forceinline__ static float2 unpack(unsigned bits) {
+        const __half2_raw raw{static_cast<unsigned short>(bits),
+                       static_cast<unsigned short>(bits >> 16)};
+        return __half22float2(__half2(raw));
+    }
+    __device__ __forceinline__ static unsigned pack(float x, float y) {
+        const __half2_raw raw = __float22half2_rn(make_float2(x, y));
+        return static_cast<unsigned>(raw.x) | (static_cast<unsigned>(raw.y) << 16);
+    }
+    __device__ __forceinline__ static Float8 load8(const __half *p, size_t idx8) {
+        const uint4 bits = reinterpret_cast<const uint4 *>(p)[idx8];
+        const float2 a = unpack(bits.x), b = unpack(bits.y);
+        const float2 c = unpack(bits.z), d = unpack(bits.w);
+        return {make_float4(a.x, a.y, b.x, b.y), make_float4(c.x, c.y, d.x, d.y)};
+    }
+    __device__ __forceinline__ static void store8(__half *p, size_t idx8, Float8 v) {
+        reinterpret_cast<uint4 *>(p)[idx8] = make_uint4(
+            pack(v.lo.x, v.lo.y), pack(v.lo.z, v.lo.w),
+            pack(v.hi.x, v.hi.y), pack(v.hi.z, v.hi.w));
+    }
 };
 
 template <>
@@ -73,6 +103,7 @@ struct IoTraits<__nv_bfloat16> {
         __nv_bfloat162 lo, hi;
     };
     static constexpr uintptr_t vec4_align = 8u;
+    static constexpr uintptr_t vec8_align = 16u;
     __device__ __forceinline__ static float to_float(__nv_bfloat16 v) {
         return __bfloat162float(v);
     }
@@ -110,7 +141,65 @@ struct IoTraits<__nv_bfloat16> {
         reinterpret_cast<Pack4 *>(p)[idx4] = pk;
 #endif
     }
+    __device__ __forceinline__ static float2 unpack(unsigned bits) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+        const __nv_bfloat162_raw raw{static_cast<unsigned short>(bits),
+                       static_cast<unsigned short>(bits >> 16)};
+        return __bfloat1622float2(__nv_bfloat162(raw));
+#else
+        return {};
+#endif
+    }
+    __device__ __forceinline__ static unsigned pack(float x, float y) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+        const __nv_bfloat162_raw raw = __float22bfloat162_rn(make_float2(x, y));
+        return static_cast<unsigned>(raw.x) | (static_cast<unsigned>(raw.y) << 16);
+#else
+        return 0;
+#endif
+    }
+    __device__ __forceinline__ static Float8 load8(const __nv_bfloat16 *p, size_t idx8) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+        const uint4 bits = reinterpret_cast<const uint4 *>(p)[idx8];
+        const float2 a = unpack(bits.x), b = unpack(bits.y);
+        const float2 c = unpack(bits.z), d = unpack(bits.w);
+        return {make_float4(a.x, a.y, b.x, b.y), make_float4(c.x, c.y, d.x, d.y)};
+#else
+        return {};
+#endif
+    }
+    __device__ __forceinline__ static void store8(__nv_bfloat16 *p, size_t idx8, Float8 v) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+        reinterpret_cast<uint4 *>(p)[idx8] = make_uint4(
+            pack(v.lo.x, v.lo.y), pack(v.lo.z, v.lo.w),
+            pack(v.hi.x, v.hi.y), pack(v.hi.z, v.hi.w));
+#endif
+    }
 };
+
+template <int Width, typename T>
+__device__ __forceinline__ void load_io_vectors(const T *p, size_t idx4,
+                                               float4 (&values)[Width / 4]) {
+    if constexpr (Width == 8) {
+        const Float8 pair = IoTraits<T>::load8(p, idx4 / 2);
+        values[0] = pair.lo;
+        values[1] = pair.hi;
+    } else {
+        static_assert(Width == 4);
+        values[0] = IoTraits<T>::load4(p, idx4);
+    }
+}
+
+template <int Width, typename T>
+__device__ __forceinline__ void store_io_vectors(T *p, size_t idx4,
+                                                const float4 (&values)[Width / 4]) {
+    if constexpr (Width == 8)
+        IoTraits<T>::store8(p, idx4 / 2, {values[0], values[1]});
+    else {
+        static_assert(Width == 4);
+        IoTraits<T>::store4(p, idx4, values[0]);
+    }
+}
 
 __device__ __forceinline__ int map_pad_coord_io(int s, int n0, int pad_mode) {
     if (s >= 0 && s < n0)

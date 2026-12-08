@@ -604,6 +604,33 @@ void dispatch_channels(int64_t channels, const Launch& launch) {
     }
 }
 
+template<int Channels>
+void launch_layernorm_param_reduction(
+    const at::Tensor& partials, at::Tensor& grad_weight, at::Tensor& grad_bias,
+    int blocks, int sm, cudaStream_t stream) {
+    constexpr int BX = (Channels % 32 == 0) ? 32 : 16;
+    constexpr int BY = 256 / BX;
+    const dim3 rblock(BX, BY);
+    const dim3 rgrid(unsigned(Channels / BX), 2);
+    float* dw = grad_weight.defined() ? grad_weight.data_ptr<float>() : nullptr;
+    float* db = grad_bias.defined() ? grad_bias.data_ptr<float>() : nullptr;
+    if (blocks > 256) {
+        const int base_blocks = (Channels / BX) * 2;
+        const int target_chunks = (sm * 4 + base_blocks - 1) / base_blocks;
+        const int chunks = std::clamp(target_chunks, 2, std::min((blocks + 63) / 64, 64));
+        auto stage2 = at::empty({chunks, 2, 2, Channels}, partials.options());
+        const dim3 s1grid(rgrid.x, rgrid.y, unsigned(chunks));
+        layernorm_reduce_stage1<Channels><<<s1grid, rblock, 0, stream>>>(
+            partials.const_data_ptr<float>(), stage2.data_ptr<float>(), blocks, chunks,
+            dw != nullptr, db != nullptr);
+        layernorm_reduce_stage2<Channels><<<rgrid, rblock, 0, stream>>>(
+            stage2.const_data_ptr<float>(), dw, db, chunks);
+    } else {
+        layernorm_reduce_params<Channels><<<rgrid, rblock, 0, stream>>>(
+            partials.const_data_ptr<float>(), dw, db, blocks);
+    }
+}
+
 template<class Fn>
 void dispatch_ln_channels_and_io(int64_t channels, at::ScalarType io_st, at::ScalarType other_st, Fn&& fn) {
     dispatch_channels(channels, [&](auto c_tag) {
@@ -752,8 +779,8 @@ __device__ __forceinline__ float sub_warp_sum(float v, int tid) {
     return v;
 }
 
-template<int Channels, typename InT, typename OutT>
-__global__ void __launch_bounds__(256) pure_nhwc_layernorm_fwd_kernel(
+template<int Channels, typename InT, typename OutT, bool Vec8>
+__global__ void __launch_bounds__(256, 4) pure_nhwc_layernorm_fwd_kernel(
     const InT* __restrict__ input, const float* __restrict__ weight,
     const float* __restrict__ bias, OutT* __restrict__ output,
     float* __restrict__ mean_out, float* __restrict__ den_out,
@@ -766,12 +793,12 @@ __global__ void __launch_bounds__(256) pure_nhwc_layernorm_fwd_kernel(
     constexpr int TP = pure_nhwc_tp<Channels>();
     constexpr int C4 = Channels / 4;
     constexpr int V4 = C4 / TP;
+    static_assert(!Vec8 || V4 == 2);
     constexpr int PIX_PER_BLK = 256 / TP;
     constexpr float inv_c = 1.f / float(Channels);
 
     __shared__ float sw[Channels];
     __shared__ float sb[Channels];
-    __shared__ float s_extra[V4 > 2 ? 4 : 1][256];
     const int tid = int(threadIdx.x);
     for (int c = tid; c < Channels; c += 256) {
         sw[c] = weight[c];
@@ -784,48 +811,27 @@ __global__ void __launch_bounds__(256) pure_nhwc_layernorm_fwd_kernel(
     const int pixel = int(blockIdx.x) * PIX_PER_BLK + p_in_blk;
     if (pixel >= pixels) return;
 
-    constexpr int REG_V4 = (V4 > 2) ? 2 : V4;
-    float4 vals[REG_V4];
+    const size_t base4 = size_t(pixel) * C4;
+    float4 vals[V4];
+    if constexpr (Vec8)
+        converse2d::load_io_vectors<8>(input, base4 + 2 * sub_lane, vals);
     float sum = 0.f;
-    {
-        const size_t base4 = size_t(pixel) * C4;
-        #pragma unroll
-        for (int i = 0; i < REG_V4; ++i) {
-            const float4 v = InTr::load4(input, base4 + (sub_lane + i * TP));
-            vals[i] = v;
-            sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(v.x, v.y), __fadd_rn(v.z, v.w)));
-        }
-        if constexpr (V4 > 2) {
-            const float4 v = InTr::load4(input, base4 + (sub_lane + 2 * TP));
-            s_extra[0][tid] = v.x;
-            s_extra[1][tid] = v.y;
-            s_extra[2][tid] = v.z;
-            s_extra[3][tid] = v.w;
-            sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(v.x, v.y), __fadd_rn(v.z, v.w)));
-        }
+    #pragma unroll
+    for (int i = 0; i < V4; ++i) {
+        const float4 v = Vec8 ? vals[i] : InTr::load4(input, base4 + sub_lane + i * TP);
+        vals[i] = v;
+        sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(v.x, v.y), __fadd_rn(v.z, v.w)));
     }
     const float mean = __fmul_rn(sub_warp_sum<TP>(sum, tid), inv_c);
 
     float vsum = 0.f;
     #pragma unroll
-    for (int i = 0; i < REG_V4; ++i) {
+    for (int i = 0; i < V4; ++i) {
         const float d0 = __fsub_rn(vals[i].x, mean);
         const float d1 = __fsub_rn(vals[i].y, mean);
         const float d2 = __fsub_rn(vals[i].z, mean);
         const float d3 = __fsub_rn(vals[i].w, mean);
         vals[i] = make_float4(d0, d1, d2, d3);
-        vsum = __fadd_rn(vsum, __fadd_rn(__fadd_rn(__fmul_rn(d0, d0), __fmul_rn(d1, d1)),
-                                         __fadd_rn(__fmul_rn(d2, d2), __fmul_rn(d3, d3))));
-    }
-    if constexpr (V4 > 2) {
-        const float d0 = __fsub_rn(s_extra[0][tid], mean);
-        const float d1 = __fsub_rn(s_extra[1][tid], mean);
-        const float d2 = __fsub_rn(s_extra[2][tid], mean);
-        const float d3 = __fsub_rn(s_extra[3][tid], mean);
-        s_extra[0][tid] = d0;
-        s_extra[1][tid] = d1;
-        s_extra[2][tid] = d2;
-        s_extra[3][tid] = d3;
         vsum = __fadd_rn(vsum, __fadd_rn(__fadd_rn(__fmul_rn(d0, d0), __fmul_rn(d1, d1)),
                                          __fadd_rn(__fmul_rn(d2, d2), __fmul_rn(d3, d3))));
     }
@@ -836,31 +842,24 @@ __global__ void __launch_bounds__(256) pure_nhwc_layernorm_fwd_kernel(
         den_out[pixel] = den;
     }
 
-    const size_t base4 = size_t(pixel) * C4;
+    float4 ov8[V4];
     #pragma unroll
-    for (int i = 0; i < REG_V4; ++i) {
-        const int idx4 = sub_lane + i * TP;
+    for (int i = 0; i < V4; ++i) {
+        const int idx4 = Vec8 ? 2 * sub_lane + i : sub_lane + i * TP;
         const int c0 = idx4 * 4;
         const float4 ov = make_float4(
             __fadd_rn(__fmul_rn(sw[c0 + 0], __fmul_rn(vals[i].x, inv_den)), sb[c0 + 0]),
             __fadd_rn(__fmul_rn(sw[c0 + 1], __fmul_rn(vals[i].y, inv_den)), sb[c0 + 1]),
             __fadd_rn(__fmul_rn(sw[c0 + 2], __fmul_rn(vals[i].z, inv_den)), sb[c0 + 2]),
             __fadd_rn(__fmul_rn(sw[c0 + 3], __fmul_rn(vals[i].w, inv_den)), sb[c0 + 3]));
-        OutTr::store4(output, base4 + idx4, ov);
+        if constexpr (Vec8) ov8[i] = ov;
+        else OutTr::store4(output, base4 + idx4, ov);
     }
-    if constexpr (V4 > 2) {
-        const int idx4 = sub_lane + 2 * TP;
-        const int c0 = idx4 * 4;
-        const float4 ov = make_float4(
-            __fadd_rn(__fmul_rn(sw[c0 + 0], __fmul_rn(s_extra[0][tid], inv_den)), sb[c0 + 0]),
-            __fadd_rn(__fmul_rn(sw[c0 + 1], __fmul_rn(s_extra[1][tid], inv_den)), sb[c0 + 1]),
-            __fadd_rn(__fmul_rn(sw[c0 + 2], __fmul_rn(s_extra[2][tid], inv_den)), sb[c0 + 2]),
-            __fadd_rn(__fmul_rn(sw[c0 + 3], __fmul_rn(s_extra[3][tid], inv_den)), sb[c0 + 3]));
-        OutTr::store4(output, base4 + idx4, ov);
-    }
+    if constexpr (Vec8)
+        converse2d::store_io_vectors<8>(output, base4 + 2 * sub_lane, ov8);
 }
 
-template<int Channels, typename BranchT, typename ResT>
+template<int Channels, typename BranchT, typename ResT, bool Vec8>
 __global__ void __launch_bounds__(256) pure_nhwc_alpha_res_layernorm_fwd_kernel(
     const float* __restrict__ alpha, const BranchT* __restrict__ branch,
     const ResT* __restrict__ residual, const float* __restrict__ ln_w,
@@ -875,6 +874,7 @@ __global__ void __launch_bounds__(256) pure_nhwc_alpha_res_layernorm_fwd_kernel(
     constexpr int TP = pure_nhwc_tp<Channels>();
     constexpr int C4 = Channels / 4;
     constexpr int V4 = C4 / TP;
+    static_assert(!Vec8 || V4 == 2);
     constexpr int PIX_PER_BLK = 256 / TP;
     constexpr float inv_c = 1.f / float(Channels);
 
@@ -897,18 +897,25 @@ __global__ void __launch_bounds__(256) pure_nhwc_alpha_res_layernorm_fwd_kernel(
 
     const size_t base4 = size_t(pixel) * C4;
     float vals[V4 * 4];
+    float4 bv8[V4], rv8[V4], xv8[V4];
+    if constexpr (Vec8) {
+        converse2d::load_io_vectors<8>(branch, base4 + 2 * sub_lane, bv8);
+        converse2d::load_io_vectors<8>(residual, base4 + 2 * sub_lane, rv8);
+    }
     float sum = 0.f;
     #pragma unroll
     for (int i = 0; i < V4; ++i) {
-        const int idx4 = sub_lane + i * TP;
+        const int idx4 = Vec8 ? 2 * sub_lane + i : sub_lane + i * TP;
         const int c0 = idx4 * 4;
-        const float4 bv = BTr::load4(branch, base4 + idx4);
-        const float4 rv = RTr::load4(residual, base4 + idx4);
+        const float4 bv = Vec8 ? bv8[i] : BTr::load4(branch, base4 + idx4);
+        const float4 rv = Vec8 ? rv8[i] : RTr::load4(residual, base4 + idx4);
         const float y0 = __fadd_rn(__fmul_rn(sa[c0 + 0], bv.x), rv.x);
         const float y1 = __fadd_rn(__fmul_rn(sa[c0 + 1], bv.y), rv.y);
         const float y2 = __fadd_rn(__fmul_rn(sa[c0 + 2], bv.z), rv.z);
         const float y3 = __fadd_rn(__fmul_rn(sa[c0 + 3], bv.w), rv.w);
-        RTr::store4(x_out, base4 + idx4, make_float4(y0, y1, y2, y3));
+        const float4 xv = make_float4(y0, y1, y2, y3);
+        if constexpr (Vec8) xv8[i] = xv;
+        else RTr::store4(x_out, base4 + idx4, xv);
         if constexpr (!std::is_same_v<ResT, float>) {
             vals[i * 4 + 0] = RTr::to_float(RTr::from_float(y0));
             vals[i * 4 + 1] = RTr::to_float(RTr::from_float(y1));
@@ -923,6 +930,8 @@ __global__ void __launch_bounds__(256) pure_nhwc_alpha_res_layernorm_fwd_kernel(
         sum = __fadd_rn(sum, __fadd_rn(__fadd_rn(vals[i * 4 + 0], vals[i * 4 + 1]),
                                        __fadd_rn(vals[i * 4 + 2], vals[i * 4 + 3])));
     }
+    if constexpr (Vec8)
+        converse2d::store_io_vectors<8>(x_out, base4 + 2 * sub_lane, xv8);
     #pragma unroll
     for (int off = TP / 2; off > 0; off >>= 1) {
         sum = __fadd_rn(sum, __shfl_xor_sync(sub_mask, sum, off, TP));
@@ -947,20 +956,24 @@ __global__ void __launch_bounds__(256) pure_nhwc_alpha_res_layernorm_fwd_kernel(
         den_out[pixel] = den;
     }
 
+    float4 ov8[V4];
     #pragma unroll
     for (int i = 0; i < V4; ++i) {
-        const int idx4 = sub_lane + i * TP;
+        const int idx4 = Vec8 ? 2 * sub_lane + i : sub_lane + i * TP;
         const int c0 = idx4 * 4;
         const float4 ov = make_float4(
             __fadd_rn(__fmul_rn(sw[c0 + 0], __fmul_rn(vals[i * 4 + 0], inv_den)), sb[c0 + 0]),
             __fadd_rn(__fmul_rn(sw[c0 + 1], __fmul_rn(vals[i * 4 + 1], inv_den)), sb[c0 + 1]),
             __fadd_rn(__fmul_rn(sw[c0 + 2], __fmul_rn(vals[i * 4 + 2], inv_den)), sb[c0 + 2]),
             __fadd_rn(__fmul_rn(sw[c0 + 3], __fmul_rn(vals[i * 4 + 3], inv_den)), sb[c0 + 3]));
-        BTr::store4(ln_out, base4 + idx4, ov);
+        if constexpr (Vec8) ov8[i] = ov;
+        else BTr::store4(ln_out, base4 + idx4, ov);
     }
+    if constexpr (Vec8)
+        converse2d::store_io_vectors<8>(ln_out, base4 + 2 * sub_lane, ov8);
 }
 
-template<int Channels, typename IoT, typename GradT>
+template<int Channels, typename IoT, typename GradT, bool Vec8>
 __global__ void __launch_bounds__(256, 2) pure_nhwc_layernorm_bwd_kernel(
     const GradT* __restrict__ grad, const IoT* __restrict__ input,
     const float* __restrict__ mean, const float* __restrict__ den,
@@ -975,6 +988,7 @@ __global__ void __launch_bounds__(256, 2) pure_nhwc_layernorm_bwd_kernel(
     constexpr int TP = pure_nhwc_tp<Channels>();
     constexpr int C4 = Channels / 4;
     constexpr int V4 = C4 / TP;
+    static_assert(!Vec8 || V4 == 2);
     constexpr int PIX_PER_BLK = 256 / TP;
     constexpr float inv_c = 1.f / float(Channels);
 
@@ -1001,15 +1015,20 @@ __global__ void __launch_bounds__(256, 2) pure_nhwc_layernorm_bwd_kernel(
         const size_t base4 = size_t(pixel) * C4;
         const float m = mean[pixel];
         const float inv_d = __fdiv_rn(1.f, den[pixel]);
+        float4 xv8[V4], gv8[V4];
+        if constexpr (Vec8) {
+            converse2d::load_io_vectors<8>(input, base4 + 2 * sub_lane, xv8);
+            converse2d::load_io_vectors<8>(grad, base4 + 2 * sub_lane, gv8);
+        }
         float xhat[V4 * 4];
         float gw[V4 * 4];
         float sg_hi = 0.f, sg_lo = 0.f, sgx_hi = 0.f, sgx_lo = 0.f;
         #pragma unroll
         for (int i = 0; i < V4; ++i) {
-            const int idx4 = sub_lane + i * TP;
+            const int idx4 = Vec8 ? 2 * sub_lane + i : sub_lane + i * TP;
             const int c0 = idx4 * 4;
-            const float4 xv = IoTr::load4(input, base4 + idx4);
-            const float4 gv = GTr::load4(grad, base4 + idx4);
+            const float4 xv = Vec8 ? xv8[i] : IoTr::load4(input, base4 + idx4);
+            const float4 gv = Vec8 ? gv8[i] : GTr::load4(grad, base4 + idx4);
             const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
             const float gs[4] = {gv.x, gv.y, gv.z, gv.w};
             #pragma unroll
@@ -1040,29 +1059,38 @@ __global__ void __launch_bounds__(256, 2) pure_nhwc_layernorm_bwd_kernel(
             }
             const float a = __fmul_rn(__fadd_rn(sg_hi, sg_lo), inv_c);
             const float b = __fmul_rn(__fadd_rn(sgx_hi, sgx_lo), inv_c);
+            float4 rv8[V4], dx8[V4];
+            if constexpr (Vec8) {
+                if (res_grad)
+                    converse2d::load_io_vectors<8>(res_grad, base4 + 2 * sub_lane, rv8);
+            }
             #pragma unroll
             for (int i = 0; i < V4; ++i) {
-                const int idx4 = sub_lane + i * TP;
+                const int idx4 = Vec8 ? 2 * sub_lane + i : sub_lane + i * TP;
                 float dx0 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 0], a), __fmul_rn(xhat[i * 4 + 0], b)), inv_d);
                 float dx1 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 1], a), __fmul_rn(xhat[i * 4 + 1], b)), inv_d);
                 float dx2 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 2], a), __fmul_rn(xhat[i * 4 + 2], b)), inv_d);
                 float dx3 = __fmul_rn(__fsub_rn(__fsub_rn(gw[i * 4 + 3], a), __fmul_rn(xhat[i * 4 + 3], b)), inv_d);
                 if (res_grad) {
-                    const float4 rv = IoTr::load4(res_grad, base4 + idx4);
+                    const float4 rv = Vec8 ? rv8[i] : IoTr::load4(res_grad, base4 + idx4);
                     dx0 = __fadd_rn(dx0, rv.x);
                     dx1 = __fadd_rn(dx1, rv.y);
                     dx2 = __fadd_rn(dx2, rv.z);
                     dx3 = __fadd_rn(dx3, rv.w);
                 }
-                IoTr::store4(grad_input, base4 + idx4, make_float4(dx0, dx1, dx2, dx3));
+                const float4 dx = make_float4(dx0, dx1, dx2, dx3);
+                if constexpr (Vec8) dx8[i] = dx;
+                else IoTr::store4(grad_input, base4 + idx4, dx);
             }
+            if constexpr (Vec8)
+                converse2d::store_io_vectors<8>(grad_input, base4 + 2 * sub_lane, dx8);
         }
     }
 
     if (needs_params) {
         #pragma unroll
         for (int i = 0; i < V4; ++i) {
-            const int c0 = (sub_lane + i * TP) * 4;
+            const int c0 = ((Vec8 ? 2 * sub_lane + i : sub_lane + i * TP)) * 4;
             s_red[p_in_blk][c0 + 0] = pw[i * 4 + 0];
             s_red[p_in_blk][c0 + 1] = pw[i * 4 + 1];
             s_red[p_in_blk][c0 + 2] = pw[i * 4 + 2];
@@ -1079,7 +1107,7 @@ __global__ void __launch_bounds__(256, 2) pure_nhwc_layernorm_bwd_kernel(
         __syncthreads();
         #pragma unroll
         for (int i = 0; i < V4; ++i) {
-            const int c0 = (sub_lane + i * TP) * 4;
+            const int c0 = ((Vec8 ? 2 * sub_lane + i : sub_lane + i * TP)) * 4;
             s_red[p_in_blk][c0 + 0] = pb[i * 4 + 0];
             s_red[p_in_blk][c0 + 1] = pb[i * 4 + 1];
             s_red[p_in_blk][c0 + 2] = pb[i * 4 + 2];
@@ -1229,37 +1257,11 @@ std::tuple<at::Tensor,at::Tensor,at::Tensor> channel_layernorm_backward_cuda(
     if(needs_params) {
         if(needs_weight)grad_weight=at::empty({channels},fp32_opts);
         if(needs_bias)grad_bias=at::empty({channels},fp32_opts);
-        const auto reduce=[&](auto tag) {
+        const int sm = blocks > 256 ? device_sm_count(device) : 0;
+        dispatch_channels(channels, [&](auto tag) {
             constexpr int C=decltype(tag)::value;
-            constexpr int BX=(C%32==0) ? 32 : 16;
-            constexpr int BY=256/BX;
-            const dim3 rblock(BX,BY);
-            if(blocks>256) {
-                const int sm=device_sm_count(device);
-                const int base_blocks=(C/BX)*2;
-                const int target_chunks=(sm*4+base_blocks-1)/base_blocks;
-                const int chunks=std::clamp(target_chunks,2,std::min((blocks+63)/64,64));
-                auto stage2=at::empty({chunks,2,2,C},fp32_opts);
-                const dim3 s1grid(unsigned(C/BX),2,unsigned(chunks));
-                layernorm_reduce_stage1<C><<<s1grid,rblock,0,stream>>>(
-                    partials.const_data_ptr<float>(),stage2.data_ptr<float>(),
-                    blocks,chunks,needs_weight,needs_bias);
-                const dim3 s2grid(unsigned(C/BX),2);
-                layernorm_reduce_stage2<C><<<s2grid,rblock,0,stream>>>(
-                    stage2.const_data_ptr<float>(),
-                    needs_weight ? grad_weight.data_ptr<float>() : nullptr,
-                    needs_bias ? grad_bias.data_ptr<float>() : nullptr,
-                    chunks);
-            } else {
-                const dim3 rgrid(unsigned(C/BX),2);
-                layernorm_reduce_params<C><<<rgrid,rblock,0,stream>>>(
-                    partials.const_data_ptr<float>(),
-                    needs_weight ? grad_weight.data_ptr<float>() : nullptr,
-                    needs_bias ? grad_bias.data_ptr<float>() : nullptr,
-                    blocks);
-            }
-        };
-        dispatch_channels(channels,reduce);
+            launch_layernorm_param_reduction<C>(partials, grad_weight, grad_bias, blocks, sm, stream);
+        });
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {grad_input,grad_weight,grad_bias};
@@ -1338,7 +1340,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_forwa
         using OutT = std::remove_pointer_t<decltype(out_tag)>;
         constexpr int PIX_PER_BLK = 256 / pure_nhwc_tp<CH>();
         const int blocks = int((pixels + PIX_PER_BLK - 1) / PIX_PER_BLK);
-        pure_nhwc_layernorm_fwd_kernel<CH, InT, OutT><<<blocks, 256, 0, stream>>>(
+        auto kernel = pure_nhwc_layernorm_fwd_kernel<CH, InT, OutT, false>;
+        if constexpr (CH == 8 * pure_nhwc_tp<CH>() && (sizeof(InT) == 2 || sizeof(OutT) == 2)) {
+            if (((reinterpret_cast<uintptr_t>(x_nhwc.const_data_ptr())) & 15u) == 0u)
+                kernel = pure_nhwc_layernorm_fwd_kernel<CH, InT, OutT, true>;
+        }
+        kernel<<<blocks, 256, 0, stream>>>(
             static_cast<const InT*>(x_nhwc.const_data_ptr()),
             weight.const_data_ptr<float>(), bias.const_data_ptr<float>(),
             static_cast<OutT*>(out.data_ptr()),
@@ -1371,6 +1378,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_backw
     const void* res_raw = (residual_grad_nhwc && residual_grad_nhwc->defined())
         ? residual_grad_nhwc->const_data_ptr() : nullptr;
 
+    const int sm = needs_params ? device_sm_count(x_nhwc.get_device()) : 0;
+    const int max_param_blocks = std::max(256, sm * 6);
     at::Tensor partials;
     int launched_blocks = 0;
     dispatch_ln_channels_and_io(C, x_nhwc.scalar_type(), grad_nhwc.scalar_type(), [&](auto c_tag, auto* io_tag, auto* g_tag) {
@@ -1379,9 +1388,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_backw
         using GradT = std::remove_pointer_t<decltype(g_tag)>;
         constexpr int PIX_PER_BLK = 256 / pure_nhwc_tp<CH>();
         const int full_blocks = int((pixels + PIX_PER_BLK - 1) / PIX_PER_BLK);
-        launched_blocks = needs_params ? std::min(full_blocks, 256) : full_blocks;
+        launched_blocks = needs_params ? std::min(full_blocks, max_param_blocks) : full_blocks;
         if (needs_params) partials = at::empty({launched_blocks, 2, C}, fp32_opts);
-        pure_nhwc_layernorm_bwd_kernel<CH, IoT, GradT><<<launched_blocks, 256, 0, stream>>>(
+        auto kernel = pure_nhwc_layernorm_bwd_kernel<CH, IoT, GradT, false>;
+        if constexpr (CH == 8 * pure_nhwc_tp<CH>() && (sizeof(IoT) == 2 || sizeof(GradT) == 2)) {
+            if (((reinterpret_cast<uintptr_t>(x_nhwc.const_data_ptr()) |
+                 reinterpret_cast<uintptr_t>(grad_nhwc.const_data_ptr()) |
+                 reinterpret_cast<uintptr_t>(res_raw) |
+                 (needs_input ? reinterpret_cast<uintptr_t>(grad_input.data_ptr()) : 0u)) & 15u) == 0u)
+                kernel = pure_nhwc_layernorm_bwd_kernel<CH, IoT, GradT, true>;
+        }
+        kernel<<<launched_blocks, 256, 0, stream>>>(
             static_cast<const GradT*>(grad_nhwc.const_data_ptr()),
             static_cast<const IoT*>(x_nhwc.const_data_ptr()),
             mean.const_data_ptr<float>(), denominator.const_data_ptr<float>(),
@@ -1396,15 +1413,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> channel_layernorm_pure_nhwc_backw
         if (needs_bias) grad_bias = at::empty({C}, fp32_opts);
         dispatch_channels(C, [&](auto c_tag) {
             constexpr int CH = decltype(c_tag)::value;
-            constexpr int BX = (CH % 32 == 0) ? 32 : 16;
-            constexpr int BY = 256 / BX;
-            const dim3 rgrid(unsigned(CH / BX), 2);
-            const dim3 rblock(BX, BY);
-            layernorm_reduce_params<CH><<<rgrid, rblock, 0, stream>>>(
-                partials.const_data_ptr<float>(),
-                needs_weight ? grad_weight.data_ptr<float>() : nullptr,
-                needs_bias ? grad_bias.data_ptr<float>() : nullptr,
-                launched_blocks);
+            launch_layernorm_param_reduction<CH>(
+                partials, grad_weight, grad_bias, launched_blocks, sm, stream);
         });
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -1432,7 +1442,13 @@ alpha_residual_layernorm_pure_nhwc_forward_cuda(
         using BranchT = std::remove_pointer_t<decltype(b_tag)>;
         constexpr int PIX_PER_BLK = 256 / pure_nhwc_tp<CH>();
         const int blocks = int((pixels + PIX_PER_BLK - 1) / PIX_PER_BLK);
-        pure_nhwc_alpha_res_layernorm_fwd_kernel<CH, BranchT, ResT><<<blocks, 256, 0, stream>>>(
+        auto kernel = pure_nhwc_alpha_res_layernorm_fwd_kernel<CH, BranchT, ResT, false>;
+        if constexpr (CH == 8 * pure_nhwc_tp<CH>() && (sizeof(BranchT) == 2 || sizeof(ResT) == 2)) {
+            if (((reinterpret_cast<uintptr_t>(branch_nhwc.const_data_ptr()) |
+                 reinterpret_cast<uintptr_t>(residual_nhwc.const_data_ptr())) & 15u) == 0u)
+                kernel = pure_nhwc_alpha_res_layernorm_fwd_kernel<CH, BranchT, ResT, true>;
+        }
+        kernel<<<blocks, 256, 0, stream>>>(
             alpha.const_data_ptr<float>(),
             static_cast<const BranchT*>(branch_nhwc.const_data_ptr()),
             static_cast<const ResT*>(residual_nhwc.const_data_ptr()),
