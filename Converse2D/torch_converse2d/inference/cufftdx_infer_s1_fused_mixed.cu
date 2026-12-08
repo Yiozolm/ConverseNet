@@ -62,7 +62,7 @@ struct FusedZSplitMixed : FusedBase {
             return 2u;
         return 1u;
     }
-    static constexpr unsigned sm_cc = SM_CC;
+    [[maybe_unused]] static constexpr unsigned sm_cc = SM_CC;
 };
 
 template <class P, typename IoT, bool BATCH_KERNELS, bool TAPS, int KH = 3>
@@ -290,7 +290,7 @@ __device__ __forceinline__ void
 }
 
 template <class P, typename IoT, bool BATCH_KERNELS, int KH = 3>
-__global__ void __launch_bounds__(P::threads)
+__global__ void __launch_bounds__(P::threads, 1)
     fused_gen_mixed_kernel(const IoT *__restrict__ x, IoT *__restrict__ out,
                            unsigned channels, const dx::FusedTaps tp) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
@@ -312,7 +312,6 @@ using Z100 = FusedZSplitMixed<dx::FusedPairs<100, 100, 10, 10, 51, ARCH>, 53>;
 using Z128x64 = FusedZSplitMixed<dx::FusedPairs<128, 64, 16, 8, 64, ARCH>, 35>;
 using Z128x96 = FusedZSplitMixed<dx::FusedPairs<128, 96, 16, 12, 64, ARCH>, 51>;
 using Z128 = FusedZSplitMixed<dx::FusedPairs<128, 128, 16, 16, 65, ARCH>, 67>;
-using Gen128x256 = dx::Fused<128, 256, 8, 16, 16, ARCH>;
 
 template <class Result, class Visitor>
 Result visit_zsplit_all(int64_t H, int64_t W, Result fallback, Visitor visit) {
@@ -390,8 +389,9 @@ cudaError_t launch_zsplit_mixed_io(const IoT *x, const void *gt, IoT *out,
     }
 }
 
-template <typename IoT, int KH>
-cudaError_t launch_gen128x256_mixed_kh(const IoT *x, IoT *out, int64_t planes,
+template <class P, typename IoT, int KH>
+cudaError_t launch_gen_mixed_kh(const IoT *x, IoT *out, int64_t planes,
+                                       int64_t h, int64_t w,
                                        int64_t channels, bool batch_kernels,
                                        cudaStream_t stream, const TapTables *taps, int dev) {
     if (planes < 0 || planes > INT_MAX)
@@ -404,18 +404,18 @@ cudaError_t launch_gen128x256_mixed_kh(const IoT *x, IoT *out, int64_t planes,
     tp.tab = static_cast<const float2 *>(taps->tab);
     tp.twid = static_cast<const float2 *>(taps->twid);
     tp.lamv = taps->lamv;
-    tp.inv_hw = static_cast<float>(1.0 / (128.0 * 256.0));
+    tp.inv_hw = static_cast<float>(1.0 / (static_cast<double>(h) * static_cast<double>(w)));
     cudaError_t error;
     auto kernel = batch_kernels
-        ? dx::configure_kernel<fused_gen_mixed_kernel<Gen128x256, IoT, true, KH>>(
-              error, Gen128x256::smem_bytes, stream, dev)
-        : dx::configure_kernel<fused_gen_mixed_kernel<Gen128x256, IoT, false, KH>>(
-              error, Gen128x256::smem_bytes, stream, dev);
+        ? dx::configure_kernel<fused_gen_mixed_kernel<P, IoT, true, KH>>(
+              error, P::smem_bytes, stream, dev)
+        : dx::configure_kernel<fused_gen_mixed_kernel<P, IoT, false, KH>>(
+              error, P::smem_bytes, stream, dev);
     if (error)
         return error;
     kernel<<<static_cast<unsigned>(planes),
-             dim3(Gen128x256::TX, Gen128x256::ColF::ffts_per_block),
-             Gen128x256::smem_bytes, stream>>>(
+             dim3(P::TX, P::ColF::ffts_per_block),
+             P::smem_bytes, stream>>>(
         x, out, static_cast<unsigned>(channels), tp);
     return cudaGetLastError();
 }
@@ -457,32 +457,35 @@ cudaError_t launch_fused_mixed(const void *x, const void *gt, void *out,
 }
 
 cudaError_t launch_fused_gen_mixed(const void *x, void *out, int64_t planes,
-                                   int64_t channels, MixedDtype dtype,
+                                   int64_t channels, int64_t h, int64_t w, MixedDtype dtype,
                                    bool batch_kernels, cudaStream_t stream,
                                    const TapTables *taps, int dev) {
     if (!taps)
         return cudaErrorInvalidValue;
-    const auto dispatch_kh = [&](auto *xp, auto *op) {
-        using IoT = std::remove_pointer_t<decltype(op)>;
-        switch (taps->kh) {
-        case 3:
-            return launch_gen128x256_mixed_kh<IoT, 3>(xp, op, planes, channels, batch_kernels, stream, taps, dev);
-        case 5:
-            return launch_gen128x256_mixed_kh<IoT, 5>(xp, op, planes, channels, batch_kernels, stream, taps, dev);
-        case 7:
-            return launch_gen128x256_mixed_kh<IoT, 7>(xp, op, planes, channels, batch_kernels, stream, taps, dev);
+    return dx::visit_fused_gen<ARCH>(h, w, cudaErrorInvalidValue, [&](auto shape) {
+        using P = decltype(shape);
+        const auto dispatch_kh = [&](auto *xp, auto *op) {
+            using IoT = std::remove_pointer_t<decltype(op)>;
+            switch (taps->kh) {
+            case 3:
+                return launch_gen_mixed_kh<P, IoT, 3>(xp, op, planes, h, w, channels, batch_kernels, stream, taps, dev);
+            case 5:
+                return launch_gen_mixed_kh<P, IoT, 5>(xp, op, planes, h, w, channels, batch_kernels, stream, taps, dev);
+            case 7:
+                return launch_gen_mixed_kh<P, IoT, 7>(xp, op, planes, h, w, channels, batch_kernels, stream, taps, dev);
+            default:
+                return cudaErrorInvalidValue;
+            }
+        };
+        switch (dtype) {
+        case MixedDtype::Float16:
+            return dispatch_kh(static_cast<const __half *>(x), static_cast<__half *>(out));
+        case MixedDtype::BFloat16:
+            return dispatch_kh(static_cast<const __nv_bfloat16 *>(x), static_cast<__nv_bfloat16 *>(out));
         default:
             return cudaErrorInvalidValue;
         }
-    };
-    switch (dtype) {
-    case MixedDtype::Float16:
-        return dispatch_kh(static_cast<const __half *>(x), static_cast<__half *>(out));
-    case MixedDtype::BFloat16:
-        return dispatch_kh(static_cast<const __nv_bfloat16 *>(x), static_cast<__nv_bfloat16 *>(out));
-    default:
-        return cudaErrorInvalidValue;
-    }
+    });
 }
 
 } // namespace converse2d::fixed_filter
@@ -496,7 +499,7 @@ cudaError_t launch_fused_mixed(const void *, const void *, void *, int64_t,
     return cudaErrorNotSupported;
 }
 cudaError_t launch_fused_gen_mixed(const void *, void *, int64_t, int64_t,
-                                   MixedDtype, bool, cudaStream_t,
+                                   int64_t, int64_t, MixedDtype, bool, cudaStream_t,
                                    const TapTables *, int) {
     return cudaErrorNotSupported;
 }

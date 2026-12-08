@@ -3,7 +3,9 @@ the cuFFTDx fixed filter for the prior equal to x (inference_pipeline.h,
 fixed_filter.h). Paths are compared against the frozen FP32 baseline and the
 independent FP64 reference; byte checks protect caches, graphs and the exact
 power-of-two fold."""
+import os
 import unittest
+from unittest.mock import patch
 
 import torch
 from support import CUDATestCase, ExtensionTestCase, profiled
@@ -385,6 +387,169 @@ def budgeted_sx(test, actual, data, scale, eps):
     expected = converse2d_fp32(x.contiguous(), x0.contiguous(), weight, bias.contiguous(), scale, eps)
     high = converse2d_reference(x.double(), x0.double(), weight.double(), bias.double(), scale, eps)
     assert_budget(test, (actual,), (expected,), (high,), regime='weak' if eps < 1e-5 else 'normal')
+
+
+class GenerationKernelsCUDA(CUDATestCase):
+    def setUp(self):
+        self.ops = torch.ops.converse2d
+        if not self.ops._fixed_filter_kind(256, 256):
+            self.skipTest("cuFFTDx build required")
+        path = path_scope("fixed")
+        path.__enter__()
+        self.addCleanup(path.__exit__)
+        self.addCleanup(self.ops.clear_cache)
+
+    def run_with_kernels(self, call):
+        call()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as trace:
+            out = call()
+        return out, tuple(event.name for event in trace.events())
+
+    @torch.no_grad()
+    def test_portable_zero_cast_rows(self):
+        dtypes = (torch.float16, torch.bfloat16) if torch.cuda.get_device_capability() >= (8, 0) else (torch.float16,)
+        with patch.dict(os.environ, {"CONVERSE2D_TMA": "0", "CONVERSE2D_AMP_MODE": "io"}):
+            for scale, hr in ((1, 256), (1, 512), (2, 256)):
+                raw, eps = problem_sx(1, 4, hr // scale, hr // scale, scale, k=5)
+                for dtype in dtypes:
+                    with self.subTest(scale=scale, hr=hr, dtype=dtype):
+                        x, prior = (t.cuda().to(dtype) for t in raw[:2])
+                        if scale == 1:
+                            prior = x
+                        weight, bias = (t.cuda() for t in raw[2:])
+                        data = x, prior, weight, bias
+                        def call():
+                            return self.ops.forward(*data, scale, eps)
+
+                        with patch.dict(os.environ, {"CONVERSE2D_ROW_CUFFTDX": "1"}):
+                            out, names = self.run_with_kernels(call)
+                        for name in ("row_r2c_portable_kernel", "row_c2r_portable_kernel"):
+                            self.assertTrue(any(name in kernel for kernel in names), name)
+                        self.assertFalse(any("cast_" in kernel for kernel in names if scale == 1))
+                        with patch.dict(os.environ, {"CONVERSE2D_ROW_CUFFTDX": "0"}):
+                            cufft, names = self.run_with_kernels(call)
+                        self.assertFalse(any("row_r2c_portable_kernel" in k for k in names))
+                        self.assertTrue(any("cast_to_fp32_vec_kernel" in k for k in names))
+                        high = converse2d_reference(*(t.double() for t in data), scale, eps)
+                        self.assertEqual(out.dtype, dtype)
+                        assert_budget(self, (out.float(),), (cufft.float(),), (high,))
+
+    @torch.no_grad()
+    def test_pipe2_matches_one_buffer_and_portable_columns(self):
+        if torch.cuda.get_device_capability() < (9, 0):
+            self.skipTest("TMA requires SM 9.0+")
+        for scale, hr in ((3, 384), (1, 512)):
+            with self.subTest(scale=scale, hr=hr):
+                raw, eps = problem_sx(4, 32, hr // scale, hr // scale, scale, k=5)
+                x, prior, weight, bias = (t.cuda() for t in raw)
+                weight.requires_grad_()
+                bias.requires_grad_()
+                if scale == 1:
+                    prior = x
+                def call():
+                    return self.ops.forward(x, prior, weight, bias, scale, eps)
+
+                with patch.dict(os.environ, {"CONVERSE2D_TMA": "1", "CONVERSE2D_TMA_PIPE2": "0"}):
+                    one, names = self.run_with_kernels(call)
+                if not any("tma_1buf_kernel" in name for name in names):
+                    self.skipTest("loaded extension has no TMA column path")
+                with patch.dict(os.environ, {"CONVERSE2D_TMA": "1", "CONVERSE2D_TMA_PIPE2": "1"}):
+                    adaptive = call()
+                with patch.dict(os.environ, {"CONVERSE2D_TMA": "1", "CONVERSE2D_TMA_PIPE2": "force"}):
+                    pipe, names = self.run_with_kernels(call)
+                self.assertTrue(any("tma_pipe2_kernel" in name for name in names))
+                self.assert_bytes_equal(pipe, one, "forced pipe2 vs 1buf")
+                self.assert_bytes_equal(adaptive, one, "adaptive vs 1buf")
+                with patch.dict(os.environ, {"CONVERSE2D_TMA": "0", "CONVERSE2D_ROW_CUFFTDX": "force"}):
+                    portable, names = self.run_with_kernels(call)
+                tma_tokens = ("tma_1buf_kernel", "tma_pipe2_kernel",
+                              "row_r2c_tma_kernel", "row_c2r_tma_kernel")
+                self.assertFalse(any(tok in name for name in names for tok in tma_tokens))
+                self.assertTrue(any("column_taps" in name for name in names))
+                self.assert_bytes_equal(pipe, portable, "pipe2 vs portable columns")
+
+    @torch.no_grad()
+    def test_fused_gen_shapes_and_smem_fallback(self):
+        props = torch.cuda.get_device_properties("cuda")
+        capacity = props.shared_memory_per_block_optin
+        for h, w, expected_kind in ((256, 128, 2), (192, 192, 2), (196, 196, 3), (200, 200, 2)):
+            with self.subTest(shape=(h, w)):
+                self.assertEqual(self.ops._fixed_filter_kind(h, w), expected_kind)
+                raw, eps = problem(1, 4, h, w, k=5)
+                data = parameters(raw)
+                out, names = self.run_with_kernels(lambda: forward(data, eps))
+                uses_gen = any("fused_filter<" in name for name in names)
+                if capacity < 128 * 1024:
+                    self.assertFalse(uses_gen)
+                elif (h, w) == (196, 196) and capacity >= 176 * 1024:
+                    self.assertTrue(uses_gen)
+                budgeted(self, out, data, eps)
+
+
+class L2TiledInferenceGraphCUDA(CUDATestCase):
+    @torch.no_grad()
+    def test_fixed_filter_capture_preserves_eager_chunks(self):
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if props.L2_cache_size // props.multi_processor_count < 512 * 1024:
+            self.skipTest('FP32 fixed-filter L2 tiling requires at least 512 KiB/SM')
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(256, 256):
+            self.skipTest('extension built without the 256x256 cuFFTDx fixed filter')
+        self.addCleanup(ops.clear_cache)
+
+        c, hr = 32, 256
+        # The untiled HR spectrum exceeds L2 even on a large-L2 Ada GPU.
+        b = 2 + props.L2_cache_size // (c * hr * hr * 4)
+        for scale in (1, 2):
+            with self.subTest(scale=scale), path_scope('fixed'):
+                if scale == 1:
+                    raw, eps = problem(b, c, hr, hr, k=5)
+                    x, weight, bias = parameters(raw)
+                    x0 = x
+                else:
+                    raw, eps = problem_sx(b, c, hr // scale, hr // scale, scale, k=5)
+                    x, x0, weight, bias = (v.cuda() for v in raw)
+                    weight.requires_grad_()
+                    bias.requires_grad_()
+
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                graph = torch.cuda.CUDAGraph()
+                ops.begin_graph_cache()
+                try:
+                    with torch.cuda.stream(stream):
+                        def run():
+                            return ops.forward(x, x0, weight, bias, scale, eps)
+
+                        warm, events = profiled(run)
+                        self.assertNotIn('aten::fft_rfft2', events)
+                        del warm
+                        before = torch.cuda.memory_allocated()
+                        torch.cuda.reset_peak_memory_stats()
+                        warm = run()
+                        eager_peak = torch.cuda.max_memory_allocated() - before
+                        self.assertLess(eager_peak, 2 * warm.nbytes)
+                        del warm
+                    stream.synchronize()
+                    with torch.cuda.graph(graph, stream=stream):
+                        # Measure the operator after capture allocates its metadata.
+                        before = torch.cuda.memory_allocated()
+                        torch.cuda.reset_peak_memory_stats()
+                        output = run()
+                        capture_peak = torch.cuda.max_memory_allocated() - before
+                    # Equal peak scratch also catches an untiled capture that
+                    # happens to give the same output bytes.
+                    self.assertEqual(capture_peak, eager_peak)
+                finally:
+                    owned = ops.end_graph_cache()
+                self.assertTrue(any(t.dtype == torch.complex64 for t in owned))
+
+                x.mul_(0.25)
+                if scale == 2:
+                    x0.mul_(0.5)
+                graph.replay()
+                self.assert_bytes_equal(output, run(), f'L2-tiled graph replay s={scale}')
+                graph.reset()
 
 
 class FoldedAliasInferenceCUDA(CUDATestCase):

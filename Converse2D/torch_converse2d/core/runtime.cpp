@@ -512,10 +512,10 @@ bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
                                         ? MixedDtype::BFloat16
                                         : MixedDtype::Float32);
 
-    const bool use_row_tma =
+    const bool use_row_dx =
         row_tma::supported(dev, H, W, io_dt, x.const_data_ptr()) &&
         row_tma::supported(dev, H, W, io_dt, out.data_ptr());
-    if (use_row_tma) {
+    if (use_row_dx) {
         auto z = at::empty({chunk, H, pitch}, x.options().dtype(at::kComplexFloat));
         L2TilePlan clamped = l2plan;
         clamped.window_bytes = std::min(clamped.window_bytes, static_cast<size_t>(z.nbytes()));
@@ -627,10 +627,10 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
                                  : (x.scalar_type() == at::kBFloat16
                                         ? MixedDtype::BFloat16
                                         : MixedDtype::Float32);
-    const bool use_hr_row_tma =
+    const bool use_hr_row_dx =
         row_tma::supported(dev, Hs, Ws, io_dt, out.data_ptr()) &&
         (nearest || row_tma::supported(dev, Hs, Ws, io_dt, x0.const_data_ptr()));
-    const bool use_pdl = use_hr_row_tma && row_tma::pdl_enabled(dev);
+    const bool use_pdl = use_hr_row_dx && row_tma::pdl_enabled(dev);
     const bool chunked_lr = (chunk < planes) || (io_dt != MixedDtype::Float32);
 
     at::Tensor fy_whole;
@@ -642,10 +642,10 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
     }
 
     std::lock_guard<std::mutex> lock(mutex);
-    Plan *fwd_main = (nearest || use_hr_row_tma)
+    Plan *fwd_main = (nearest || use_hr_row_dx)
                          ? nullptr
                          : &plan_for(RowsForward, dev, count_main * Hs, 1, Ws, pitch);
-    Plan *inv_main = use_hr_row_tma
+    Plan *inv_main = use_hr_row_dx
                          ? nullptr
                          : &plan_for(RowsInverse, dev, count_main * Hs, 1, Ws, pitch);
     if ((fwd_main && !fwd_main->ok) || (inv_main && !inv_main->ok))
@@ -664,9 +664,9 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
     if (r2c_main)
         max_ws = std::max(max_ws, r2c_main->workspace);
     if (count_tail != count_main) {
-        if (!nearest && !use_hr_row_tma)
+        if (!nearest && !use_hr_row_dx)
             fwd_tail = &plan_for(RowsForward, dev, count_tail * Hs, 1, Ws, pitch);
-        if (!use_hr_row_tma)
+        if (!use_hr_row_dx)
             inv_tail = &plan_for(RowsInverse, dev, count_tail * Hs, 1, Ws, pitch);
         if ((fwd_tail && !fwd_tail->ok) || (inv_tail && !inv_tail->ok))
             return false;
@@ -726,7 +726,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
                          first * H * lr_half;
             }
             if (!nearest) {
-                if (use_hr_row_tma) {
+                if (use_hr_row_dx) {
                     C10_CUDA_CHECK(row_tma::launch_r2c(
                         source + first * Hs * Ws, z.data_ptr(), count, Hs, Ws, pitch,
                         MixedDtype::Float32, use_pdl, stream, dev));
@@ -736,7 +736,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
                 }
             }
             col_cb(z.data_ptr(), fy_ptr, count, first, use_pdl, stream);
-            if (use_hr_row_tma) {
+            if (use_hr_row_dx) {
                 C10_CUDA_CHECK(row_tma::launch_c2r(
                     z.data_ptr(), target + first * Hs * Ws, count, Hs, Ws, pitch,
                     MixedDtype::Float32, use_pdl, stream, dev));
@@ -747,14 +747,14 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
         }
     } else {
         auto io_lr = at::empty({chunk, H, W}, x.options().dtype(at::kFloat));
-        auto io_hr = use_hr_row_tma
+        auto io_hr = use_hr_row_dx
                          ? at::Tensor()
                          : at::empty({chunk, Hs, Ws}, x.options().dtype(at::kFloat));
         const char *x_bytes = static_cast<const char *>(x.const_data_ptr());
         const char *x0_bytes = nearest ? nullptr : static_cast<const char *>(x0.const_data_ptr());
         char *out_bytes = static_cast<char *>(out.data_ptr());
         float *lr_ptr = io_lr.data_ptr<float>();
-        float *hr_ptr = use_hr_row_tma ? nullptr : io_hr.data_ptr<float>();
+        float *hr_ptr = use_hr_row_dx ? nullptr : io_hr.data_ptr<float>();
         const int64_t eb = mixed_elem_bytes(io_dt);
         for (int64_t first = 0; first < planes; first += chunk) {
             const int64_t count = std::min(chunk, planes - first);
@@ -763,7 +763,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
                 x_bytes + first * H * W * eb, lr_ptr, count * H * W, io_dt, stream));
             execute_bound(r2c, lr_ptr, fy_chunk.data_ptr(), CUFFT_FORWARD);
             if (!nearest) {
-                if (use_hr_row_tma) {
+                if (use_hr_row_dx) {
                     C10_CUDA_CHECK(row_tma::launch_r2c(
                         x0_bytes + first * Hs * Ws * eb, z.data_ptr(), count, Hs, Ws, pitch,
                         io_dt, use_pdl, stream, dev));
@@ -775,7 +775,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
                 }
             }
             col_cb(z.data_ptr(), fy_chunk.const_data_ptr(), count, first, use_pdl, stream);
-            if (use_hr_row_tma) {
+            if (use_hr_row_dx) {
                 C10_CUDA_CHECK(row_tma::launch_c2r(
                     z.data_ptr(), out_bytes + first * Hs * Ws * eb, count, Hs, Ws, pitch,
                     io_dt, use_pdl, stream, dev));
@@ -917,10 +917,10 @@ bool run_s1_row_column_forward(const at::Tensor &x, at::Tensor &out,
     const auto plan = plan_train_l2_chunk(dev, planes, spectrum_bytes + pad_bytes,
                                           spectrum_bytes + pad_bytes, groups);
     const int64_t chunk = train_chunk_size(plan.chunk, planes, H, W, pad);
-    const bool use_row_tma =
+    const bool use_row_dx =
         row_tma::supported(dev, H, W, MixedDtype::Float32, pad ? nullptr : x.const_data_ptr()) &&
         row_tma::supported(dev, H, W, MixedDtype::Float32, pad ? nullptr : out.data_ptr());
-    if (use_row_tma) {
+    if (use_row_dx) {
         auto arena = at::empty({chunk * (spectrum_bytes + pad_bytes)}, x.options().dtype(at::kByte));
         auto *z = static_cast<char *>(arena.data_ptr());
         auto *pad_ptr = pad ? reinterpret_cast<float *>(z + chunk * spectrum_bytes) : nullptr;
@@ -1003,11 +1003,11 @@ bool run_s1_row_column_backward(const at::Tensor &x, const at::Tensor &grad_out,
                                           spectrum_bytes + pad_bytes, groups);
     const int64_t chunk = train_chunk_size(plan.chunk, planes, H, W, pad);
     const bool need_x = grad_x.defined();
-    const bool use_row_tma =
+    const bool use_row_dx =
         row_tma::supported(dev, H, W, MixedDtype::Float32, pad ? nullptr : grad_out.const_data_ptr()) &&
         (!need_kb || row_tma::supported(dev, H, W, MixedDtype::Float32, pad ? nullptr : x.const_data_ptr())) &&
         (!need_x || row_tma::supported(dev, H, W, MixedDtype::Float32, pad ? nullptr : grad_x.data_ptr()));
-    if (use_row_tma) {
+    if (use_row_dx) {
         auto arena = at::empty({chunk * (spectrum_bytes + pad_bytes)}, x.options().dtype(at::kByte));
         auto *u = static_cast<char *>(arena.data_ptr());
         auto *y = need_kb ? u + chunk * H * pitch * static_cast<int64_t>(sizeof(float2)) : nullptr;

@@ -12,10 +12,21 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+
+#ifndef CONVERSE2D_DX_ARCH
+#ifdef CONVERSE2D_FIXED_FILTER_SM
+#define CONVERSE2D_DX_ARCH CONVERSE2D_FIXED_FILTER_SM
+#else
+#define CONVERSE2D_DX_ARCH 800
+#endif
+#endif
 
 namespace converse2d::tma {
 
 namespace dx = converse2d::dx;
+
+constexpr unsigned kTmaDxArch = CONVERSE2D_DX_ARCH >= 900u ? CONVERSE2D_DX_ARCH : 900u;
 
 __host__ __device__ constexpr unsigned round128(unsigned n) { return (n + 127u) & ~127u; }
 
@@ -28,6 +39,13 @@ __host__ __device__ constexpr unsigned tma_chunk_h(unsigned H) {
             return d;
     }
     return 256u;
+}
+
+constexpr bool tma_swizzle_compatible(unsigned height, unsigned lanes, unsigned bytes) {
+    if (bytes == 0u)
+        return false;
+    const unsigned chunk = tma_chunk_h(height);
+    return height % chunk == 0u && (chunk == height || (chunk * lanes * 8u) % (bytes * 8u) == 0u);
 }
 
 template <unsigned SWIZZLE_BYTES>
@@ -107,13 +125,66 @@ inline bool env_flag_default_on(const char *name) {
 }
 
 inline bool tma_env_enabled() {
-    static const bool enabled = env_flag_default_on("CONVERSE2D_TMA");
-    return enabled;
+    return env_flag_default_on("CONVERSE2D_TMA");
 }
 
 inline bool pdl_env_enabled() {
     static const bool enabled = env_flag_default_on("CONVERSE2D_PDL");
     return enabled;
+}
+
+template <cudaDeviceAttr Attribute>
+inline int device_attribute(int dev) {
+    static std::atomic<int> cache[64]{};
+    const bool cached = dev >= 0 && dev < 64;
+    if (cached) {
+        const int value = cache[dev].load(std::memory_order_relaxed);
+        if (value > 0)
+            return value;
+    }
+    int value = 0;
+    if (cudaDeviceGetAttribute(&value, Attribute, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (cached)
+        cache[dev].store(value, std::memory_order_relaxed);
+    return value;
+}
+
+template <auto Kernel>
+inline int tma_1buf_active_blocks(int dev, unsigned threads, unsigned smem) {
+    // Each kernel specialization has one launch configuration.
+    static std::atomic<int> cache[64]{};
+    const bool cached = dev >= 0 && dev < 64;
+    if (cached) {
+        const int blocks = cache[dev].load(std::memory_order_relaxed);
+        if (blocks > 0)
+            return blocks;
+    }
+    int blocks = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, Kernel, threads, smem) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (cached)
+        cache[dev].store(blocks, std::memory_order_relaxed);
+    return blocks;
+}
+
+template <class P, auto Kernel>
+inline unsigned pipe2_grid(int dev, unsigned total_items) {
+    const char *mode = std::getenv("CONVERSE2D_TMA_PIPE2");
+    if (mode && std::strcmp(mode, "0") == 0)
+        return 0;
+    const auto sms = static_cast<unsigned>(device_attribute<cudaDevAttrMultiProcessorCount>(dev));
+    if (sms == 0 || total_items < 2u * sms ||
+        P::smem_pipe2 > static_cast<unsigned>(device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev)))
+        return 0;
+    if ((mode && std::strcmp(mode, "force") == 0) ||
+        tma_1buf_active_blocks<Kernel>(dev, P::threads, P::smem_1buf) == 1)
+        return sms;
+    return 0;
 }
 
 // Verify both hardware SM >= 9.0 AND that the loaded cubin/PTX for `Kernel`
@@ -346,6 +417,9 @@ struct TmaColumn {
     static constexpr unsigned tap_bytes = round128(F * 7u * 8u);
     static constexpr unsigned bar_bytes = 128u;
     static constexpr unsigned smem_1buf = buf_bytes + tap_bytes + bar_bytes;
+    static constexpr unsigned smem_pipe2 = 2u * buf_bytes + tap_bytes + bar_bytes;
+
+    __host__ __device__ static constexpr unsigned min_blocks_pipe2(unsigned) { return 1u; }
 
     __host__ __device__ static constexpr unsigned min_blocks_1buf(unsigned sm_cc) {
         return dx::column_min_blocks(sm_cc, threads, smem_1buf, 48u + 4u * storage);
@@ -442,6 +516,9 @@ struct TmaAliasColumn {
     static constexpr unsigned storage = dx::umax(ColF::storage_size, ColI::storage_size);
 
     static constexpr unsigned smem_1buf = buf_bytes + tap_bytes + twid_bytes + bar_bytes;
+    static constexpr unsigned smem_pipe2 = 2u * buf_bytes + tap_bytes + twid_bytes + bar_bytes;
+
+    __host__ __device__ static constexpr unsigned min_blocks_pipe2(unsigned) { return 1u; }
     static constexpr unsigned nearest_smem_1buf = smem_1buf + uz_bytes;
 
     __host__ __device__ static constexpr unsigned min_blocks_1buf(unsigned sm_cc) {

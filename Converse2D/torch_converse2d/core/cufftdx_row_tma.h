@@ -5,8 +5,7 @@
 #include <cuda_runtime.h>
 #endif
 
-// Custom packed-row-pair cuFFTDx + 1D TMA Bulk Row R2C / C2R kernels (sm_90+).
-// Native FP32 / FP16 / BF16 spatial I/O (zero cast passes) and optional PDL.
+// cuFFTDx row R2C / C2R with native spatial I/O and optional 1D TMA + PDL.
 namespace converse2d::row_tma {
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 bool supported(int dev, int64_t H, int64_t W, MixedDtype dtype,

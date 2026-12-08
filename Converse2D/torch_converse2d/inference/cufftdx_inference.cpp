@@ -350,18 +350,22 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const int64_t planes = B * C, pitch = ff::pitch(Ws);
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
-    const bool hr_row_tma =
+    const bool hr_row_dx =
         converse2d::row_tma::supported(dev, Hs, Ws, io_dt) &&
         (nearest || converse2d::row_tma::supported(dev, Hs, Ws, io_dt, x0.const_data_ptr()));
     L2TilePlan l2plan{planes, false, 0};
-    if (!capturing && (io_dt != MixedDtype::Float32 || hw.l2_per_sm >= kHighL2PerSmThreshold)) {
+    if (io_dt != MixedDtype::Float32 || hw.l2_per_sm >= kHighL2PerSmThreshold) {
         const int64_t plane_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
         const int64_t lr_plane_bytes = H * (W / 2 + 1) * static_cast<int64_t>(sizeof(float2));
         const int64_t io_extra_bytes = io_dt != MixedDtype::Float32
-            ? ((hr_row_tma ? 0 : Hs * Ws) + H * W) * static_cast<int64_t>(sizeof(float))
+            ? ((hr_row_dx ? 0 : Hs * Ws) + H * W) * static_cast<int64_t>(sizeof(float))
             : 0;
         l2plan = plan_l2_tiling(dev, planes, plane_bytes + lr_plane_bytes + io_extra_bytes,
                                 plane_bytes, ff::alias_groups(Hs, Ws, scale, nearest));
+    }
+    if (capturing) {
+        l2plan.use_persist = false;
+        l2plan.window_bytes = 0;
     }
     l2plan.chunk = std::min<int64_t>(l2plan.chunk, ff::kMaxGridY);
 
@@ -457,16 +461,17 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
          2 * packed_smem <= static_cast<int64_t>(hw.max_smem) ||
          hw.l2_per_sm >= kHighL2PerSmThreshold ||
          (hw.max_threads_per_sm > 0 && hw.max_threads_per_sm <= 1024));
-    bool gen_fused = false;
-    if (!packed_fused) {
-        const int64_t need_smem = ff::fused_gen_smem(H, W);
-        if (need_smem > 0 && need_smem <= static_cast<int64_t>(hw.max_smem) &&
-            (io_dt == MixedDtype::Float32 || use_taps)) {
-            gen_fused = (2 * need_smem <= static_cast<int64_t>(hw.max_smem)) ||
-                        (hw.l2_per_sm >= kHighL2PerSmThreshold) ||
-                        (hw.max_threads_per_sm > 0 && hw.max_threads_per_sm <= 1024);
-        }
-    }
+    const int64_t gen_smem = ff::fused_gen_smem(H, W);
+    const int64_t col_need = ff::column_smem(H, use_taps);
+    const bool has_col_path =
+        col_need > 0 && (hw.max_smem <= 0 || col_need <= static_cast<int64_t>(hw.max_smem));
+    const bool gen_fused = !packed_fused && gen_smem > 0 &&
+        gen_smem <= static_cast<int64_t>(hw.max_smem) &&
+        (io_dt == MixedDtype::Float32 || use_taps) &&
+        ((2 * gen_smem <= static_cast<int64_t>(hw.max_smem)) ||
+         (hw.l2_per_sm >= kHighL2PerSmThreshold) ||
+         (hw.max_threads_per_sm > 0 && hw.max_threads_per_sm <= 1024) ||
+         !has_col_path);
     const bool single_pass = packed_fused || gen_fused;
 
     // For three-pass column fusion, verify SMEM capacity and plan wave-aware
@@ -479,17 +484,20 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
         if (col_smem <= 0 ||
             (hw.max_smem > 0 && col_smem > static_cast<int64_t>(hw.max_smem)))
             return Tensor();
-        const bool zero_cast_row_tma =
+        const bool zero_cast_row_dx =
             converse2d::row_tma::supported(dev, H, W, io_dt, x.const_data_ptr());
-        if (!capturing &&
-            ((io_dt != MixedDtype::Float32 && !zero_cast_row_tma) ||
-             hw.l2_per_sm >= kHighL2PerSmThreshold)) {
+        if ((io_dt != MixedDtype::Float32 && !zero_cast_row_dx) ||
+            hw.l2_per_sm >= kHighL2PerSmThreshold) {
             const int64_t plane_bytes = H * pitch * static_cast<int64_t>(sizeof(float2));
-            const int64_t io_plane_bytes = (io_dt != MixedDtype::Float32 && !zero_cast_row_tma)
+            const int64_t io_plane_bytes = (io_dt != MixedDtype::Float32 && !zero_cast_row_dx)
                 ? H * W * static_cast<int64_t>(sizeof(float))
                 : 0;
             l2plan = plan_l2_tiling(dev, planes, plane_bytes + io_plane_bytes,
                                     plane_bytes, ff::column_groups(H, W));
+        }
+        if (capturing) {
+            l2plan.use_persist = false;
+            l2plan.window_bytes = 0;
         }
         l2plan.chunk = std::min<int64_t>(l2plan.chunk, ff::kMaxGridY);
     }
@@ -550,7 +558,7 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
         }
         reset_l2_persistence_dev(dev);
         C10_CUDA_CHECK(ff::launch_fused_gen_mixed(
-            x.const_data_ptr(), out.data_ptr(), planes, C, io_dt,
+            x.const_data_ptr(), out.data_ptr(), planes, C, H, W, io_dt,
             batch_kernels, stream, &taps, dev));
         return out;
     }

@@ -291,6 +291,21 @@ struct Fused {
     static constexpr unsigned smem_bytes = spectrum_bytes + work_bytes;
 };
 
+template <unsigned ARCH, class Result, class Visitor>
+Result visit_fused_gen(int64_t h, int64_t w, Result fallback, Visitor visit) {
+    if (h == 128 && w == 256)
+        return visit(Fused<128, 256, 8, 16, 16, ARCH>{});
+    if (h == 256 && w == 128)
+        return visit(Fused<256, 128, 16, 8, 16, ARCH>{});
+    if (h == 192 && w == 192)
+        return visit(Fused<192, 192, 12, 12, 8, ARCH>{});
+    if (h == 196 && w == 196)
+        return visit(Fused<196, 196, 14, 14, 8, ARCH>{});
+    if (h == 200 && w == 200)
+        return visit(Fused<200, 200, 10, 10, 8, ARCH>{});
+    return fallback;
+}
+
 struct FusedTaps {
     const float2 *tab = nullptr, *twid = nullptr;
     const float *lamv = nullptr;
@@ -340,7 +355,7 @@ __device__ __forceinline__ void apply_taps_column(C *reg, const float2 *ctab,
 }
 
 template <class P, bool BATCH_KERNELS, bool TAPS = false, int KH = 3>
-__global__ void __launch_bounds__(P::threads)
+__global__ void __launch_bounds__(P::threads, 1)
     fused_filter(const float *__restrict__ x, const float2 *__restrict__ gt,
                  float *__restrict__ out, unsigned channels,
                  const FusedTaps tp = {}) {
@@ -361,10 +376,6 @@ __global__ void __launch_bounds__(P::threads)
     const unsigned gplane = BATCH_KERNELS ? plane : chan;
     const float *xp = x + static_cast<size_t>(plane) * H * W;
     float *op = out + static_cast<size_t>(plane) * H * W;
-    const C *gp = TAPS ? nullptr
-                       : reinterpret_cast<const C *>(gt) +
-                             static_cast<size_t>(gplane) * WH * H;
-    const float lam = TAPS ? __ldg(tp.lamv + chan) : 0.f;
     C reg[P::storage];
 
     // 1. Row R2C: x rows -> spectrum rows.
@@ -402,9 +413,10 @@ __global__ void __launch_bounds__(P::threads)
             if constexpr (TAPS) {
                 const size_t col = static_cast<size_t>(gplane) * WH + v;
                 apply_taps_column<H, ColF::elements_per_thread, ColF::stride, KH>(
-                    reg, tp.tab + col * KH, tp.twid, lam, tp.inv_hw);
+                    reg, tp.tab + col * KH, tp.twid, __ldg(tp.lamv + chan), tp.inv_hw);
             } else {
-                const C *g = gp + static_cast<size_t>(v) * H;
+                const C *g = reinterpret_cast<const C *>(gt) +
+                             (static_cast<size_t>(gplane) * WH + v) * H;
                 for (unsigned i = 0; i < ColF::elements_per_thread; ++i)
                     reg[i] = cmul(reg[i], g[threadIdx.x + i * ColF::stride]);
             }
@@ -539,7 +551,7 @@ __global__ void __launch_bounds__(P::threads)
     const C *g = reinterpret_cast<const C *>(gt) +
                  (static_cast<size_t>(gplane) * half + (active ? v : 0)) * H;
     constexpr unsigned EPT = ColF::elements_per_thread;
-    C gv[P::PREFETCH ? EPT : 1];
+    [[maybe_unused]] C gv[P::PREFETCH ? EPT : 1];
     if constexpr (P::PREFETCH) {
         for (unsigned i = 0; i < EPT; ++i)
             gv[i] = active ? g[tx + i * ColF::stride] : C{0.f, 0.f};

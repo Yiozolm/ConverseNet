@@ -7,7 +7,7 @@
 // include no ATen headers: torch's nvcc flags forbid the __half operators
 // that cuFFTDx's headers use, and those units undefine them.
 namespace converse2d::fixed_filter {
-enum Kind : int { NONE = 0, FUSED = 1, COLUMN = 2 };
+enum Kind : int { NONE = 0, FUSED = 1, COLUMN = 2, FUSED_GEN = 3 };
 constexpr int64_t kMaxGridY = 65535;
 
 // Separable tap tables for on-chip H(u, v) recomputation (odd kh in {3, 5, 7},
@@ -55,7 +55,7 @@ cudaError_t launch_fused_mixed(const void *x, const void *gt, void *out,
                                cudaStream_t stream, const TapTables *taps = nullptr,
                                int dev = -1);
 cudaError_t launch_fused_gen_mixed(const void *x, void *out, int64_t planes,
-                                   int64_t channels, MixedDtype dtype,
+                                   int64_t channels, int64_t h, int64_t w, MixedDtype dtype,
                                    bool batch_kernels, cudaStream_t stream,
                                    const TapTables *taps, int dev = -1);
 

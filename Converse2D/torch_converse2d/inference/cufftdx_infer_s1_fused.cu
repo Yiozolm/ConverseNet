@@ -39,13 +39,13 @@ struct FusedZSplitClean : FusedBase {
         constexpr unsigned warp_threads = ((FusedBase::threads + 31u) / 32u) * 32u;
         const unsigned fit_smem = dx::arch_optin_smem(sm_cc) / total_bytes;
         const unsigned fit_thr = dx::arch_max_threads_per_sm(sm_cc) / warp_threads;
-        const unsigned est_regs = 36u + 2u * FusedBase::storage + (taps ? 0u : 8u);
+        const unsigned est_regs = 44u + 2u * FusedBase::storage + (taps ? 0u : 8u);
         const unsigned fit_reg = 65536u / (warp_threads * ((est_regs + 7u) / 8u * 8u));
         const unsigned fit_st = fit_smem < fit_thr ? fit_smem : fit_thr;
         const unsigned fit = fit_st < fit_reg ? fit_st : fit_reg;
         return fit >= 3u ? 3u : (fit >= 2u ? 2u : 1u);
     }
-    static constexpr unsigned sm_cc = SM_CC;
+    [[maybe_unused]] static constexpr unsigned sm_cc = SM_CC;
 };
 
 template <class P, bool BATCH_KERNELS, bool TAPS, int KH = 3>
@@ -179,7 +179,6 @@ using ZSplit96x128 = FusedZSplitClean<dx::FusedPairs<96, 128, 12, 16, 65, ARCH>,
 using ZSplit128x64 = FusedZSplitClean<dx::FusedPairs<128, 64, 16, 8, 64, ARCH>, 35>;
 using ZSplit128x96 = FusedZSplitClean<dx::FusedPairs<128, 96, 16, 12, 64, ARCH>, 51>;
 using ZSplit128 = FusedZSplitClean<dx::FusedPairs<128, 128, 16, 16, 65, ARCH>, 67>;
-using FusedGen128x256 = dx::Fused<128, 256, 8, 16, 16, ARCH>;
 
 template <class Result, class Visitor>
 Result visit_zsplit(int64_t H, int64_t W, Result fallback, Visitor visit) {
@@ -309,19 +308,19 @@ cudaError_t launch_fused(const float *x, const void *gt, float *out,
 }
 
 int64_t fused_gen_smem(int64_t h, int64_t w) {
-    if (h == 128 && w == 256)
-        return static_cast<int64_t>(FusedGen128x256::smem_bytes);
-    return 0;
+    return dx::visit_fused_gen<ARCH>(h, w, int64_t{0}, [](auto shape) {
+        return static_cast<int64_t>(decltype(shape)::smem_bytes);
+    });
 }
 
 cudaError_t launch_fused_gen(const float *x, const void *gt, float *out,
                              int64_t planes, int64_t channels, int64_t h,
                              int64_t w, bool batch_kernels, cudaStream_t stream,
                              const TapTables *taps, int dev) {
-    if (h == 128 && w == 256)
-        return launch_gen<FusedGen128x256>(
+    return dx::visit_fused_gen<ARCH>(h, w, cudaErrorInvalidValue, [&](auto shape) {
+        return launch_gen<decltype(shape)>(
             x, gt, out, planes, channels, h, w, batch_kernels, stream, taps, dev);
-    return cudaErrorInvalidValue;
+    });
 }
 } // namespace converse2d::fixed_filter
 #else

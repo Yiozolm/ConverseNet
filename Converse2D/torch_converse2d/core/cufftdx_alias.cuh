@@ -100,7 +100,7 @@ __device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned
     C *tile = reinterpret_cast<C *>(smem);
     float2 *stab = reinterpret_cast<float2 *>(smem + P::main_bytes);
     float2 *stwid = reinterpret_cast<float2 *>(smem + P::main_bytes + P::tap_bytes);
-    float2 *suz = reinterpret_cast<float2 *>(smem + P::smem_bytes);
+    [[maybe_unused]] float2 *suz = reinterpret_cast<float2 *>(smem + P::smem_bytes);
     Part3 *part_smem = reinterpret_cast<Part3 *>(smem);
     float2 *fy_smem = reinterpret_cast<float2 *>(smem + P::part_bytes);
 

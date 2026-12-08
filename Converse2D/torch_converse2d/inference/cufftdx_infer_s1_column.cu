@@ -108,6 +108,134 @@ __global__ void __launch_bounds__(P::threads, 1)
 #endif
 }
 
+template <class P, int KH, bool USE_PDL>
+#ifdef __CUDA_ARCH__
+__global__ void __launch_bounds__(P::threads, P::min_blocks_pipe2(__CUDA_ARCH__))
+#else
+__global__ void __launch_bounds__(P::threads, 1)
+#endif
+    column_taps_tma_pipe2_kernel(const __grid_constant__ CUtensorMap tmap, const dx::PipeArgs a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    using ColF = typename P::ColF;
+    using ColI = typename P::ColI;
+    using C = typename P::complex_type;
+    constexpr unsigned H = P::height;
+    constexpr unsigned F = P::FF;
+    constexpr unsigned EPT = P::EPT_;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    C *buf0 = reinterpret_cast<C *>(smem);
+    C *buf1 = reinterpret_cast<C *>(smem + P::buf_bytes);
+    float2 *stab = reinterpret_cast<float2 *>(smem + 2u * P::buf_bytes);
+    uint64_t *mbar = reinterpret_cast<uint64_t *>(
+        smem + 2u * P::buf_bytes + P::tap_bytes);
+
+    const unsigned tid = dx::column_tid<ColF>();
+    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
+
+    if (tid == 0u) {
+        tma::tma_init_mbar(&mbar[0], 1u);
+        tma::tma_init_mbar(&mbar[1], 1u);
+        tma::tma_fence_mbar_init();
+    }
+    __syncthreads();
+
+    auto decode = [&](unsigned item, unsigned &plane, unsigned &v0) {
+        plane = item / a.groups;
+        v0 = (item - plane * a.groups) * F;
+    };
+
+    const unsigned total_items = a.items;
+    unsigned item = blockIdx.x;
+    uint64_t tok0 = 0, tok1 = 0;
+    unsigned plane_cur, v0_cur;
+    decode(item, plane_cur, v0_cur);
+    if constexpr (USE_PDL)
+        cudaGridDependencySynchronize();
+    if (tid == 0u)
+        tma::issue_s1_g2s<P>(buf0, &tmap, v0_cur, plane_cur, &mbar[0], tok0);
+
+    unsigned cur = 0u;
+    bool has_s2g_in_flight = false;
+
+    for (; item < total_items; item += gridDim.x, cur ^= 1u) {
+        C *b_cur = cur ? buf1 : buf0;
+        C *b_nxt = cur ? buf0 : buf1;
+        uint64_t *bar_cur = cur ? &mbar[1] : &mbar[0];
+        uint64_t *bar_nxt = cur ? &mbar[0] : &mbar[1];
+        decode(item, plane_cur, v0_cur);
+        const unsigned next_item = item + gridDim.x;
+        const bool has_next = next_item < total_items;
+        unsigned plane_nxt = 0u, v0_nxt = 0u;
+        if (has_next)
+            decode(next_item, plane_nxt, v0_nxt);
+
+        const unsigned v = v0_cur + f_lane;
+        const bool active = v < a.half;
+        const unsigned gplane = a.batch_kernels
+                                    ? (plane_cur + a.plane_offset)
+                                    : (plane_cur + a.plane_offset) % a.channels;
+        const unsigned valid_f =
+            (v0_cur + F <= a.half) ? F : (v0_cur < a.half ? a.half - v0_cur : 0u);
+
+        // Wait for current tile's TMA G2S.
+        if (tid == 0u)
+            tma::tma_wait_mbar(bar_cur, cur ? tok1 : tok0);
+        __syncthreads();
+
+        // Load tile from SMEM into registers + preload taps for current tile.
+        const float2 *gtab = a.tab + (static_cast<size_t>(gplane) * a.half + v0_cur) * KH;
+        for (unsigned e = tid; e < valid_f * static_cast<unsigned>(KH); e += P::threads)
+            stab[e] = __ldg(gtab + e);
+
+        C reg[P::storage];
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i)
+            reg[i] = active ? tma::tma_c_cref<P::SWIZZLE, F>(b_cur, tx + i * ColF::stride, f_lane)
+                            : C{0.f, 0.f};
+        __syncthreads(); // b_cur is now free as cuFFTDx workspace, and stab is ready
+
+        ColF().execute(reg, b_cur);
+
+        // The alternate buffer is reusable once its previous S2G has read it.
+        if (has_next && tid == 0u) {
+            if (has_s2g_in_flight)
+                tma::tma_wait_s2g_read<0>();
+            uint64_t t_new = 0;
+            tma::issue_s1_g2s<P>(b_nxt, &tmap, v0_nxt, plane_nxt, bar_nxt, t_new);
+            if (cur) tok0 = t_new; else tok1 = t_new;
+        }
+
+        if (active) {
+            const float lam = a.lamv
+                                  ? __ldg(a.lamv + ((plane_cur + a.plane_offset) % a.channels))
+                                  : a.lam;
+            dx::apply_taps_column<H, EPT, ColF::stride, KH>(
+                reg, stab + f_lane * KH, a.twid, lam, a.inv_hw, tx);
+        }
+        ColI().execute(reg, b_cur);
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i)
+            tma::tma_c_ref<P::SWIZZLE, F>(b_cur, tx + i * ColI::stride, f_lane) = reg[i];
+        tma::tma_fence_proxy_shared();
+        __syncthreads();
+
+        if (tid == 0u) {
+            tma::issue_s1_s2g<P>(b_cur, &tmap, v0_cur, plane_cur);
+            has_s2g_in_flight = true;
+        }
+    }
+
+    if (tid == 0u && has_s2g_in_flight)
+        tma::tma_wait_s2g_read<0>();
+    if constexpr (USE_PDL)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+
 template <class P>
 struct TmaColTraits {
     static constexpr bool supported = false;
@@ -116,11 +244,8 @@ struct TmaColTraits {
 template <unsigned H, unsigned EPT, unsigned F, unsigned A, bool PG, bool VIO>
 struct TmaColTraits<dx::Column<H, EPT, F, A, PG, VIO>> {
     static constexpr unsigned swz = (F == 4u) ? 32u : (F == 8u) ? 64u : (F == 16u) ? 128u : 0u;
-    static constexpr unsigned ch = tma::tma_chunk_h(H);
-    static constexpr bool supported =
-        (H >= 64u) && (swz != 0u) && (H % ch == 0u) &&
-        (ch == H || ((ch * F * 8u) % (swz * 8u)) == 0u);
-    using TmaP = tma::TmaColumn<H, EPT, F, A, supported ? swz : 0u>;
+    static constexpr bool supported = H >= 64u && tma::tma_swizzle_compatible(H, F, swz);
+    using TmaP = tma::TmaColumn<H, EPT, F, tma::kTmaDxArch, supported ? swz : 0u>;
 };
 
 using Col9 = dx::Column<9, 9, 32, ARCH>;
@@ -231,6 +356,7 @@ cudaError_t column_taps_kh(void *z, int64_t planes, int64_t channels, int64_t w,
     a.batch_kernels = batch_kernels;
     auto *zp = static_cast<float2 *>(z);
 
+    int64_t done = 0;
     if constexpr (TmaColTraits<P>::supported) {
         using TmaP = typename TmaColTraits<P>::TmaP;
         constexpr auto k_nopdl = column_taps_tma_1buf_kernel<TmaP, KH, false>;
@@ -242,7 +368,7 @@ cudaError_t column_taps_kh(void *z, int64_t planes, int64_t channels, int64_t w,
                 ? dx::configure_smem<k_pdl>(TmaP::smem_1buf, stream, dev)
                 : dx::configure_smem<k_nopdl>(TmaP::smem_1buf, stream, dev);
             if (cfg_err == cudaSuccess) {
-                for (int64_t done = 0; done < planes; done += kMaxGridY) {
+                for (; done < planes; done += kMaxGridY) {
                     const int64_t step = std::min(kMaxGridY, planes - done);
                     auto *z_step = zp + done * static_cast<int64_t>(P::height) * a.pitch;
                     CUtensorMap tmap{};
@@ -250,11 +376,30 @@ cudaError_t column_taps_kh(void *z, int64_t planes, int64_t channels, int64_t w,
                             tmap, z_step, a.half, a.pitch, P::height,
                             static_cast<unsigned>(step), TmaP::FF, TmaP::CHUNK_H,
                             tma::tma_swizzle_enum<TmaP::SWIZZLE>()) != CUDA_SUCCESS) {
-                        goto fallback_non_tma;
+                        break;
                     }
                     a.z = z_step;
                     a.items = a.groups * static_cast<unsigned>(step);
                     a.plane_offset = static_cast<unsigned>(plane_offset + done);
+                    const unsigned persistent = run_pdl
+                        ? tma::pipe2_grid<TmaP, k_pdl>(dev, a.items)
+                        : tma::pipe2_grid<TmaP, k_nopdl>(dev, a.items);
+                    if (persistent) {
+                        constexpr auto k0 = column_taps_tma_pipe2_kernel<TmaP, KH, false>;
+                        constexpr auto k1 = column_taps_tma_pipe2_kernel<TmaP, KH, true>;
+                        const auto cfg = run_pdl
+                            ? dx::configure_smem<k1>(TmaP::smem_pipe2, stream, dev)
+                            : dx::configure_smem<k0>(TmaP::smem_pipe2, stream, dev);
+                        if (cfg == cudaSuccess) {
+                            const auto err = tma::launch_optional_pdl(
+                                run_pdl ? k1 : k0, dim3(persistent), TmaP::block_dim,
+                                TmaP::smem_pipe2, stream, run_pdl, tmap, a);
+                            if (err)
+                                return err;
+                            continue;
+                        }
+                        cudaGetLastError();
+                    }
                     const dim3 grid(a.groups, static_cast<unsigned>(step));
                     const cudaError_t err = run_pdl
                         ? tma::launch_optional_pdl(k_pdl, grid, TmaP::block_dim,
@@ -264,7 +409,8 @@ cudaError_t column_taps_kh(void *z, int64_t planes, int64_t channels, int64_t w,
                     if (err)
                         return err;
                 }
-                return cudaSuccess;
+                if (done == planes)
+                    return cudaSuccess;
             }
             if (cfg_err == cudaErrorStreamCaptureUnsupported)
                 return cfg_err;
@@ -272,11 +418,10 @@ cudaError_t column_taps_kh(void *z, int64_t planes, int64_t channels, int64_t w,
         }
     }
 
-fallback_non_tma:
     if (const cudaError_t error =
             dx::configure_smem<dx::column_taps<P, KH>>(P::taps_smem_bytes, stream, dev))
         return error;
-    for (int64_t done = 0; done < planes; done += kMaxGridY) {
+    for (; done < planes; done += kMaxGridY) {
         const int64_t step = std::min(kMaxGridY, planes - done);
         a.z = zp + done * static_cast<int64_t>(P::height) * a.pitch;
         a.items = a.groups * static_cast<unsigned>(step);
@@ -311,6 +456,8 @@ Kind kind(int64_t h, int64_t w) {
         return FUSED;
     if (w >= 2 && visit_column(h, false, [](auto) { return true; }))
         return COLUMN;
+    if (fused_gen_smem(h, w) > 0)
+        return FUSED_GEN;
     return NONE;
 }
 

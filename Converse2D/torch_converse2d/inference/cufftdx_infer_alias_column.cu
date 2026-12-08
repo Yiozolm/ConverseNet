@@ -72,66 +72,13 @@ __device__ __forceinline__ void alias_scalar_store_tile(
     }
 }
 
-template <class P, int KH, bool NEAREST, bool USE_PDL>
-#ifdef __CUDA_ARCH__
-__global__ void __launch_bounds__(
-    P::threads, NEAREST ? P::nearest_min_blocks_1buf(__CUDA_ARCH__)
-                        : P::min_blocks_1buf(__CUDA_ARCH__))
-#else
-__global__ void __launch_bounds__(P::threads, 1)
-#endif
-    alias_column_taps_tma_1buf_kernel(const __grid_constant__ CUtensorMap tmap,
-                                      const __grid_constant__ CUtensorMap tmap_pad,
-                                      const dx::AliasColArgs a) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-    using ColF = typename P::ColF;
-    using ColI = typename P::ColI;
-    using C = typename P::complex_type;
-    constexpr unsigned HS = P::height;
-    constexpr unsigned S = P::S;
-    constexpr unsigned G = P::G_;
-    constexpr unsigned F = P::F;
-    constexpr unsigned H = P::H_LR;
-    constexpr unsigned EPT = P::EPT_;
-    constexpr unsigned K_SUB = P::K_SUB;
-    constexpr unsigned PADG = P::PADG;
-
-    extern __shared__ __align__(128) unsigned char smem[];
-    C *tile = reinterpret_cast<C *>(smem);
-    float2 *stab = reinterpret_cast<float2 *>(smem + P::buf_bytes);
-    float2 *stwid = reinterpret_cast<float2 *>(smem + P::buf_bytes + P::tap_bytes);
-    uint64_t *mbar = reinterpret_cast<uint64_t *>(
-        smem + P::buf_bytes + P::tap_bytes + P::twid_bytes);
-    float2 *suz = reinterpret_cast<float2 *>(smem + P::smem_1buf);
-
-    const unsigned tid = dx::column_tid<ColF>();
-    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
-    const unsigned b_lane = f_lane / G, g_lane = f_lane - b_lane * G;
-    const unsigned plane = blockIdx.y;
-    const unsigned w0 = blockIdx.x * G;
-    const unsigned gplane = a.batch_kernels
-                                ? (plane + a.plane_offset)
-                                : (plane + a.plane_offset) % a.channels;
-    const unsigned c = (plane + a.plane_offset) % a.channels;
-    const bool active = (w0 + g_lane) < a.lr_half;
-    const bool clean = tma::alias_group_is_tma_clean<S, G>(w0, a.W, a.lr_half);
-    const unsigned Ws = a.W * S;
+template <class P, int KH, bool NEAREST>
+__device__ __forceinline__ void alias_load_taps_smem(
+    const dx::AliasColArgs &a, float2 *stab, float2 *suz, unsigned tid,
+    unsigned gplane, unsigned w0) {
+    constexpr unsigned F = P::F, G = P::G_;
+    const unsigned Ws = a.W * P::S;
     const unsigned Ws_half = Ws / 2u;
-    const unsigned last_v_lo = w0 + (S - 1u) * a.W;
-    const unsigned last_v_hi = last_v_lo + (G - 1u);
-    const unsigned last_x = (last_v_lo > Ws_half) ? (Ws - last_v_hi) : last_v_lo;
-    const bool last_odd = clean && ((last_x & 1u) != 0u);
-    const bool my_is_odd_last = last_odd && (b_lane == S - 1u);
-    const bool branch_mirrored = clean && ((w0 + b_lane * a.W) > Ws_half);
-    const unsigned g_smem = branch_mirrored ? (G - 1u - g_lane) : g_lane;
-
-    C *zp = reinterpret_cast<C *>(a.z) + static_cast<size_t>(plane) * HS * a.pitch;
-    const float2 *fyp = a.fy + static_cast<size_t>(plane) * H * a.lr_half;
-
-    if (tid == 0u) {
-        tma::tma_init_mbar(mbar, 1u);
-        tma::tma_fence_mbar_init();
-    }
     if (tid < F) {
         const unsigned b = tid / G, g = tid - b * G;
         const unsigned w = w0 + g;
@@ -159,65 +106,17 @@ __global__ void __launch_bounds__(P::threads, 1)
             }
         }
     }
-    for (unsigned e = tid; e < P::TW_N; e += P::threads)
-        stwid[e] = __ldg(&a.twid[e]);
-    __syncthreads();
+}
 
-    if constexpr (USE_PDL) {
-        cudaGridDependencySynchronize();
-    }
-
-    dx::Part3 *part_smem = reinterpret_cast<dx::Part3 *>(smem);
-    float2 *fy_smem = reinterpret_cast<float2 *>(smem + P::part_bytes);
-    const auto load_fy = [&] {
-        for (unsigned e = tid; e < H * G; e += P::threads) {
-            const unsigned h = e / G, g = e - h * G;
-            if (w0 + g < a.lr_half)
-                fy_smem[h * PADG + g] =
-                    __ldg(fyp + static_cast<size_t>(h) * a.lr_half + w0 + g);
-        }
-    };
-
-    C reg[P::storage];
-    if constexpr (NEAREST) {
-#pragma unroll
-        for (unsigned i = 0; i < EPT; ++i)
-            reg[i] = C{0.f, 0.f};
-        load_fy();
-        __syncthreads();
-    } else {
-        if (clean) {
-            if (tid == 0u) {
-                uint64_t tok = 0;
-                tma::issue_alias_g2s<P>(tile, &tmap, &tmap_pad, w0, plane, a.W, true, mbar, tok);
-                tma::tma_wait_mbar(mbar, tok);
-            }
-        } else {
-            alias_scalar_load_tile<P>(tile, zp, tid, w0, a.W, a.lr_half, a.pitch);
-        }
-        __syncthreads();
-
-        const C *my_slab = tile + b_lane * P::slab_elems;
-#pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) {
-            const unsigned row = tx + i * P::TX;
-            C val{0.f, 0.f};
-            if (active) {
-                if (my_is_odd_last)
-                    val = my_slab[row * P::G_PAD + (g_smem + 1u)];
-                else
-                    val = tma::tma_c_cref<P::SWIZZLE, G>(my_slab, row, g_smem);
-                if (branch_mirrored)
-                    val.y = -val.y;
-            }
-            reg[i] = val;
-        }
-        __syncthreads();
-        ColF().execute(reg, tile);
-        __syncthreads();
-        load_fy();
-    }
-
+template <class P, int KH, bool NEAREST>
+__device__ __forceinline__ void alias_spectral_solve(
+    typename P::complex_type (&reg)[P::storage], const float2 *stab, const float2 *stwid,
+    const float2 *suz, const float2 *fy_smem, dx::Part3 *part_smem,
+    const dx::AliasColArgs &a, unsigned tx, unsigned f_lane, unsigned g_lane,
+    unsigned c, bool active) {
+    using C = typename P::complex_type;
+    constexpr unsigned HS = P::height, S = P::S, G = P::G_, F = P::F;
+    constexpr unsigned EPT = P::EPT_, K_SUB = P::K_SUB, PADG = P::PADG;
     float2 fb_reg[EPT];
     float2 fy_reg[NEAREST ? K_SUB : 1];
     if (active) {
@@ -310,6 +209,128 @@ __global__ void __launch_bounds__(P::threads, 1)
         }
     }
     __syncthreads();
+}
+
+template <class P, int KH, bool NEAREST, bool USE_PDL>
+#ifdef __CUDA_ARCH__
+__global__ void __launch_bounds__(
+    P::threads, NEAREST ? P::nearest_min_blocks_1buf(__CUDA_ARCH__)
+                        : P::min_blocks_1buf(__CUDA_ARCH__))
+#else
+__global__ void __launch_bounds__(P::threads, 1)
+#endif
+    alias_column_taps_tma_1buf_kernel(const __grid_constant__ CUtensorMap tmap,
+                                      const __grid_constant__ CUtensorMap tmap_pad,
+                                      const dx::AliasColArgs a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    using ColF = typename P::ColF;
+    using ColI = typename P::ColI;
+    using C = typename P::complex_type;
+    constexpr unsigned HS = P::height;
+    constexpr unsigned S = P::S;
+    constexpr unsigned G = P::G_;
+    constexpr unsigned H = P::H_LR;
+    constexpr unsigned EPT = P::EPT_;
+    constexpr unsigned PADG = P::PADG;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    C *tile = reinterpret_cast<C *>(smem);
+    float2 *stab = reinterpret_cast<float2 *>(smem + P::buf_bytes);
+    float2 *stwid = reinterpret_cast<float2 *>(smem + P::buf_bytes + P::tap_bytes);
+    uint64_t *mbar = reinterpret_cast<uint64_t *>(
+        smem + P::buf_bytes + P::tap_bytes + P::twid_bytes);
+    float2 *suz = reinterpret_cast<float2 *>(smem + P::smem_1buf);
+
+    const unsigned tid = dx::column_tid<ColF>();
+    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
+    const unsigned b_lane = f_lane / G, g_lane = f_lane - b_lane * G;
+    const unsigned plane = blockIdx.y;
+    const unsigned w0 = blockIdx.x * G;
+    const unsigned gplane = a.batch_kernels
+                                ? (plane + a.plane_offset)
+                                : (plane + a.plane_offset) % a.channels;
+    const unsigned c = (plane + a.plane_offset) % a.channels;
+    const bool active = (w0 + g_lane) < a.lr_half;
+    const bool clean = tma::alias_group_is_tma_clean<S, G>(w0, a.W, a.lr_half);
+    const unsigned Ws = a.W * S;
+    const unsigned Ws_half = Ws / 2u;
+    const unsigned last_v_lo = w0 + (S - 1u) * a.W;
+    const unsigned last_v_hi = last_v_lo + (G - 1u);
+    const unsigned last_x = (last_v_lo > Ws_half) ? (Ws - last_v_hi) : last_v_lo;
+    const bool last_odd = clean && ((last_x & 1u) != 0u);
+    const bool my_is_odd_last = last_odd && (b_lane == S - 1u);
+    const bool branch_mirrored = clean && ((w0 + b_lane * a.W) > Ws_half);
+    const unsigned g_smem = branch_mirrored ? (G - 1u - g_lane) : g_lane;
+
+    C *zp = reinterpret_cast<C *>(a.z) + static_cast<size_t>(plane) * HS * a.pitch;
+    const float2 *fyp = a.fy + static_cast<size_t>(plane) * H * a.lr_half;
+
+    if (tid == 0u) {
+        tma::tma_init_mbar(mbar, 1u);
+        tma::tma_fence_mbar_init();
+    }
+    alias_load_taps_smem<P, KH, NEAREST>(a, stab, suz, tid, gplane, w0);
+    for (unsigned e = tid; e < P::TW_N; e += P::threads)
+        stwid[e] = __ldg(&a.twid[e]);
+    __syncthreads();
+
+    if constexpr (USE_PDL) {
+        cudaGridDependencySynchronize();
+    }
+
+    dx::Part3 *part_smem = reinterpret_cast<dx::Part3 *>(smem);
+    float2 *fy_smem = reinterpret_cast<float2 *>(smem + P::part_bytes);
+    const auto load_fy = [&] {
+        for (unsigned e = tid; e < H * G; e += P::threads) {
+            const unsigned h = e / G, g = e - h * G;
+            if (w0 + g < a.lr_half)
+                fy_smem[h * PADG + g] =
+                    __ldg(fyp + static_cast<size_t>(h) * a.lr_half + w0 + g);
+        }
+    };
+
+    C reg[P::storage];
+    if constexpr (NEAREST) {
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i)
+            reg[i] = C{0.f, 0.f};
+        load_fy();
+        __syncthreads();
+    } else {
+        if (clean) {
+            if (tid == 0u) {
+                uint64_t tok = 0;
+                tma::issue_alias_g2s<P>(tile, &tmap, &tmap_pad, w0, plane, a.W, true, mbar, tok);
+                tma::tma_wait_mbar(mbar, tok);
+            }
+        } else {
+            alias_scalar_load_tile<P>(tile, zp, tid, w0, a.W, a.lr_half, a.pitch);
+        }
+        __syncthreads();
+
+        const C *my_slab = tile + b_lane * P::slab_elems;
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i) {
+            const unsigned row = tx + i * P::TX;
+            C val{0.f, 0.f};
+            if (active) {
+                if (my_is_odd_last)
+                    val = my_slab[row * P::G_PAD + (g_smem + 1u)];
+                else
+                    val = tma::tma_c_cref<P::SWIZZLE, G>(my_slab, row, g_smem);
+                if (branch_mirrored)
+                    val.y = -val.y;
+            }
+            reg[i] = val;
+        }
+        __syncthreads();
+        ColF().execute(reg, tile);
+        __syncthreads();
+        load_fy();
+    }
+
+    alias_spectral_solve<P, KH, NEAREST>(reg, stab, stwid, suz, fy_smem, part_smem,
+                                         a, tx, f_lane, g_lane, c, active);
 
     ColI().execute(reg, tile);
     __syncthreads();
@@ -349,6 +370,192 @@ __global__ void __launch_bounds__(P::threads, 1)
 #endif
 }
 
+template <class P, int KH, bool USE_PDL>
+#ifdef __CUDA_ARCH__
+__global__ void __launch_bounds__(P::threads, P::min_blocks_pipe2(__CUDA_ARCH__))
+#else
+__global__ void __launch_bounds__(P::threads, 1)
+#endif
+    alias_column_taps_tma_pipe2_kernel(const __grid_constant__ CUtensorMap tmap,
+                                const __grid_constant__ CUtensorMap tmap_pad,
+                                const dx::AliasColArgs a,
+                                unsigned groups, unsigned total_items) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (P::smem_pipe2 <= dx::arch_optin_smem(__CUDA_ARCH__) &&
+                  dx::column_fft_factor(P::height) == 0u && P::EPT_ < 24u) {
+        using ColF = typename P::ColF;
+        using ColI = typename P::ColI;
+        using C = typename P::complex_type;
+        constexpr unsigned EPT = P::EPT_;
+
+        extern __shared__ __align__(128) unsigned char smem[];
+        C *buf0 = reinterpret_cast<C *>(smem);
+        C *buf1 = reinterpret_cast<C *>(smem + P::buf_bytes);
+        float2 *stab = reinterpret_cast<float2 *>(smem + 2u * P::buf_bytes);
+        float2 *stwid = reinterpret_cast<float2 *>(smem + 2u * P::buf_bytes + P::tap_bytes);
+        uint64_t *mbar = reinterpret_cast<uint64_t *>(
+            smem + 2u * P::buf_bytes + P::tap_bytes + P::twid_bytes);
+        // Two mbarriers and the issuing thread's phase tokens share the reserved tail.
+        uint64_t *tokens = mbar + 2;
+
+        const unsigned tid = dx::column_tid<ColF>();
+        const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
+        const unsigned b_lane = f_lane / P::G_, g_lane = f_lane - b_lane * P::G_;
+        const unsigned Ws = a.W * P::S;
+        const unsigned Ws_half = Ws / 2u;
+
+        // Load vertical twiddles ONCE per persistent CTA!
+        for (unsigned e = tid; e < P::TW_N; e += P::threads)
+            stwid[e] = __ldg(&a.twid[e]);
+
+        if (tid == 0u) {
+            tma::tma_init_mbar(&mbar[0], 1u);
+            tma::tma_init_mbar(&mbar[1], 1u);
+            tma::tma_fence_mbar_init();
+        }
+        __syncthreads();
+
+        auto decode = [&](unsigned item, unsigned &plane, unsigned &w0) {
+            plane = item / groups;
+            w0 = (item - plane * groups) * P::G_;
+        };
+
+        if constexpr (USE_PDL)
+            cudaGridDependencySynchronize();
+        if (tid == 0u) {
+            unsigned plane, w0;
+            decode(blockIdx.x, plane, w0);
+            const bool clean = tma::alias_group_is_tma_clean<P::S, P::G_>(w0, a.W, a.lr_half);
+            tma::issue_alias_g2s<P>(buf0, &tmap, &tmap_pad, w0, plane, a.W, clean, &mbar[0], tokens[0]);
+        }
+
+        unsigned cur = 0u;
+        for (unsigned item = blockIdx.x; item < total_items; item += gridDim.x, cur ^= 1u) {
+            C *b_cur = cur ? buf1 : buf0;
+            unsigned plane_cur, w0_cur;
+            decode(item, plane_cur, w0_cur);
+            const bool clean_cur = tma::alias_group_is_tma_clean<P::S, P::G_>(w0_cur, a.W, a.lr_half);
+
+            const unsigned next_item = item + gridDim.x;
+            const bool has_next = next_item < total_items;
+
+            const unsigned gplane = a.batch_kernels
+                                        ? (plane_cur + a.plane_offset)
+                                        : (plane_cur + a.plane_offset) % a.channels;
+            const unsigned c = (plane_cur + a.plane_offset) % a.channels;
+            const bool active = (w0_cur + g_lane) < a.lr_half;
+            const unsigned last_v_lo = w0_cur + (P::S - 1u) * a.W;
+            const unsigned last_v_hi = last_v_lo + (P::G_ - 1u);
+            const unsigned last_x = (last_v_lo > Ws_half) ? (Ws - last_v_hi) : last_v_lo;
+            const bool last_odd = clean_cur && ((last_x & 1u) != 0u);
+            const bool my_is_odd_last = last_odd && (b_lane == P::S - 1u);
+            const bool branch_mirrored = clean_cur && ((w0_cur + b_lane * a.W) > Ws_half);
+            const unsigned g_smem = branch_mirrored ? (P::G_ - 1u - g_lane) : g_lane;
+
+            C *zp = reinterpret_cast<C *>(a.z) + static_cast<size_t>(plane_cur) * P::height * a.pitch;
+            const float2 *fyp = a.fy + static_cast<size_t>(plane_cur) * P::H_LR * a.lr_half;
+
+            if (tid == 0u)
+                tma::tma_wait_mbar(&mbar[cur], tokens[cur]);
+            __syncthreads();
+
+            if (!clean_cur) {
+                alias_scalar_load_tile<P>(b_cur, zp, tid, w0_cur, a.W, a.lr_half, a.pitch);
+                __syncthreads();
+            }
+
+            alias_load_taps_smem<P, KH, false>(a, stab, nullptr, tid, gplane, w0_cur);
+
+            C reg[P::storage];
+            const C *my_slab = b_cur + b_lane * P::slab_elems;
+#pragma unroll
+            for (unsigned i = 0; i < EPT; ++i) {
+                const unsigned row = tx + i * P::TX;
+                C val{0.f, 0.f};
+                if (active) {
+                    if (my_is_odd_last) {
+                        val = my_slab[row * P::G_PAD + (g_smem + 1u)];
+                    } else {
+                        val = tma::tma_c_cref<P::SWIZZLE, P::G_>(my_slab, row, g_smem);
+                    }
+                    if (branch_mirrored)
+                        val.y = -val.y;
+                }
+                reg[i] = val;
+            }
+            __syncthreads();
+
+            ColF().execute(reg, b_cur);
+            __syncthreads();
+
+            // The alternate buffer is reusable once its previous S2G has read it.
+            if (has_next && tid == 0u) {
+                unsigned plane_nxt, w0_nxt;
+                decode(next_item, plane_nxt, w0_nxt);
+                const bool clean_nxt = tma::alias_group_is_tma_clean<P::S, P::G_>(w0_nxt, a.W, a.lr_half);
+                tma::tma_wait_s2g_read<0>();
+                const unsigned next = cur ^ 1u;
+                C *b_nxt = next ? buf1 : buf0;
+                tma::issue_alias_g2s<P>(b_nxt, &tmap, &tmap_pad, w0_nxt, plane_nxt, a.W,
+                                       clean_nxt, &mbar[next], tokens[next]);
+            }
+
+            auto *part_smem = reinterpret_cast<dx::Part3 *>(b_cur);
+            auto *fy_smem = reinterpret_cast<float2 *>(reinterpret_cast<unsigned char *>(b_cur) + P::part_bytes);
+            for (unsigned e = tid; e < P::H_LR * P::G_; e += P::threads) {
+                const unsigned h = e / P::G_, g = e - h * P::G_;
+                if (w0_cur + g < a.lr_half)
+                    fy_smem[h * P::PADG + g] =
+                        __ldg(fyp + static_cast<size_t>(h) * a.lr_half + w0_cur + g);
+            }
+            alias_spectral_solve<P, KH, false>(reg, stab, stwid, nullptr, fy_smem, part_smem,
+                                              a, tx, f_lane, g_lane, c, active);
+
+            ColI().execute(reg, b_cur);
+            __syncthreads();
+
+            C *my_out_slab = b_cur + b_lane * P::slab_elems;
+            if (active) {
+#pragma unroll
+                for (unsigned i = 0; i < EPT; ++i) {
+                    const unsigned row = tx + i * P::TX;
+                    C val = reg[i];
+                    if (branch_mirrored)
+                        val.y = -val.y;
+                    if (my_is_odd_last) {
+                        my_out_slab[row * P::G_ + g_smem] = val;
+                    } else {
+                        tma::tma_c_ref<P::SWIZZLE, P::G_>(my_out_slab, row, g_smem) = val;
+                    }
+                }
+            }
+            if (clean_cur) {
+                tma::tma_fence_proxy_shared();
+                __syncthreads();
+                if (tid == 0u) {
+                    tma::issue_alias_s2g_even<P>(b_cur, &tmap, w0_cur, plane_cur, a.W);
+                }
+                if (last_odd) {
+                    tma::alias_store_odd_mirrored_branch<P>(b_cur + (P::S - 1u) * P::slab_elems,
+                                                       zp, tid, last_x, a.pitch);
+                    __syncthreads();
+                }
+            } else {
+                __syncthreads();
+                alias_scalar_store_tile<P>(b_cur, zp, tid, w0_cur, a.W, a.lr_half, a.pitch);
+                __syncthreads();
+            }
+        }
+
+        if (tid == 0u)
+            tma::tma_wait_s2g_read<0>();
+        if constexpr (USE_PDL)
+            cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+}
+
+
 template <class P>
 struct TmaAliasTraits {
     static constexpr bool supported = false;
@@ -357,11 +564,8 @@ struct TmaAliasTraits {
 template <unsigned HS, unsigned S, unsigned G, unsigned A, unsigned EPT>
 struct TmaAliasTraits<dx::AliasColumn<HS, S, G, A, EPT>> {
     static constexpr unsigned swz = (G == 4u) ? 32u : (G == 8u) ? 64u : 0u;
-    static constexpr unsigned ch = tma::tma_chunk_h(HS);
-    static constexpr bool supported =
-        (HS >= 64u) && (HS <= 1024u) && (swz != 0u) && (HS % ch == 0u) &&
-        (ch == HS || ((ch * G * 8u) % (swz * 8u)) == 0u);
-    using TmaP = tma::TmaAliasColumn<HS, S, G, A, EPT, supported ? swz : 0u>;
+    static constexpr bool supported = HS >= 64u && HS <= 1024u && tma::tma_swizzle_compatible(HS, G, swz);
+    using TmaP = tma::TmaAliasColumn<HS, S, G, tma::kTmaDxArch, EPT, supported ? swz : 0u>;
 };
 
 using AliasS2H16 = dx::AliasColumn<16, 2, 8, ARCH, 4>;
@@ -421,6 +625,7 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
     auto *z_base = static_cast<float2 *>(z);
     auto *fy_base = static_cast<const float2 *>(fy);
 
+    int64_t done = 0;
     if constexpr (TmaAliasTraits<P>::supported) {
         using TmaP = typename TmaAliasTraits<P>::TmaP;
         constexpr unsigned tma_smem = NEAREST ? TmaP::nearest_smem_1buf : TmaP::smem_1buf;
@@ -434,7 +639,7 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
                 ? dx::configure_smem<k_pdl>(tma_smem, stream, dev)
                 : dx::configure_smem<k_nopdl>(tma_smem, stream, dev);
             if (cfg_err == cudaSuccess) {
-                for (int64_t done = 0; done < planes; done += kMaxGridY) {
+                for (; done < planes; done += kMaxGridY) {
                     const int64_t step = std::min(kMaxGridY, planes - done);
                     auto *z_step = z_base + done * hs * p;
                     CUtensorMap tmap{}, tmap_pad{};
@@ -446,11 +651,34 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
                             tmap_pad, z_step, a.hr_half, a.pitch, static_cast<unsigned>(hs),
                             static_cast<unsigned>(step), TmaP::G_PAD, TmaP::CHUNK_H,
                             CU_TENSOR_MAP_SWIZZLE_NONE) != CUDA_SUCCESS) {
-                        goto fallback_non_tma;
+                        break;
                     }
                     a.z = z_step;
                     a.fy = fy_base + done * h * a.lr_half;
                     a.plane_offset = static_cast<unsigned>(plane_offset + done);
+                    if constexpr (!NEAREST && dx::column_fft_factor(TmaP::height) == 0u &&
+                                  TmaP::EPT_ < 24u) {
+                        const unsigned items = groups * static_cast<unsigned>(step);
+                        const unsigned persistent = run_pdl
+                            ? tma::pipe2_grid<TmaP, k_pdl>(dev, items)
+                            : tma::pipe2_grid<TmaP, k_nopdl>(dev, items);
+                        if (persistent) {
+                            constexpr auto k0 = alias_column_taps_tma_pipe2_kernel<TmaP, KH, false>;
+                            constexpr auto k1 = alias_column_taps_tma_pipe2_kernel<TmaP, KH, true>;
+                            const auto cfg = run_pdl
+                                ? dx::configure_smem<k1>(TmaP::smem_pipe2, stream, dev)
+                                : dx::configure_smem<k0>(TmaP::smem_pipe2, stream, dev);
+                            if (cfg == cudaSuccess) {
+                                const auto err = tma::launch_optional_pdl(
+                                    run_pdl ? k1 : k0, dim3(persistent), TmaP::block_dim,
+                                    TmaP::smem_pipe2, stream, run_pdl, tmap, tmap_pad, a, groups, items);
+                                if (err)
+                                    return err;
+                                continue;
+                            }
+                            cudaGetLastError();
+                        }
+                    }
                     const dim3 grid(groups, static_cast<unsigned>(step));
                     const cudaError_t err = run_pdl
                         ? tma::launch_optional_pdl(k_pdl, grid, TmaP::block_dim,
@@ -460,7 +688,8 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
                     if (err)
                         return err;
                 }
-                return cudaSuccess;
+                if (done == planes)
+                    return cudaSuccess;
             }
             if (cfg_err == cudaErrorStreamCaptureUnsupported)
                 return cfg_err;
@@ -468,7 +697,6 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
         }
     }
 
-fallback_non_tma:
     constexpr unsigned smem = NEAREST ? P::nearest_smem_bytes : P::smem_bytes;
     cudaError_t error;
     const auto kernel = [&] {
@@ -479,7 +707,7 @@ fallback_non_tma:
     }();
     if (error)
         return error;
-    for (int64_t done = 0; done < planes; done += kMaxGridY) {
+    for (; done < planes; done += kMaxGridY) {
         const int64_t step = std::min(kMaxGridY, planes - done);
         a.z = z_base + done * hs * p;
         a.fy = fy_base + done * h * a.lr_half;
