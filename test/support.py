@@ -99,9 +99,18 @@ class training_path_scope:
 
 def profiled(call):
     """Inspect CPU dispatcher events for routing, never performance timing."""
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+    # Include CUDA activity when available so Linux PyTorch 2.11+cu130 Kineto
+    # (SyncActivityProfilerHandler) does not lock the process into CPU-only mode
+    # for later CUDA-kernel profiling tests.
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if CUDA_BUILD:
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
+    with torch.profiler.profile(activities=activities) as trace:
         output = call()
-    return output, {event.key for event in trace.key_averages()}
+    return output, {
+        event.key for event in trace.key_averages()
+        if event.device_type == torch.autograd.DeviceType.CPU
+    }
 
 
 def fixture(scale, *, kb=1, kc=3, dtype=torch.float32, weak=None):

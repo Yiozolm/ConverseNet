@@ -32,6 +32,7 @@ bool cublaslt_enabled() {
 
 at::Tensor fallback_linear(const at::Tensor& x, const at::Tensor& w,
                            const c10::optional<at::Tensor>& bias, bool fuse_gelu) {
+    const at::NoTF32Guard strict_fp32;
     at::Tensor y = at::linear(x, w, bias);
     if (fuse_gelu) return at::gelu(y);
     return y;
@@ -39,6 +40,7 @@ at::Tensor fallback_linear(const at::Tensor& x, const at::Tensor& w,
 
 at::Tensor fallback_mm(const at::Tensor& a, const at::Tensor& b,
                        const c10::optional<at::Tensor>& bias, bool fuse_gelu) {
+    const at::NoTF32Guard strict_fp32;
     at::Tensor y = at::mm(a, b);
     if (bias.has_value() && bias->defined()) y.add_(*bias);
     if (fuse_gelu) return at::gelu(y);
@@ -167,7 +169,8 @@ bool run_lt_gemm(
     const void* bias_ptr, cudaDataType_t bias_dt,
     float alpha, float beta,
     const at::TensorOptions& byte_opts, const at::TensorOptions& out_opts,
-    const at::Tensor* wgrad_dy = nullptr, const at::Tensor* wgrad_x = nullptr) {
+    const at::Tensor* aten_a = nullptr, const at::Tensor* aten_b = nullptr,
+    const at::Tensor* aten_bias = nullptr) {
     CachedAlgo chosen;
     {
         auto& cache = lt_cache();
@@ -256,10 +259,11 @@ bool run_lt_gemm(
                 ? at::zeros({D_cols, D_rows}, out_opts)
                 : at::empty({D_cols, D_rows}, out_opts);
             const int probe_limit = std::min(returned, 12);
+            const bool is_wgrad = (key.op_kind == 2);
             // A faster wgrad can change accumulation error by widening the
             // reduction partition. Keep at least the heuristic's split count.
             int32_t min_split_k = 0;
-            if (wgrad_dy && (results[0].state != CUBLAS_STATUS_SUCCESS ||
+            if (is_wgrad && (results[0].state != CUBLAS_STATUS_SUCCESS ||
                 cublasLtMatmulAlgoConfigGetAttribute(
                     &results[0].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &min_split_k,
                     sizeof(min_split_k), nullptr) != CUBLAS_STATUS_SUCCESS)) {
@@ -324,16 +328,35 @@ bool run_lt_gemm(
                     best_idx = i;
                 }
             }
-            // ATen can choose a faster FP32 split-K configuration for a tall wgrad.
-            if (events_ok && best_idx >= 0 && wgrad_dy && A_dt == CUDA_R_32F) {
+            // Empirically compare the winning cuBLASLt kernel against the zero-cast
+            // ATen fallback (covers Ampere FP32 BIAS epilogue regressions, Turing
+            // GELU_BIAS epilogue fallbacks, and Hopper tall FP32 wgrad split-K).
+            if (events_ok && best_idx >= 0 && aten_a && aten_b &&
+                (!is_wgrad || A_dt == CUDA_R_32F)) {
                 const at::NoGradGuard no_grad;
                 const at::NoTF32Guard strict_fp32;
-                const auto dy_t = wgrad_dy->t();
+                at::Tensor bench_gelu;
+                if (key.fuse_gelu) bench_gelu = at::empty_like(bench_out);
                 const auto launch_aten = [&] {
-                    if (beta == 0.0f) {
-                        at::mm_out(bench_out, dy_t, *wgrad_x);
+                    if (key.op_kind == 0) {
+                        const auto wt = aten_b->t();
+                        if (aten_bias) {
+                            at::addmm_out(bench_out, *aten_bias, *aten_a, wt);
+                        } else {
+                            at::mm_out(bench_out, *aten_a, wt);
+                        }
+                        if (key.fuse_gelu) at::gelu_out(bench_gelu, bench_out);
+                    } else if (key.op_kind == 1) {
+                        at::mm_out(bench_out, *aten_a, *aten_b);
+                        if (aten_bias) bench_out.add_(*aten_bias);
+                        if (key.fuse_gelu) at::gelu_out(bench_gelu, bench_out);
                     } else {
-                        bench_out.addmm_(dy_t, *wgrad_x);
+                        const auto dy_t = aten_a->t();
+                        if (beta == 0.0f) {
+                            at::mm_out(bench_out, dy_t, *aten_b);
+                        } else {
+                            bench_out.addmm_(dy_t, *aten_b);
+                        }
                     }
                     return true;
                 };
@@ -399,7 +422,8 @@ at::Tensor pointwise_lt_linear(
                 x.const_data_ptr(), dt, K, M, K,
                 out.data_ptr(), out.data_ptr(), dt, N, M, N,
                 has_bias ? bias->const_data_ptr() : nullptr, dt,
-                1.0f, 0.0f, byte_opts, x.options())) {
+                1.0f, 0.0f, byte_opts, x.options(),
+                &x, &w, has_bias ? &(*bias) : nullptr)) {
             return out;
         }
     }
@@ -436,7 +460,8 @@ at::Tensor pointwise_lt_mm(
                 a.const_data_ptr(), dt, K, M, K,
                 out.data_ptr(), out.data_ptr(), dt, N, M, N,
                 has_bias ? bias->const_data_ptr() : nullptr, dt,
-                1.0f, 0.0f, byte_opts, a.options())) {
+                1.0f, 0.0f, byte_opts, a.options(),
+                &a, &b, has_bias ? &(*bias) : nullptr)) {
             return out;
         }
     }

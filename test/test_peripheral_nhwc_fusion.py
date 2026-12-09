@@ -186,11 +186,39 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
         x_raw = torch.randn((2, 64, 32, 32), generator=g, device="cuda")
         up = torch.randn_like(x_raw)
 
-        # Reference with peripheral fusion disabled
+        # Reference with peripheral fusion disabled + independent FP64 reference
+        # (Converse2D deconvolution amplifies 1e-6 IEEE-FP32 cuDNN/cuBLAS diffs).
         with patch.dict(os.environ, {"CONVERSE2D_PERIPHERAL_FUSION": "0"}):
             x_ref = x_raw.clone().requires_grad_(True)
             y_ref = block(x_ref)
             grads_ref = torch.autograd.grad(y_ref, (x_ref, *block.parameters()), up)
+
+        from models.converse_core import converse2d_reference
+        p64 = {n: p.detach().double().requires_grad_(True) for n, p in block.named_parameters()}
+        x64 = x_raw.detach().double().requires_grad_(True)
+        def ln64(t, w, b, eps):
+            return F.layer_norm(t.permute(0, 2, 3, 1), (w.numel(),), w, b, eps).permute(0, 3, 1, 2)
+        h64 = ln64(x64, p64["conv1.0.weight"], p64["conv1.0.bias"], float(block.conv1[0].eps))
+        h64 = F.gelu(F.conv2d(h64, p64["conv1.1.weight"], p64["conv1.1.bias"]))
+        pad = int(block.conv1[3].padding)
+        hp = F.pad(h64, (pad, pad, pad, pad), mode=block.conv1[3].padding_mode)
+        hc = converse2d_reference(hp, hp, p64["conv1.3.weight"], p64["conv1.3.bias"], 1, float(block.conv1[3].eps))
+        h64 = hc[..., pad:-pad, pad:-pad] if pad else hc
+        h64 = F.conv2d(F.gelu(h64), p64["conv1.5.weight"], p64["conv1.5.bias"])
+        x1_64 = p64["alpha1"] * h64 + x64
+        h2_64 = ln64(x1_64, p64["conv2.0.weight"], p64["conv2.0.bias"], float(block.conv2[0].eps))
+        h2_64 = F.conv2d(F.gelu(F.conv2d(h2_64, p64["conv2.1.weight"], p64["conv2.1.bias"])),
+                         p64["conv2.3.weight"], p64["conv2.3.bias"])
+        y64 = p64["alpha2"] * h2_64 + x1_64
+        grads_64 = torch.autograd.grad(y64, (x64, *(p64[n] for n, _ in block.named_parameters())), up.double())
+
+        def check_grads(grads_cand):
+            for gt, gr, g64 in zip(grads_cand, grads_ref, grads_64):
+                try:
+                    torch.testing.assert_close(gt, gr, atol=5e-5, rtol=5e-5)
+                except AssertionError:
+                    report = comparison(gt, gr, g64)
+                    self.assertTrue(report["passed"], report)
 
         # Verify none, ffn, full recomputation are bitwise identical to each other & match reference
         mode_outputs = {}
@@ -201,8 +229,7 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
                 grads_t = torch.autograd.grad(y_t, (x_t, *block.parameters()), up)
                 mode_outputs[mode] = (y_t, *grads_t)
                 torch.testing.assert_close(y_t, y_ref, atol=2e-5, rtol=2e-5)
-                for gt, gr in zip(grads_t, grads_ref):
-                    torch.testing.assert_close(gt, gr, atol=5e-5, rtol=5e-5)
+                check_grads(grads_t)
 
         for mode in ("ffn", "full"):
             for a, b in zip(mode_outputs[mode], mode_outputs["none"]):
@@ -214,8 +241,7 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
             y_nn = block(x_nn)
             grads_nn = torch.autograd.grad(y_nn, (x_nn, *block.parameters()), up)
             torch.testing.assert_close(y_nn, y_ref, atol=2e-5, rtol=2e-5)
-            for gt, gr in zip(grads_nn, grads_ref):
-                torch.testing.assert_close(gt, gr, atol=5e-5, rtol=5e-5)
+            check_grads(grads_nn)
 
         # Verify higher-order create_graph=True fallback
         x_ho = x_raw[:1, :, :16, :16].clone().requires_grad_(True)
