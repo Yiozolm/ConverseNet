@@ -1,6 +1,7 @@
 #include "pointwise_wgrad.h"
 #include <algorithm>
 #include <cstdint>
+#include <cuda_pipeline_primitives.h>
 #include <cuda_runtime.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
@@ -39,25 +40,23 @@ static_assert(kThreads == 16 * 16, "thread grid is 16 (m) x 16 (n)");
 static_assert(kTileM == 8 * 16 && kTileN == 4 * 16, "each thread owns 8 x 4 outputs");
 
 __device__ __forceinline__ void cp_async4(float* smem, const float* global, bool valid) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem));
-    const int bytes = valid ? 4 : 0; // src-size 0 zero-fills without reading
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(global), "r"(bytes));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __pipeline_memcpy_async(smem, global, 4, valid ? 0 : 4);
 #else
     *smem = valid ? *global : 0.f;
 #endif
 }
 
 __device__ __forceinline__ void cp_async_commit() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __pipeline_commit();
 #endif
 }
 
 template <int Pending>
 __device__ __forceinline__ void cp_async_wait() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(Pending));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __pipeline_wait_prior(Pending);
 #endif
 }
 
@@ -139,29 +138,31 @@ pointwise_wgrad_partials(const float* __restrict__ a, const float* __restrict__ 
         }
         const float* as = smem + (t % kStages) * kStageFloats;
         const float* bs = as + kTileM * kLd;
+#pragma unroll 1
+        for (int kc = 0; kc < kTileK; kc += kChain) {
 #pragma unroll
-        for (int k = 0; k < kTileK; ++k) {
-            float av[8], bv[4];
+            for (int kk = 0; kk < kChain; ++kk) {
+                const int k = kc + kk;
+                float av[8], bv[4];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) av[i] = as[(tm + 16 * i) * kLd + k];
+                for (int i = 0; i < 8; ++i) av[i] = as[(tm + 16 * i) * kLd + k];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) bv[j] = bs[(4 * tn + j) * kLd + k];
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-#pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
-            if ((k + 1) % kChain == 0) {
+                for (int j = 0; j < 4; ++j) bv[j] = bs[(4 * tn + j) * kLd + k];
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        float sum, err;
-                        two_sum(hi[i][j], acc[i][j], sum, err);
-                        hi[i][j] = sum;
-                        lo[i][j] = __fadd_rn(lo[i][j], err);
-                        acc[i][j] = 0.f;
-                    }
+                    for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
             }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float sum, err;
+                    two_sum(hi[i][j], acc[i][j], sum, err);
+                    hi[i][j] = sum;
+                    lo[i][j] = __fadd_rn(lo[i][j], err);
+                    acc[i][j] = 0.f;
+                }
         }
     }
 

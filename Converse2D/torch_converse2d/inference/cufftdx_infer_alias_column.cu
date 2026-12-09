@@ -211,11 +211,9 @@ __device__ __forceinline__ void alias_spectral_solve(
     __syncthreads();
 }
 
-template <class P, int KH, bool NEAREST, bool USE_PDL>
+template <class P, int KH, bool USE_PDL>
 #ifdef __CUDA_ARCH__
-__global__ void __launch_bounds__(
-    P::threads, NEAREST ? P::nearest_min_blocks_1buf(__CUDA_ARCH__)
-                        : P::min_blocks_1buf(__CUDA_ARCH__))
+__global__ void __launch_bounds__(P::threads, P::min_blocks_1buf(__CUDA_ARCH__))
 #else
 __global__ void __launch_bounds__(P::threads, 1)
 #endif
@@ -239,7 +237,6 @@ __global__ void __launch_bounds__(P::threads, 1)
     float2 *stwid = reinterpret_cast<float2 *>(smem + P::buf_bytes + P::tap_bytes);
     uint64_t *mbar = reinterpret_cast<uint64_t *>(
         smem + P::buf_bytes + P::tap_bytes + P::twid_bytes);
-    float2 *suz = reinterpret_cast<float2 *>(smem + P::smem_1buf);
 
     const unsigned tid = dx::column_tid<ColF>();
     const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
@@ -269,7 +266,7 @@ __global__ void __launch_bounds__(P::threads, 1)
         tma::tma_init_mbar(mbar, 1u);
         tma::tma_fence_mbar_init();
     }
-    alias_load_taps_smem<P, KH, NEAREST>(a, stab, suz, tid, gplane, w0);
+    alias_load_taps_smem<P, KH, false>(a, stab, nullptr, tid, gplane, w0);
     for (unsigned e = tid; e < P::TW_N; e += P::threads)
         stwid[e] = __ldg(&a.twid[e]);
     __syncthreads();
@@ -290,47 +287,39 @@ __global__ void __launch_bounds__(P::threads, 1)
     };
 
     C reg[P::storage];
-    if constexpr (NEAREST) {
-#pragma unroll
-        for (unsigned i = 0; i < EPT; ++i)
-            reg[i] = C{0.f, 0.f};
-        load_fy();
-        __syncthreads();
+    if (clean) {
+        if (tid == 0u) {
+            uint64_t tok = 0;
+            tma::issue_alias_g2s<P>(tile, &tmap, &tmap_pad, w0, plane, a.W, true, mbar, tok);
+            tma::tma_wait_mbar(mbar, tok);
+        }
     } else {
-        if (clean) {
-            if (tid == 0u) {
-                uint64_t tok = 0;
-                tma::issue_alias_g2s<P>(tile, &tmap, &tmap_pad, w0, plane, a.W, true, mbar, tok);
-                tma::tma_wait_mbar(mbar, tok);
-            }
-        } else {
-            alias_scalar_load_tile<P>(tile, zp, tid, w0, a.W, a.lr_half, a.pitch);
-        }
-        __syncthreads();
-
-        const C *my_slab = tile + b_lane * P::slab_elems;
-#pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) {
-            const unsigned row = tx + i * P::TX;
-            C val{0.f, 0.f};
-            if (active) {
-                if (my_is_odd_last)
-                    val = my_slab[row * P::G_PAD + (g_smem + 1u)];
-                else
-                    val = tma::tma_c_cref<P::SWIZZLE, G>(my_slab, row, g_smem);
-                if (branch_mirrored)
-                    val.y = -val.y;
-            }
-            reg[i] = val;
-        }
-        __syncthreads();
-        ColF().execute(reg, tile);
-        __syncthreads();
-        load_fy();
+        alias_scalar_load_tile<P>(tile, zp, tid, w0, a.W, a.lr_half, a.pitch);
     }
+    __syncthreads();
 
-    alias_spectral_solve<P, KH, NEAREST>(reg, stab, stwid, suz, fy_smem, part_smem,
-                                         a, tx, f_lane, g_lane, c, active);
+    const C *my_slab = tile + b_lane * P::slab_elems;
+#pragma unroll
+    for (unsigned i = 0; i < EPT; ++i) {
+        const unsigned row = tx + i * P::TX;
+        C val{0.f, 0.f};
+        if (active) {
+            if (my_is_odd_last)
+                val = my_slab[row * P::G_PAD + (g_smem + 1u)];
+            else
+                val = tma::tma_c_cref<P::SWIZZLE, G>(my_slab, row, g_smem);
+            if (branch_mirrored)
+                val.y = -val.y;
+        }
+        reg[i] = val;
+    }
+    __syncthreads();
+    ColF().execute(reg, tile);
+    __syncthreads();
+    load_fy();
+
+    alias_spectral_solve<P, KH, false>(reg, stab, stwid, nullptr, fy_smem, part_smem,
+                                       a, tx, f_lane, g_lane, c, active);
 
     ColI().execute(reg, tile);
     __syncthreads();
@@ -626,11 +615,14 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
     auto *fy_base = static_cast<const float2 *>(fy);
 
     int64_t done = 0;
-    if constexpr (TmaAliasTraits<P>::supported) {
+    // Nearest-prior alias columns never load z from global memory (write-only):
+    // skip 3D TMA staging & host CUtensorMap setup so the higher-occupancy
+    // direct-store column path handles s=2/s=3 nearest while keeping row C2R.
+    if constexpr (!NEAREST && TmaAliasTraits<P>::supported) {
         using TmaP = typename TmaAliasTraits<P>::TmaP;
-        constexpr unsigned tma_smem = NEAREST ? TmaP::nearest_smem_1buf : TmaP::smem_1buf;
-        constexpr auto k_nopdl = alias_column_taps_tma_1buf_kernel<TmaP, KH, NEAREST, false>;
-        constexpr auto k_pdl = alias_column_taps_tma_1buf_kernel<TmaP, KH, NEAREST, true>;
+        constexpr unsigned tma_smem = TmaP::smem_1buf;
+        constexpr auto k_nopdl = alias_column_taps_tma_1buf_kernel<TmaP, KH, false>;
+        constexpr auto k_pdl = alias_column_taps_tma_1buf_kernel<TmaP, KH, true>;
         if (w >= static_cast<int64_t>(2u * P::G_) &&
             (reinterpret_cast<uintptr_t>(z) & 15u) == 0u &&
             tma::tma_3d_ready<k_nopdl>(dev)) {

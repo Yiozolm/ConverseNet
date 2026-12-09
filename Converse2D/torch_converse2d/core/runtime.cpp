@@ -630,7 +630,7 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
     const bool use_hr_row_dx =
         row_tma::supported(dev, Hs, Ws, io_dt, out.data_ptr()) &&
         (nearest || row_tma::supported(dev, Hs, Ws, io_dt, x0.const_data_ptr()));
-    const bool use_pdl = use_hr_row_dx && row_tma::pdl_enabled(dev);
+    const bool use_pdl = !nearest && use_hr_row_dx && row_tma::pdl_enabled(dev);
     const bool chunked_lr = (chunk < planes) || (io_dt != MixedDtype::Float32);
 
     at::Tensor fy_whole;

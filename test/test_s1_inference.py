@@ -474,6 +474,22 @@ class GenerationKernelsCUDA(CUDATestCase):
                 self.assert_bytes_equal(pipe, portable, "pipe2 vs portable columns")
 
     @torch.no_grad()
+    def test_nearest_s2_skips_write_only_tma_columns(self):
+        if torch.cuda.get_device_capability() < (9, 0):
+            self.skipTest("TMA requires SM 9.0+")
+        raw, eps = problem_sx(2, 16, 128, 128, 2, k=5)
+        x, _, weight, bias = (t.cuda() for t in raw)
+        weight.requires_grad_()
+        bias.requires_grad_()
+        with patch.dict(os.environ, {"CONVERSE2D_TMA": "1", "CONVERSE2D_ROW_CUFFTDX": "1"}):
+            out, names = self.run_with_kernels(lambda: self.ops._nearest_forward(x, weight, bias, 2, eps))
+        self.assertFalse(any("alias_column_taps_tma" in n for n in names))
+        self.assertTrue(any("alias_nearest_column_taps" in n for n in names))
+        with patch.dict(os.environ, {"CONVERSE2D_TMA": "0", "CONVERSE2D_ROW_CUFFTDX": "0"}):
+            ref = self.ops._nearest_forward(x, weight, bias, 2, eps)
+        torch.testing.assert_close(out, ref, atol=2e-5, rtol=2e-5)
+
+    @torch.no_grad()
     def test_fused_gen_shapes_and_smem_fallback(self):
         props = torch.cuda.get_device_properties("cuda")
         capacity = props.shared_memory_per_block_optin
