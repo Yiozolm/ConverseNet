@@ -24,10 +24,10 @@ selects the CUDA training path, and `torch.ops.converse2d._set_training_path(nam
 In `ConverseBlockAlphaVariant` and `MultiConverseBlockAlphaVariant`, NHWC peripheral
 fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/TC
 `cuBLASLt` 1×1 pointwise GEMMs, and Roofline-gated L2 batch slabbing are controlled by:
-- `CONVERSE2D_PERIPHERAL_FUSION=1|0` (default `1`): pure contiguous `[pixels, C]` NHWC residual highway across stacked blocks (single entry/exit vectorized 32×32 SMEM transpose, outer-loop L2-resident batch slabbing in inference, fused `AlphaRes + LayerNorm` and exit `AlphaRes + NHWC→NCHW`, vectorized `vec4` exact `erff` GELU layout bridges, and fused `Conv1` residual gradient accumulation in `LN1` backward);
-- `CONVERSE2D_CUBLASLT=1|0` (default `1`): per-shape autotuned `cuBLASLt` 1×1 pointwise GEMM backend (`CUBLAS_COMPUTE_32F`, never TF32, deterministic non-atomic reduction schemes, CUDA Graph safe; fuses `GELU_BIAS` epilogue for 16-bit inference FFN);
+- `CONVERSE2D_PERIPHERAL_FUSION=1|0` (default `1`): pure contiguous `[pixels, C]` NHWC residual highway across stacked blocks (single entry/exit vectorized 32×32 SMEM transpose, outer-loop L2-resident batch slabbing in inference, fused `AlphaRes + LayerNorm` and exit `AlphaRes + NHWC→NCHW`, 128-bit `vec8` (`uint4`) 16-bit NHWC streaming kernels, vectorized `vec4` exact `erff` GELU layout bridges, fused `Conv1` residual gradient accumulation in `LN1` backward, and zero-inline-PTX `<cuda_pipeline_primitives.h>` split-K `pointwise_wgrad`);
+- `CONVERSE2D_CUBLASLT=1|0` (default `1`): per-shape autotuned `cuBLASLt` 1×1 pointwise GEMM backend (`CUBLAS_COMPUTE_32F`, never TF32, deterministic non-atomic reduction schemes, CUDA Graph safe; compares each zero-cast `linear`/`mm`/`wgrad` shape empirically against ATen with `NoTF32Guard` to avoid architecture regressions, and fuses `GELU_BIAS` epilogue on `sm_80+` 16-bit inference FFN while guarding `sm_75` Turing);
 - `CONVERSE2D_PERIPHERAL_RECOMPUTE=none|ffn|full` (default `none`, or per-module `block.recompute_peripheral`): selective peripheral activation recomputation;
-- `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on memory-bandwidth-bound GPUs.
+- `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on bandwidth-bound high-L2/SM GPUs (`L2/SM >= 512 KiB/SM`, with single-sample overflow guard).
 
 ### Opt-in Mixed Precision (`CONVERSE2D_AMP_MODE`, H4)
 
@@ -104,12 +104,14 @@ arithmetic.
   - **Single-pass SMEM fusion (`s = 1`, `prior == x`)**: packed row-pair
     Hermitian-split fusion for square planes `N in {36, 64, 100}` (default
     cuFFTDx XY transposition, aliased workspace), plus generic loop SMEM fusion
-    for `{96x96, 128x128, 128x256}` admitted by an analytical occupancy gate
+    (`FusedGen`) for `{96x96, 128x128, 128x256, 256x128, 192x192, 196x196,
+    200x200}` admitted by an analytical occupancy cliff gate
     (`need_smem <= M_SMEM` and either `2 * need_smem <= M_SMEM` or
-    `L2_per_SM >= 512 KiB/SM`).
+    `L2_per_SM >= 512 KiB/SM`; e.g., `196x196` activates on 227 KiB Hopper SMEM
+    while cleanly falling back on smaller-SMEM GPUs).
   - **Three-pass cuFFTDx column fusion (`s = 1` heights `H in {96, 128, 256,
     512, 1024}` and `s in {2, 3}` alias-coupled HR heights `s=2: {16, 64, 128,
-    256, 512, 1024}`, `s=3: {30, 96, 192, 384}`)**: cuFFT row R2C/C2R around a
+    256, 512, 1024}`, `s=3: {30, 96, 192, 384}`)**: row R2C/C2R around a
     single cuFFTDx column pass. For `s in {2, 3}`, each column block loads `s`
     coupled column groups (conjugating mirrored columns), solves all `s^2`
     aliased frequencies on chip, and reduces HR DRAM traffic from 6–7 passes to
@@ -124,20 +126,31 @@ arithmetic.
     (`L2_per_SM >= 512 KiB/SM`, e.g. RTX 5060 Ti `0.89 MiB/SM`), three-pass
     launches tile planes to `<= 0.55 * M_L2` with `cudaStreamAttributeAccessPolicyWindow`
     persistence and clean `cudaLimitPersistingL2CacheSize` reset on cache clear
-    or path switch; HBM datacenter GPUs (e.g. A100 `0.37 MiB/SM`, H200) stay
-    single-chunk to preserve SM wave utilization.
-  - **Portable `sm_90+` TMA & PDL (`CONVERSE2D_TMA=1|0`, `CONVERSE2D_PDL=1|0`)**:
-    on Hopper (`sm_90`) and Blackwell (`sm_120`) binaries compiled with `PTX >= 9.0`
-    (resolved at runtime via `cudaGetDriverEntryPointByVersion` with zero `-lcuda`
-    linker dependency), three-pass `s=1` and `s in {2, 3}` column passes use 3D
-    hardware-swizzled TMA G2S/S2G, native per-row `cuFFTDx` R2C/C2R + 1D TMA Bulk
-    row transforms eliminate intermediate FP16/BF16 cast buffers (`W in {128..1024}`
-    mixed I/O; `W >= 256` FP32), and Programmatic Dependent Launch (PDL) overlaps
-    adjacent row/column prologues across multi-pass chains. Single-pass `ZSplit`
-    training/inference kernels across all architectures (`sm_75+`) also fuse
-    vectorized interior loads/stores with pure-SMEM halo padding/folding, BF16x2
-    packed conversions, 90°/180° vertical twiddle symmetry, and strict IEEE-754
-    FP32 Knuth TwoSum warp reductions for scalar bias gradients.
+    or path switch; chunked L2 tiling is preserved during CUDA Graph capture
+    (omitting only stream L2 persistence attributes). HBM datacenter GPUs (e.g.
+    A100 `0.37 MiB/SM`, H200 `0.45 MiB/SM`) stay single-chunk to preserve SM
+    wave utilization.
+  - **Cross-SM zero-cast row FFT & `sm_90+` TMA / PDL (`CONVERSE2D_ROW_CUFFTDX=1|0|portable|force`, `CONVERSE2D_TMA=1|0`, `CONVERSE2D_TMA_PIPE2=1|0|force`, `CONVERSE2D_PDL=1|0`)**:
+    - On `sm_75`/`sm_80`/`sm_89` (and via `CONVERSE2D_ROW_CUFFTDX=portable`),
+      portable zero-cast 1D cuFFTDx row R2C/C2R kernels eliminate intermediate
+      FP16/BF16↔FP32 cast round-trips on `W in {128..1024}` (`sm_75` BF16
+      compile-time pruned).
+    - On Hopper (`sm_90`) and Blackwell (`sm_120`) binaries (including
+      multi-arch fatbinaries via decoupled `kTmaDxArch >= 900`, resolved at
+      runtime via `cudaGetDriverEntryPointByVersion` with zero `-lcuda` linker
+      dependency), three-pass `s=1` and explicit-prior `s in {2, 3}` column
+      passes use 3D hardware-swizzled TMA G2S/S2G, native 1D TMA Bulk row
+      R2C/C2R (`W in {128..1024}` mixed I/O; `W >= 256` FP32), SM-adaptive
+      2-stage `pipe2_postColF` staging (engaged automatically only when 1-buffer
+      occupancy is `blk/SM == 1`), and Programmatic Dependent Launch (PDL)
+      across multi-pass chains. Write-only `s in {2, 3}` nearest-prior columns
+      skip TMA staging in favor of higher-occupancy direct stores while keeping
+      zero-cast 1D row C2R.
+    - Single-pass `ZSplit` training/inference kernels across all architectures
+      (`sm_75+`) fuse vectorized interior loads/stores with pure-SMEM halo
+      padding/folding, BF16x2 packed conversions, 90°/180° vertical twiddle
+      symmetry, and strict IEEE-754 FP32 Knuth TwoSum warp reductions for scalar
+      bias gradients. The entire repository contains zero inline PTX.
 
   Eligible kernels are module parameters (trainable leaves outside inference
   mode) with at most 64 taps. Dynamic per-call kernels (USRNet's data module),

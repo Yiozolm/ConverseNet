@@ -153,6 +153,10 @@ class USRNetCUDAGraph:
                  os.environ.get("CONVERSE2D_PERIPHERAL_RECOMPUTE", ""),
                  os.environ.get("CONVERSE2D_L2_SLAB_BUDGET", ""),
                  os.environ.get("CONVERSE2D_CUBLASLT", ""),
+                 os.environ.get("CONVERSE2D_TMA", ""),
+                 os.environ.get("CONVERSE2D_PDL", ""),
+                 os.environ.get("CONVERSE2D_ROW_CUFFTDX", ""),
+                 os.environ.get("CONVERSE2D_TMA_PIPE2", ""),
                  os.environ.get("CONVERSE2D_AMP_MODE", ""),
                  os.environ.get("CONVERSE2D_AMP_DTYPE", ""),
                  bool(torch.ops.converse2d._mixed_io())

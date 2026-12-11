@@ -1,24 +1,43 @@
-# ConverseNet — v1.0.0 (CUDA Operator & Model Release)
+# ConverseNet — v1.1.0 (CUDA Operator & Model Release)
 
 This repository provides a production C++/CUDA extension (`torch_converse2d`) and optimized PyTorch model integration for **ConverseNet**, preserving checkpoint compatibility with the original upstream models (`Converse-DnCNN`, `Converse-SRResNet`, `Converse-USRNet`). Full build instructions, operator details, and environment controls are documented in [Converse2D/README.md](Converse2D/README.md); numerical budgets and the regression suite are documented in [test/README.md](test/README.md).
 
 ## Key Capabilities
 
 - **Half-spectrum CUDA inference (`s = 1, 2, 3` & general scales)**:
-  - **cuFFTDx fixed-filter kernels** (`CONVERSE2D_INFERENCE_PATH=fixed`, default): single-pass SMEM fusion for `s = 1` planes (`36²`, `64²`, `100²`, plus occupancy-gated `96²`, `128²`, `128×256`), three-pass column fusion for `s = 1` and alias-coupled `s ∈ {2, 3}` heights, separable 1D PSF taps (`kh ∈ {3, 5, 7}`) with 90° quadrant twiddle symmetry, and wave-aware L2-resident chunk tiling.
+  - **cuFFTDx fixed-filter kernels** (`CONVERSE2D_INFERENCE_PATH=fixed`, default): single-pass SMEM fusion for `s = 1` planes (`36²`, `64²`, `100²`, plus occupancy-gated `FusedGen` shapes `96²`, `128²`, `128×256`, `256×128`, `192²`, `196²`, `200²`, with fused FP32/FP16/BF16 `_inference_padded_s1`), three-pass column fusion for `s = 1` and alias-coupled `s ∈ {2, 3}` heights, separable 1D PSF taps (`kh ∈ {3, 5, 7}`) with 90° quadrant twiddle symmetry, and wave-aware L2-resident chunk tiling preserved under CUDA Graph capture.
+  - **Cross-SM zero-cast row FFT & `sm_90+` TMA / PDL**: portable zero-cast 1D cuFFTDx row R2C/C2R (`sm_75`/`sm_80`/`sm_89`, `CONVERSE2D_ROW_CUFFTDX`), Hopper/Blackwell (`sm_90`/`sm_120`) zero-`-lcuda` 3D hardware-swizzled TMA G2S/S2G + 1D TMA Bulk row transforms (`CONVERSE2D_TMA`), occupancy-gated 2-stage `pipe2_postColF` (`CONVERSE2D_TMA_PIPE2`, auto-enabled only when `blk/SM == 1`), Programmatic Dependent Launch (`CONVERSE2D_PDL`), fatbinary TMA decoupling, and direct-store skip for write-only `s ∈ {2, 3}` nearest-prior columns.
   - **Folded spectral pipeline & caches**: bit-exact custom 2D C2R plans, fused `s ∈ {2, 3}` register alias solves, versioned fixed-kernel spectrum caches, compensated pixel-local FP32 nearest-prior `k=2, s=2` inference, and optional `USRNetCUDAGraph` replay.
 - **Half-spectrum CUDA training (`CONVERSE2D_TRAINING_PATH=half|half_h1|full`)**:
-  - Defaults to the half-spectrum solver (`half`), combining Tier H1 general CUDA kernels with Tier H2 cuFFTDx single-pass SMEM (`ZSplitS1Train`), three-pass column (`ColumnS1Train`), and alias-coupled column (`AliasIndepTrain` / `AliasNearestTrain`) kernels, separable 1D PSF synthesis/adjoints, and in-kernel spatial padding/folding across all four padding modes.
+  - Defaults to the half-spectrum solver (`half`), combining Tier H1 general CUDA kernels with Tier H2 cuFFTDx single-pass SMEM (`ZSplitS1Train`), three-pass column (`ColumnS1Train` with `sm_90+` 3D TMA), and alias-coupled column (`AliasIndepTrain` / `AliasNearestTrain`) kernels, separable 1D PSF synthesis/adjoints, vectorized pure-SMEM halo padding/folding across all four padding modes, BF16x2 packed I/O, 90°/180° vertical twiddle symmetry, and strict IEEE-754 FP32 Knuth TwoSum warp reductions.
   - Retains the legacy `v0.4.0` full-spectrum fused solver (`full`) with NVRTC cuFFT LTO callbacks and per-device ATen complex-product FMA matching; higher-order derivatives use differentiable ATen fallbacks.
-- **Peripheral block fusion (`ConverseBlockAlphaVariant`)**:
-  - Zero-transpose NHWC channels-first LayerNorm, 1×1 GEMM + deterministic split-K FP32 pointwise weight gradients (`models/pointwise.py`), exact `erff` GELU layout bridges, fused alpha-residual forward/VJP, Roofline-gated L2 batch slabbing, and optional selective peripheral recomputation (`CONVERSE2D_PERIPHERAL_FUSION`, `CONVERSE2D_PERIPHERAL_RECOMPUTE`, `CONVERSE2D_L2_SLAB_BUDGET`).
+- **Pure-NHWC peripheral highway & `cuBLASLt` fusion (`ConverseBlockAlphaVariant` / `MultiConverseBlockAlphaVariant`)**:
+  - Stacked-block pure contiguous `[pixels, C]` NHWC residual highway (single entry/exit 32×32 SMEM transpose, outer-loop L2 batch slabbing in inference, fused `AlphaRes + LayerNorm` and exit `AlphaRes + NHWC→NCHW`), 128-bit `vec8` (`uint4`) 16-bit NHWC streaming ops, `vec4` exact `erff` GELU layout bridges, per-shape autotuned `cuBLASLt` 1×1 GEMM (`CUBLAS_COMPUTE_32F`, no TF32, empirical ATen fallback across all zero-cast ops, Turing `GELU_BIAS` guard), zero-inline-PTX `<cuda_pipeline_primitives.h>` split-K `pointwise_wgrad`, and optional selective peripheral recomputation (`CONVERSE2D_PERIPHERAL_FUSION`, `CONVERSE2D_CUBLASLT`, `CONVERSE2D_PERIPHERAL_RECOMPUTE`, `CONVERSE2D_L2_SLAB_BUDGET`).
 - **Strict FP32 contract by default + opt-in FP16/BF16 mixed precision (`CONVERSE2D_AMP_MODE`)**:
   - Default `CONVERSE2D_AMP_MODE=off` enforces strict FP32 public tensors (`complex64` spectra) gated against the frozen FP32 baseline and independent Python FP64 reference (`test/numerical_policy.py`), with fast-math and TF32 disabled.
   - Opt-in `io`, `branch` (recommended: keeps the residual highway and 2D FFT spectral core in FP32 while fusing 16-bit spatial I/O and Tensor Core 1×1 GEMMs with FP32 `wgrad`), and `full` modes enable SM-gated FP16 (`sm_75+`) and BF16 (`sm_80+`) acceleration with `USRNetCUDAGraph` support.
 - **Modular layout & verification**:
-  - Clean layered C++/CUDA structure (`core/`, `inference/`, `training/half/`, `training/legacy_full/`, `peripheral/`, `reference/`) with checked source/header/binary fingerprints, CPU-only build support (`CONVERSE2D_CPU_ONLY=1`), and 276/276 CUDA regression tests passing with 0 register spills across `sm_75`/`sm_80`/`sm_89`/`sm_120`.
+  - Clean layered C++/CUDA structure (`core/`, `inference/`, `training/half/`, `training/legacy_full/`, `peripheral/`, `reference/`) with **zero inline PTX repo-wide**, checked source/header/binary fingerprints, CPU-only build support (`CONVERSE2D_CPU_ONLY=1`), **0 register spills** across `sm_75`/`sm_80`/`sm_89`/`sm_90`/`sm_120`, and **291/291** CUDA regression tests passing.
 
-The project description and published results below are from the original upstream work; they are not new performance or convergence measurements for this release.
+## Performance Highlights (`v1.1.0` vs `v1.0.0` & Upstream PyTorch)
+
+End-to-end `ConverseUSRNet` (`5` iterations, `C=64`, `7` blocks, `HR=96×96, s=3`, TF32 disabled):
+
+| GPU (Arch) | Workload | Upstream PyTorch | `v1.0.0` | **`v1.1.0`** | vs `v1.0.0` | vs Upstream |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **RTX 5060 Ti** (`sm_120`) | `B=4` FP32 Infer (Eager / Graph) | `253.7 ms` | `43.34 / 49.22 ms` | **`19.91 / 18.46 ms`** | **`2.18× / 2.67×`** | **`13.7×`** |
+| **RTX 5060 Ti** (`sm_120`) | `B=4` FP16 `branch` Infer (Eager / Graph) | `253.7 ms` | `25.60 / 23.56 ms` | **`12.87 / 11.20 ms`** | **`1.99× / 2.10×`** | **`22.6×`** |
+| **RTX 5060 Ti** (`sm_120`) | `B=4` FP32 / BF16 `branch` Train (Eager) | OOM (`668.1 ms` ref) | `129.55 / 91.42 ms` | **`75.33 / 58.47 ms`** | **`1.72× / 1.56×`** | **`8.9× / 11.4×`** |
+| **NVIDIA H200** (`sm_90`) | `B=4` FP32 / FP16 `full` Infer (Graph) | `39.75 ms` | `9.52 / 5.87 ms` | **`6.93 / 4.01 ms`** | **`1.37× / 1.46×`** | **`5.7× / 9.9×`** |
+| **NVIDIA H200** (`sm_90`) | `B=16` FP32 / BF16 `full` Train (Eager) | `764.4 ms` | `95.88 / 77.83 ms` | **`77.96 / 49.43 ms`** | **`1.23× / 1.57×`** | **`9.8× / 15.5×`** |
+| **Tesla T4** (`sm_75`) | `B=4` FP32 / FP16 `branch` Infer (Graph) | `457.7 ms` | `127.03 / 62.19 ms` | **`94.04 / 49.81 ms`** | **`1.35× / 1.25×`** | **`4.9× / 9.2×`** |
+| **Tesla T4** (`sm_75`) | `B=4` FP32 / FP16 `branch` Train (Eager) | OOM (`1171.1 ms` ref) | `287.31 / 206.30 ms` | **`236.49 / 144.18 ms`** | **`1.21× / 1.43×`** | **`5.0× / 8.1×`** |
+| **A100-80GB** (`sm_80`) | `B=4` FP32 / FP16 `branch` Infer (Graph) | `72.98 ms` | `20.92 / 10.50 ms`* | **`15.77 / 7.76 ms`** | — | **`4.6× / 9.4×`** |
+| **A100-80GB** (`sm_80`) | `B=16` FP32 / BF16 `branch` Train (Eager) | `900.6 ms` | `198.75 / 145.68 ms`* | **`162.29 / 98.23 ms`** | — | **`5.6× / 9.2×`** |
+
+*\*A100 `v1.0.0` reference was recorded on A100-40GB (`PyTorch 2.11`), while `v1.1.0` and upstream baselines were recorded on A100-80GB (`PyTorch 2.14`). On standalone 16-bit 3-pass `Converse2D` (`512²`/`1024²`/`384²`), `v1.1.0` zero-cast row FFT + TMA accelerates the same hardware by **`1.20–1.86×`** (T4), **`1.38–1.76×`** (A100), **`1.27–1.83×`** (H200), and **`1.32–1.63×`** (5060 Ti).*
+
+The project description and published PSNR results below are from the original upstream work; they are not new convergence measurements for this release.
 
 # [Reverse Convolution and Its Application to Image Restoration](https://www.arxiv.org/abs/2508.09824)
 

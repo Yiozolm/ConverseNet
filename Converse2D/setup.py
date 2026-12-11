@@ -47,7 +47,7 @@ class _BuildExtension(BuildExtension):
         super().build_extensions()
 
 
-setup(name="torch_converse2d",version="1.0.0",
+setup(name="torch_converse2d",version="1.1.0",
       description="Converse2D CUDA extension for PyTorch",packages=["torch_converse2d"],
       package_data={"torch_converse2d":list(config.dependency_names(True))},
       ext_modules=[extension],cmdclass={"build_ext":_BuildExtension},zip_safe=False)

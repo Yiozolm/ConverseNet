@@ -78,6 +78,18 @@ class CUDAGraphSignatureCPU(unittest.TestCase):
             sig_disabled = self.signature()
         with patch.dict(os.environ, {'CONVERSE2D_L2_SLAB_BUDGET': '0.5'}):
             self.assertNotEqual(sig_disabled, self.signature())
+        for env_key, val_a, val_b in (
+            ('CONVERSE2D_CUBLASLT', '0', '1'),
+            ('CONVERSE2D_TMA', '0', '1'),
+            ('CONVERSE2D_PDL', '0', '1'),
+            ('CONVERSE2D_ROW_CUFFTDX', '0', 'portable'),
+            ('CONVERSE2D_TMA_PIPE2', '0', 'force'),
+        ):
+            with self.subTest(env_key=env_key):
+                with patch.dict(os.environ, {env_key: val_a}):
+                    sig_a = self.signature()
+                with patch.dict(os.environ, {env_key: val_b}):
+                    self.assertNotEqual(sig_a, self.signature())
 
     def _signature_with_cuda_backend(self):
         with patch.dict(os.environ, {'CONVERSE2D_BACKEND': 'cuda'}):
