@@ -159,6 +159,7 @@ class USRNetCUDAGraph:
                  os.environ.get("CONVERSE2D_TMA_PIPE2", ""),
                  os.environ.get("CONVERSE2D_AMP_MODE", ""),
                  os.environ.get("CONVERSE2D_AMP_DTYPE", ""),
+                 os.environ.get("CONVERSE2D_FUSED_TC_BLOCK", ""),
                  bool(torch.ops.converse2d._mixed_io())
                  if hasattr(torch.ops.converse2d, "_mixed_io") else False,
                  os.environ.get("CUBLAS_WORKSPACE_CONFIG", ""),
@@ -237,6 +238,9 @@ class USRNetCUDAGraph:
             cache = getattr(module, "_amp_infer_cache", None)
             if cache is not None and len(cache) == 3:
                 owned_amp_cache.extend((cache[1], cache[2]))
+            tc_cache = getattr(module, "_tc_infer_cache", None)
+            if tc_cache is not None and len(tc_cache) == 3:
+                owned_amp_cache.extend((tc_cache[1], tc_cache[2]))
             wt_cache = getattr(module, "_nn_wt_cache", None)
             if wt_cache is not None and len(wt_cache) == 2:
                 owned_amp_cache.append(wt_cache[1])

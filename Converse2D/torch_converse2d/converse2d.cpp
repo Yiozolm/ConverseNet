@@ -4,6 +4,7 @@
 #include "dispatch.h"
 #include "inference/cufftdx_inference.h"
 #include "peripheral/alpha_residual.h"
+#include "peripheral/fused_block_tc.h"
 #include "peripheral/fused_gelu.h"
 #include "peripheral/layernorm.h"
 #include "peripheral/pointwise_lt.h"
@@ -123,6 +124,10 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_fused_gelu_nchw_to_nhwc_fwd(Tensor x_nchw) -> Tensor");
     m.def("_fused_gelu_nchw_to_nhwc_bwd(Tensor dy_nhwc, Tensor x_nchw) -> Tensor");
     m.def("_fused_gelu_nchw_to_nhwc_bwd_into(Tensor dy_nhwc, Tensor x_nchw, Tensor(a!) out) -> ()");
+    m.def("_fused_conv1_pre_tc_fwd(Tensor x_nhwc, Tensor ln1_w, Tensor ln1_b, Tensor w1_1, Tensor b1_1, int B, int H, int W, float eps, ScalarType branch_dtype, bool apply_ln1=True) -> Tensor");
+    m.def("_fused_conv1_post_tc_fwd(Tensor y_nchw, Tensor x_nhwc, Tensor w1_2, Tensor b1_2, Tensor alpha1, int B, int H, int W) -> Tensor");
+    m.def("_fused_ffn_tc_fwd(Tensor x_mid_nhwc, Tensor ln2_w, Tensor ln2_b, Tensor w2_1, Tensor b2_1, Tensor w2_2, Tensor b2_2, Tensor alpha2, float eps, ScalarType branch_dtype, Tensor(a!)? out_nchw_opt, int B, int H, int W, int variant=-1) -> Tensor(a!)");
+    m.def("_fused_post_ffn_tc_fwd(Tensor y_nchw, Tensor x_nhwc, Tensor w1_2, Tensor b1_2, Tensor alpha1, Tensor ln2_w, Tensor ln2_b, Tensor w2_1, Tensor b2_1, Tensor w2_2, Tensor b2_2, Tensor alpha2, float eps, ScalarType branch_dtype, Tensor(a!)? out_nchw_opt, int B, int H, int W, int variant=-1) -> Tensor(a!)");
     m.def("_pointwise_wgrad(Tensor grad_output, Tensor input) -> Tensor");
 #ifdef CONVERSE2D_WITH_CUDA
     m.def("_training_full_spectral(Tensor y, Tensor p, Tensor k, Tensor "
@@ -216,6 +221,14 @@ TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
            TORCH_FN(converse2d::peripheral::fused_gelu_nchw_to_nhwc_bwd));
     m.impl("_fused_gelu_nchw_to_nhwc_bwd_into",
            TORCH_FN(converse2d::peripheral::fused_gelu_nchw_to_nhwc_bwd_into));
+    m.impl("_fused_conv1_pre_tc_fwd",
+           TORCH_FN(converse2d::peripheral::fused_conv1_pre_tc_fwd));
+    m.impl("_fused_conv1_post_tc_fwd",
+           TORCH_FN(converse2d::peripheral::fused_conv1_post_tc_fwd));
+    m.impl("_fused_ffn_tc_fwd",
+           TORCH_FN(converse2d::peripheral::fused_ffn_tc_fwd));
+    m.impl("_fused_post_ffn_tc_fwd",
+           TORCH_FN(converse2d::peripheral::fused_post_ffn_tc_fwd));
     m.impl("_pointwise_wgrad", TORCH_FN(converse2d::peripheral::pointwise_wgrad));
 #ifdef CONVERSE2D_WITH_CUDA
     m.impl("_training_full_spectral",

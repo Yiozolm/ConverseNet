@@ -918,6 +918,25 @@ def _infer_pw_params(pw_mod, cout, cin, branch_dtype):
     return w_low, b_low
 
 
+def _infer_pw_tc_params(pw_mod, cout, cin, branch_dtype):
+    """Cached (w_low [cout, cin], b_fp32 [cout]) for fused Tensor Core inference ops."""
+    w = pw_mod.weight
+    b = pw_mod.bias
+    key = (
+        branch_dtype,
+        w.data_ptr(), w._version, w.stride(), w.is_neg(), w.is_conj(),
+        b.data_ptr(), b._version, b.stride(), b.is_neg(), b.is_conj(),
+    )
+    cache = getattr(pw_mod, "_tc_infer_cache", None)
+    if cache is not None and cache[0] == key:
+        return cache[1], cache[2]
+    w_low = w.view(cout, cin).to(branch_dtype).contiguous()
+    b_fp32 = b.view(cout).contiguous()
+    if not torch.cuda.is_current_stream_capturing():
+        pw_mod._tc_infer_cache = (key, w_low, b_fp32)
+    return w_low, b_fp32
+
+
 def _infer_pw_params_wt(pw_mod, cout, cin, branch_dtype, slab_m, device):
     w2, b = _infer_pw_params(pw_mod, cout, cin, branch_dtype)
     want_wt = (branch_dtype == torch.float32 and (
@@ -2060,6 +2079,47 @@ def _multi_nhwc_highway_eligible(x, blocks, mode=None):
     return True
 
 
+def _fused_tc_block_policy():
+    val = os.environ.get("CONVERSE2D_FUSED_TC_BLOCK", "auto").strip().lower()
+    if val in ("", "auto"):
+        return "auto"
+    if val in ("1", "on", "true", "yes"):
+        return "on"
+    if val in ("0", "off", "false", "no"):
+        return "off"
+    raise ValueError(
+        f"CONVERSE2D_FUSED_TC_BLOCK must be auto|on|off (or 1|0), got: {val!r}"
+    )
+
+
+def _use_fused_tc_block(x, branch_dtype):
+    if branch_dtype not in (torch.float16, torch.bfloat16):
+        return False
+    policy = _fused_tc_block_policy()
+    if policy == "off":
+        return False
+    ops = torch.ops.converse2d
+    if not (hasattr(ops, "_fused_conv1_pre_tc_fwd")
+            and hasattr(ops, "_fused_conv1_post_tc_fwd")
+            and hasattr(ops, "_fused_ffn_tc_fwd")):
+        return False
+    C = x.shape[1]
+    if C not in (64, 128, 192):
+        return False
+    if policy == "on":
+        return True
+    # Analytical Roofline gate for auto mode: only fuse weight-resident
+    # memory-bound pointwise 1x1 regime (C == 64 and AI = 2C/3 < 0.60 * R_TC).
+    if C != 64:
+        return False
+    ridge = _device_fp32_ridge_point(x.device)
+    if ridge <= 0.0:
+        return True
+    major, minor = divmod(_device_cc_int(x.device), 10)
+    tc_ridge = ridge * _sm_tc_fp32_mult(major, minor)
+    return ((2.0 * C) / 3.0) < (0.60 * tc_ridge)
+
+
 def _should_fuse_lt_gelu(branch_dtype, device):
     # Turing (sm_75) lacks a native Tensor Core GELU_BIAS epilogue in cuBLASLt
     # (2.2-3.4x slower than separate GEMM + F.gelu on T4).
@@ -2071,7 +2131,6 @@ def _multi_block_nhwc_inference(x, blocks, mode):
     B, C, H, W = x.shape
     ops = torch.ops.converse2d
     branch_dtype = _resolve_block_branch_dtype(x, mode=mode)
-    fuse_ffn_gelu = _should_fuse_lt_gelu(branch_dtype, x.device)
     can_slab_conv = all(
         isinstance(blk.conv1[3], Converse2D) and blk.conv1[3].weight.shape[0] == 1
         for blk in blocks
@@ -2079,6 +2138,43 @@ def _multi_block_nhwc_inference(x, blocks, mode):
     ranges = (_batch_slab_ranges(B, C, H, W, x.device, live_planes=5,
                                  branch_dtype=branch_dtype, res_dtype=x.dtype)
               if can_slab_conv else ((0, B),))
+
+    if _use_fused_tc_block(x, branch_dtype):
+        tc_params = []
+        for blk in blocks:
+            ln1, pw1_1, _, conv2d_op, _, pw1_2 = blk.conv1
+            ln2, pw2_1, _, pw2_2 = blk.conv2
+            w1_1, b1_1 = _infer_pw_tc_params(pw1_1, 2 * C, C, branch_dtype)
+            w1_2, b1_2 = _infer_pw_tc_params(pw1_2, C, 2 * C, branch_dtype)
+            w2_1, b2_1 = _infer_pw_tc_params(pw2_1, 2 * C, C, branch_dtype)
+            w2_2, b2_2 = _infer_pw_tc_params(pw2_2, C, 2 * C, branch_dtype)
+            tc_params.append((
+                blk, ln1, ln2, conv2d_op,
+                w1_1, b1_1, w1_2, b1_2, w2_1, b2_1, w2_2, b2_2,
+            ))
+        num_blocks = len(tc_params)
+        out = torch.empty_like(x)
+        for b0, b1 in ranges:
+            xs = x[b0:b1]
+            bs = b1 - b0
+            x_nhwc = ops._layout_nchw_to_nhwc(xs)
+            for bi, (blk, ln1, ln2, conv2d_op,
+                     w1_1, b1_1, w1_2, b1_2, w2_1, b2_1, w2_2, b2_2) in enumerate(tc_params):
+                h = ops._fused_conv1_pre_tc_fwd(
+                    x_nhwc, ln1.weight.contiguous(), ln1.bias.contiguous(),
+                    w1_1, b1_1, bs, H, W, float(ln1.eps), branch_dtype, True)
+                h = conv2d_op(h)
+                x_mid = ops._fused_conv1_post_tc_fwd(
+                    h.resolve_neg().resolve_conj().contiguous(), x_nhwc,
+                    w1_2, b1_2, blk.alpha1.contiguous(), bs, H, W)
+                out_opt = out[b0:b1] if bi + 1 == num_blocks else None
+                x_nhwc = ops._fused_ffn_tc_fwd(
+                    x_mid, ln2.weight.contiguous(), ln2.bias.contiguous(),
+                    w2_1, b2_1, w2_2, b2_2, blk.alpha2.contiguous(),
+                    float(ln2.eps), branch_dtype, out_opt, bs, H, W, -1)
+        return out
+
+    fuse_ffn_gelu = _should_fuse_lt_gelu(branch_dtype, x.device)
     max_bs = max(b1 - b0 for b0, b1 in ranges)
     slab_m = max_bs * H * W
     dev = x.device
