@@ -27,7 +27,9 @@ fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/
 - `CONVERSE2D_PERIPHERAL_FUSION=1|0` (default `1`): pure contiguous `[pixels, C]` NHWC residual highway across stacked blocks (single entry/exit vectorized 32×32 SMEM transpose, outer-loop L2-resident batch slabbing in inference, fused `AlphaRes + LayerNorm` and exit `AlphaRes + NHWC→NCHW`, 128-bit `vec8` (`uint4`) 16-bit NHWC streaming kernels, vectorized `vec4` exact `erff` GELU layout bridges, fused `Conv1` residual gradient accumulation in `LN1` backward, and zero-inline-PTX `<cuda_pipeline_primitives.h>` split-K `pointwise_wgrad`);
 - `CONVERSE2D_CUBLASLT=1|0` (default `1`): per-shape autotuned `cuBLASLt` 1×1 pointwise GEMM backend (`CUBLAS_COMPUTE_32F`, never TF32, deterministic non-atomic reduction schemes, CUDA Graph safe; compares each zero-cast `linear`/`mm`/`wgrad` shape empirically against ATen with `NoTF32Guard` to avoid architecture regressions, and fuses `GELU_BIAS` epilogue on `sm_80+` 16-bit inference FFN while guarding `sm_75` Turing);
 - `CONVERSE2D_PERIPHERAL_RECOMPUTE=none|ffn|full` (default `none`, or per-module `block.recompute_peripheral`): selective peripheral activation recomputation;
-- `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on bandwidth-bound high-L2/SM GPUs (`L2/SM >= 512 KiB/SM`, with single-sample overflow guard).
+- `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on bandwidth-bound high-L2/SM GPUs (`L2/SM >= 512 KiB/SM`, with single-sample overflow guard);
+- `CONVERSE2D_FUSED_TC_BLOCK=auto|on|off` (default `auto`): fused inference Tensor Core pointwise 1×1 chains (`Pre`, `Post`, back-to-back `FlashFFN`, `PostFfn`) with exact `erff` GELU and FP32 accumulators (`mma.sync.aligned.m16n8k16` + `ldmatrix` + `cp.async` on `sm_80+`; `nvcuda::wmma` on `sm_75`). `auto` applies an analytical Roofline gate (`C == 64` and `2C/3 < 0.60 * R_TC`) and architecture-specific `FlashFFN` tile dispatch (`Persistent32` on `sm_75`/`sm_89`, `Preload32` on `sm_80`/`sm_90` HBM, row-gated `Persistent32`/`Mma` on `sm_120`);
+- `CONVERSE2D_SCALED_SPECTRUM=1|0` (default `1`): enables power-of-2 plane-scaled `__half2` SMEM spectrum staging (`LoopHalf`) for padded large mixed-IO `s = 1` planes across the SMEM cliff (`128×256`, `256×128`, `192²`, `196²`, `200²`, `256²`), keeping all cuFFTDx butterflies and deconvolution solves strictly in FP32, guarded by cached `min_lambda >= 1e-5` (computed outside CUDA Graph capture) and HBM occupancy/wave-fill limits (`<= 100 KiB` SMEM and `planes >= 2 * SM` when `L2/SM < 512 KiB/SM`). Larger padded square grids (`256²`, `384²`, `512²`, `1024²`) route to fused pad/crop 3-Pass FP32-spectrum `ColumnFloat`.
 
 ### Opt-in Mixed Precision (`CONVERSE2D_AMP_MODE`, H4)
 
@@ -150,7 +152,7 @@ arithmetic.
       (`sm_75+`) fuse vectorized interior loads/stores with pure-SMEM halo
       padding/folding, BF16x2 packed conversions, 90°/180° vertical twiddle
       symmetry, and strict IEEE-754 FP32 Knuth TwoSum warp reductions for scalar
-      bias gradients. The entire repository contains zero inline PTX.
+      bias gradients (zero inline PTX in all cuFFTDx and training kernels).
 
   Eligible kernels are module parameters (trainable leaves outside inference
   mode) with at most 64 taps. Dynamic per-call kernels (USRNet's data module),
