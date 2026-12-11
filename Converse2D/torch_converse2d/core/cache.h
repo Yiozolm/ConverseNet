@@ -64,6 +64,7 @@ struct TransferEntry {
     bool inference, is_taps;
     size_t bytes;
     uint64_t last_used; // transfer_clock of the latest lookup that used it
+    float min_lambda = 0.f; // cached min(lambda) for scaled-spectrum safety gate
 };
 
 extern std::list<CacheEntry> cache;

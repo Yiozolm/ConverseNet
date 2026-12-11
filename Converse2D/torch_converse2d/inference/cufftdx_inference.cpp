@@ -16,8 +16,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
+#include <string>
 
 using at::Tensor;
 using namespace converse2d::cache;
@@ -42,6 +45,29 @@ bool cacheable(const Tensor &weight, const Tensor &bias) {
 }
 
 bool taps_kernel_height(int64_t kh) { return kh == 3 || kh == 5 || kh == 7; }
+
+bool scaled_spectrum_enabled() {
+    const char *flag = std::getenv("CONVERSE2D_SCALED_SPECTRUM");
+    if (!flag || !*flag)
+        return true;
+    std::string v(flag);
+    for (char &ch : v)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+bool loop_half_hw_eligible(int64_t loop_smem, int64_t planes, const HardwareProfile &hw) {
+    if (loop_smem <= 0)
+        return false;
+    if (hw.max_smem > 0 && loop_smem > static_cast<int64_t>(hw.max_smem))
+        return false;
+    // High-L2/SM GDDR GPUs (e.g. L4, RTX 5060 Ti) win across the SMEM cliff.
+    // On HBM GPUs (A100/H200), cap SMEM at 100 KiB to avoid the 1-blk/SM
+    // Volkov occupancy cliff and require >= 2*SM planes for wave saturation.
+    if (hw.l2_per_sm >= kHighL2PerSmThreshold)
+        return true;
+    return loop_smem <= 100 * 1024 && planes >= 2 * static_cast<int64_t>(hw.sm_count);
+}
 
 // Lookup/admit a cached G^T entry (for kernels whose kh is not in {3, 5, 7}).
 Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
@@ -127,7 +153,7 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
     }
     entries.push_front({weight, bias, gt, Tensor(), Tensor(), Tensor(), Tensor(),
                         weight_snap, bias_snap, eps, H, W, stream, 1,
-                        inference, false, bytes, now});
+                        inference, false, bytes, now, 0.f});
     if (!graph_cache_active)
         transfer_bytes += bytes;
     return gt;
@@ -137,6 +163,7 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
 struct CachedTaps {
     Tensor tab, twid, lambda, uz;
     int kh = 0;
+    float min_lambda = 0.f;
     bool defined() const { return tab.defined() && twid.defined() && lambda.defined(); }
 };
 
@@ -173,7 +200,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
                     it->tab.device() == weight.device()) {
                     it->last_used = now;
                     CachedTaps result{it->tab, it->twid, it->lambda, it->uz,
-                                      static_cast<int>(kh)};
+                                      static_cast<int>(kh), it->min_lambda};
                     entries.splice(entries.begin(), entries, it);
                     return result;
                 }
@@ -196,6 +223,9 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
     const Snapshot weight_snap(weight), bias_snap(bias);
     auto source = weight.resolve_conj().resolve_neg().contiguous();
     auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+                           c10::cuda::CaptureStatus::None;
+    const float min_lambda = capturing ? 0.f : lambda.min().item<float>();
     const auto copt = source.options().dtype(at::kComplexFloat);
     auto tab = at::empty({source.size(0), channels, half, kh}, copt);
     auto twid = at::empty({H}, copt);
@@ -203,7 +233,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
     launch_fixed_filter_tap_tables(source, tab, twid, uz, H, W, channels, nearest_scale);
     std::lock_guard<std::mutex> lock(cache_mutex);
     if (!weight_snap.matches(weight) || !bias_snap.matches(bias))
-        return {tab, twid, lambda, uz, static_cast<int>(kh)};
+        return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->weight.is_same(weight) && it->bias.is_same(bias) &&
             it->is_taps && it->eps == eps && it->h == H && it->w == W &&
@@ -213,13 +243,13 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
             it->weight_state.matches(weight) && it->bias_state.matches(bias)) {
             it->last_used = now;
             entries.splice(entries.begin(), entries, it);
-            return {it->tab, it->twid, it->lambda, it->uz, static_cast<int>(kh)};
+            return {it->tab, it->twid, it->lambda, it->uz, static_cast<int>(kh), it->min_lambda};
         }
     }
     if (!graph_cache_active) {
         now = transfer_clock;
         if (bytes > TRANSFER_BYTES_LIMIT)
-            return {tab, twid, lambda, uz, static_cast<int>(kh)};
+            return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
         while (!transfers.empty() &&
                (transfer_bytes + bytes > TRANSFER_BYTES_LIMIT ||
                 transfers.size() >= TRANSFER_ENTRIES_LIMIT)) {
@@ -227,17 +257,17 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
                                      ? now - transfers.back().last_used
                                      : 0;
             if (age <= TRANSFER_IDLE_LOOKUPS)
-                return {tab, twid, lambda, uz, static_cast<int>(kh)};
+                return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
             transfer_bytes -= transfers.back().bytes;
             transfers.pop_back();
         }
     }
     entries.push_front({weight, bias, Tensor(), tab, twid, lambda, uz,
                         weight_snap, bias_snap, eps, H, W, stream, nearest_scale,
-                        inference, true, bytes, now});
+                        inference, true, bytes, now, min_lambda});
     if (!graph_cache_active)
         transfer_bytes += bytes;
-    return {tab, twid, lambda, uz, static_cast<int>(kh)};
+    return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
 }
 
 bool aligned16(const void *pointer) {
@@ -406,10 +436,19 @@ Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
     const int dev = x.get_device();
     const HardwareProfile hw = query_hardware(dev);
     const int64_t need_smem = ff::fused_mixed_smem(H, W, true);
-    if (need_smem <= 0 || (hw.max_smem > 0 && need_smem > static_cast<int64_t>(hw.max_smem)))
+    const bool use_zsplit =
+        need_smem > 0 && (hw.max_smem <= 0 || need_smem <= static_cast<int64_t>(hw.max_smem));
+    const int64_t planes = B * C;
+    const bool use_cache = cacheable(weight, bias);
+    const int64_t loop_smem = ff::loop_half_smem(H, W);
+    const bool can_loop_half =
+        !use_zsplit && io_dt != MixedDtype::Float32 && use_cache &&
+        scaled_spectrum_enabled() && loop_half_hw_eligible(loop_smem, planes, hw);
+    const bool can_col_float =
+        !use_zsplit && io_dt != MixedDtype::Float32 && ff::padded_column_float_supported(H, W);
+    if (!use_zsplit && !can_loop_half && !can_col_float)
         return Tensor();
     const bool batch_kernels = weight.size(0) == B && B > 1;
-    const bool use_cache = cacheable(weight, bias);
     auto ctaps = use_cache
         ? cached_tap_tables(weight, bias, eps, H, W, C)
         : ephemeral_tap_tables(weight, bias, eps, H, W, C);
@@ -417,13 +456,41 @@ Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
         return Tensor();
     ff::TapTables taps{ctaps.tab.const_data_ptr(), ctaps.twid.const_data_ptr(),
                        ctaps.lambda.const_data_ptr<float>(), ctaps.kh, nullptr};
-    auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
     auto stream = at::cuda::getCurrentCUDAStream();
-    reset_l2_persistence_dev(dev);
-    C10_CUDA_CHECK(ff::launch_fused_mixed(
-        x.const_data_ptr(), nullptr, out.data_ptr(), B * C, C, H0, W0,
-        pad, pad_mode, io_dt, batch_kernels, stream, &taps, dev));
-    return out;
+    if (use_zsplit) {
+        auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
+        reset_l2_persistence_dev(dev);
+        C10_CUDA_CHECK(ff::launch_fused_mixed(
+            x.const_data_ptr(), nullptr, out.data_ptr(), planes, C, H0, W0,
+            pad, pad_mode, io_dt, batch_kernels, stream, &taps, dev));
+        return out;
+    }
+    if (can_loop_half && ctaps.min_lambda >= 1e-5f) {
+        auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
+        reset_l2_persistence_dev(dev);
+        C10_CUDA_CHECK(ff::launch_padded_loop_half(
+            x.const_data_ptr(), out.data_ptr(), planes, C, H0, W0,
+            pad, pad_mode, io_dt, batch_kernels, stream, taps, dev));
+        return out;
+    }
+    if (can_col_float) {
+        const int64_t p = ff::pitch(W);
+        const int64_t plane_bytes = H * p * static_cast<int64_t>(sizeof(float2));
+        const int64_t budget = hw.l2_bytes > 0
+            ? static_cast<int64_t>(static_cast<double>(hw.l2_bytes) * 0.55)
+            : (4ll << 20);
+        int64_t chunk = std::max<int64_t>(
+            1, std::min<int64_t>(planes, budget / std::max<int64_t>(1, plane_bytes)));
+        chunk = std::min<int64_t>(chunk, ff::kMaxGridY);
+        auto spec = at::empty({chunk * H * p}, x.options().dtype(at::kComplexFloat));
+        auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
+        reset_l2_persistence_dev(dev);
+        C10_CUDA_CHECK(ff::launch_padded_column_float(
+            x.const_data_ptr(), out.data_ptr(), spec.data_ptr(), planes, chunk, C,
+            H0, W0, pad, pad_mode, io_dt, batch_kernels, stream, taps, dev));
+        return out;
+    }
+    return Tensor();
 }
 
 Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,

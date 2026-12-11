@@ -36,6 +36,7 @@ CUDA_SOURCES = (
     'inference/nearest_k2_s2.cu',
     'inference/cufftdx_infer_s1_fused.cu',
     'inference/cufftdx_infer_s1_fused_mixed.cu',
+    'inference/cufftdx_infer_s1_padded_large.cu',
     'inference/cufftdx_infer_s1_column.cu',
     'inference/cufftdx_infer_alias_column.cu',
     'training/half/half_psf_kernels.cu',
