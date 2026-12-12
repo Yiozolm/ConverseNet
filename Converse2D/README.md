@@ -33,27 +33,49 @@ fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/
 ### Scaled-spectrum inference
 
 `CONVERSE2D_SCALED_SPECTRUM=1|0|force` controls `__half2` spectrum staging for
-mixed FP16/BF16 spatial I/O. The default `1` applies hardware and working-set
-gates, `0` disables scaled storage, and `force` bypasses the L2 and wave-fill
-heuristics. Device capacity, cached `min_lambda >= 1e-5`, and the unpadded
-one-pass gain gate still apply. With `CONVERSE2D_AMP_MODE=off`, storage and
-compute use FP32. The minimum regularizer is cached outside CUDA Graph capture.
-A cold capture uses the FP32-spectrum fallback.
+mixed FP16/BF16 spatial I/O. The default `1` applies orthogonal hardware and
+working-set gates, `0` disables scaled storage, and `force` bypasses the L2,
+architecture, and wave-fill heuristics. Device SMEM capacity (`_column_half_smem`),
+cached `min_lambda >= 1e-5` (keyed by fixed `bias`/`alpha` identity, snapshot,
+and `eps`, so dynamic generated weights with a fixed `alpha` such as
+`ConvReverseDataNet` remain eligible), and the unpadded one-pass gain gate still
+apply. With `CONVERSE2D_AMP_MODE=off`, storage and compute stay strictly FP32.
+`torch.ops.converse2d.prewarm_min_lambda(bias, eps)` prewarms `min_lambda`
+outside CUDA Graph capture (invoked automatically by `USRNetCUDAGraph._capture`
+inside `begin_graph_cache()` before warmup/capture); an un-prewarmed cold capture
+safely falls back to the FP32 spectrum.
 
 - `LoopHalf` uses one CTA per plane for padded and unpadded `s = 1`. It scales
-  each row after R2C and each column after the inverse column FFT. An odd
-  shared-memory stride supports column access. The `128×256`, `256×128`,
-  `192²`, `196²`, and `200²` plans use 81.5–93.2 KiB per CTA. The `256²`
-  plan uses 138.5 KiB. In auto mode (`1`), unpadded routing enables `LoopHalf`
-  when no multi-CTA cuFFTDx column path exists (e.g. `196²`) or when the scaled
-  plan fits at least two CTAs per SM (`2 * loop_smem <= max_smem`), avoiding
-  1-CTA/SM occupancy regressions against L2-resident 3-pass TMA columns on 99 KiB
-  GPUs (`force` bypasses the multi-CTA guard).
+  each row after R2C and each column after the inverse column FFT with an odd
+  shared-memory stride. The `128×256`, `256×128`, `192²`, `196²`, and `200²`
+  plans use 81.5–93.2 KiB per CTA, and `256²` uses 138.5 KiB. In auto mode (`1`),
+  high-L2/SM GDDR GPUs (`l2_per_sm >= 512 KiB/SM`: L4, RTX 5060 Ti) enable
+  `LoopHalf` whenever it fits SMEM (unpadded shapes with a multi-CTA cuFFTDx
+  column path still require `2 * loop_smem <= max_smem`), while HBM/low-L2/SM
+  GPUs (A100, H200, T4) require both `2 * loop_smem <= max_smem` (`>= 2 CTAs/SM`)
+  and `planes * 8 >= sm_count * 15` (`>= 93.75%` two-wave fill).
 - `ColumnHalf` uses three passes for `s = 1, 2, 3`, storing row- and
-  column-scaled spectra while keeping the FFTs and deconvolution in FP32.
-  Supported `sm_90+` paths use 3D TMA, PDL, and occupancy-gated
-  `pipe2_postColF`. Portable column kernels cover other routes, including
-  write-only nearest-prior alias columns.
+  column-scaled spectra while keeping FFTs and deconvolution in FP32.
+  Supported `sm_90+` paths use 3D TMA, PDL, and occupancy-gated `pipe2_postColF`
+  with automatic portable fallback if TMA SMEM configuration fails. Auto mode
+  (`1`) applies a unified four-branch hardware gate over `(has_tma = cc >= 90,
+  big_l2_per_sm = l2_per_sm >= 512 KiB/SM, is_high_sm_hbm = !big_l2_per_sm &&
+  sm_count >= 80)`:
+  - Non-TMA + high-L2/SM (e.g., L4 `sm_89`): off in `auto` (L2-tiled
+    `ColumnFloat` already achieves near-100% L2 hit rate).
+  - 3D TMA (`sm_90+`): enabled on GDDR big-L2 GPUs (RTX 5060 Ti) with a tiled
+    L2-cliff guard (`prefer_col_float` when compressed storage still tiles and
+    FP32 chunks already fit `>= 8` planes) and balanced minimum-launch L2 chunking;
+    enabled on high-SM HBM GPUs (H200) for `alias` (`s = 2, 3`) and `padded <= 256²`.
+  - Non-TMA + high-SM HBM (A100 `sm_80`): enabled for write-only `alias nearest`.
+  - Non-TMA + low-SM small-L2 GDDR (T4 `sm_75`): enabled for `alias` and `padded s = 1`.
+- **Bounded cuFFT plan caches**: both the runtime cuFFT plan cache (`kMaxRuntimePlans = 256`)
+  and legacy full-training NVRTC callback plan cache (`kMaxCallbackPlans = 128`,
+  tracking and freeing `cudaMalloc` callback `callerInfo` buffers) use bounded
+  LRU eviction, are cleared by `torch.ops.converse2d.clear_cache()` (inspected
+  via `torch.ops.converse2d._plan_cache_sizes()`), and retain captured plans
+  across live `USRNetCUDAGraph` scopes (via `end_graph_cache()`) and unmanaged
+  raw CUDA Graph captures.
 
 The RTX 5060 Ti measurements below use cached taps, FP16 spatial I/O, and
 `s = 1`. Latency is the median CUDA-event time per eager solve. DRAM traffic is
