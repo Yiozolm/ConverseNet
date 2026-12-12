@@ -86,7 +86,7 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_layernorm_nhwc_and_fused_residual_add_bitwise(self):
+    def test_layernorm_pure_nhwc_and_fused_residual_add(self):
         ops = torch.ops.converse2d
         g = torch.Generator(device="cuda").manual_seed(6101)
         for C in (32, 48, 64, 96, 128, 192):
@@ -96,26 +96,28 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
                 b = torch.randn((C,), generator=g, device="cuda")
                 dy_nchw = torch.randn((B, C, H, W), generator=g, device="cuda")
                 res_g = torch.randn((B, C, H, W), generator=g, device="cuda")
-                dy_nhwc = dy_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C)
+                x_nhwc = ops._layout_nchw_to_nhwc(x)
+                dy_nhwc = ops._layout_nchw_to_nhwc(dy_nchw)
+                rg_nhwc = ops._layout_nchw_to_nhwc(res_g)
 
                 y_nchw, m1, d1 = ops._channel_layernorm_forward_stats(x, w, b, 1e-5)
-                y_nhwc, m2, d2 = ops._channel_layernorm_nhwc_forward_stats(x, w, b, 1e-5)
-                self.assert_bytes_equal(y_nhwc, y_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C), f"LN fwd C={C}")
-                self.assert_bytes_equal(m1, m2, f"LN mean C={C}")
-                self.assert_bytes_equal(d1, d2, f"LN den C={C}")
+                y_nhwc, m2, d2 = ops._channel_layernorm_pure_nhwc_forward_stats(x_nhwc, w, b, 1e-5)
+                torch.testing.assert_close(y_nhwc, y_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C), atol=2e-6, rtol=2e-6)
+                torch.testing.assert_close(m1, m2, atol=2e-6, rtol=2e-6)
+                torch.testing.assert_close(d1, d2, atol=2e-6, rtol=2e-6)
 
                 dx1, dw1, db1 = ops._channel_layernorm_backward(dy_nchw, x, m1, d1, w, True, True, True)
-                dx2, dw2, db2 = ops._channel_layernorm_nhwc_backward(dy_nhwc, x, m2, d2, w, None, True, True, True)
-                self.assert_bytes_equal(dx1, dx2, f"LN dx C={C}")
-                self.assert_bytes_equal(dw1, dw2, f"LN dw C={C}")
-                self.assert_bytes_equal(db1, db2, f"LN db C={C}")
+                dx2, dw2, db2 = ops._channel_layernorm_pure_nhwc_backward(dy_nhwc, x_nhwc, m2, d2, w, None, True, True, True)
+                torch.testing.assert_close(ops._layout_nhwc_to_nchw(dx2, B, H, W), dx1, atol=5e-6, rtol=5e-6)
+                torch.testing.assert_close(dw2, dw1, atol=5e-5, rtol=5e-5)
+                torch.testing.assert_close(db2, db1, atol=5e-5, rtol=5e-5)
 
-                dx3, dw3, db3 = ops._channel_layernorm_nhwc_backward(dy_nhwc, x, m2, d2, w, res_g, True, True, True)
-                self.assert_bytes_equal(dx3, dx1 + res_g, f"LN dx+res C={C}")
-                self.assert_bytes_equal(dw1, dw3, f"LN dw+res C={C}")
-                self.assert_bytes_equal(db1, db3, f"LN db+res C={C}")
+                dx3, dw3, db3 = ops._channel_layernorm_pure_nhwc_backward(dy_nhwc, x_nhwc, m2, d2, w, rg_nhwc, True, True, True)
+                torch.testing.assert_close(ops._layout_nhwc_to_nchw(dx3, B, H, W), dx1 + res_g, atol=5e-6, rtol=5e-6)
+                self.assert_bytes_equal(dw2, dw3, f"LN dw+res C={C}")
+                self.assert_bytes_equal(db2, db3, f"LN db+res C={C}")
 
-    def test_alpha_residual_fused_and_nhwc_dbias(self):
+    def test_alpha_residual_pure_nhwc_and_dbias(self):
         ops = torch.ops.converse2d
         g = torch.Generator(device="cuda").manual_seed(6201)
         for B, C, H, W in ((2, 64, 33, 31), (4, 64, 48, 48), (1, 32, 96, 96)):
@@ -124,10 +126,6 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
             res = torch.randn((B, C, H, W), generator=g, device="cuda")
             up = torch.randn((B, C, H, W), generator=g, device="cuda")
 
-            a1, b1, r1 = (t.clone().requires_grad_(True) for t in (alpha, branch, res))
-            y_fused = ops._alpha_residual_fused(a1, b1, r1)
-            da1, db1, dr1 = torch.autograd.grad(y_fused, (a1, b1, r1), up)
-
             a0, b0, r0 = (t.clone().requires_grad_(True) for t in (alpha, branch, res))
             y_ref = a0 * b0 + r0
             da0, db0, dr0 = torch.autograd.grad(y_ref, (a0, b0, r0), up)
@@ -135,26 +133,18 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
             a64, b64, r64 = (t.double().requires_grad_(True) for t in (alpha, branch, res))
             da64, db64, dr64 = torch.autograd.grad(a64 * b64 + r64, (a64, b64, r64), up.double())
 
-            self.assert_bytes_equal(y_fused, y_ref, "alpha_res_fused fwd")
-            self.assert_bytes_equal(db1, db0, "alpha_res_fused d_branch")
-            self.assert_bytes_equal(dr1, dr0, "alpha_res_fused d_res")
-            self.assertTrue(comparison(da1, da0, da64)["passed"])
-
-            br_nhwc = branch.permute(0, 2, 3, 1).contiguous().view(-1, C)
-            y_nhwc = ops._alpha_residual_nhwc_forward(alpha, br_nhwc, res)
-            self.assert_bytes_equal(y_nhwc, y_ref, "alpha_res_nhwc fwd")
-            da_n, dbr_n, dpb_n = ops._alpha_residual_nhwc_backward(up, alpha, br_nhwc, True, True, True)
-            self.assert_bytes_equal(dbr_n, db0.permute(0, 2, 3, 1).contiguous().view(-1, C), "alpha_res_nhwc d_br")
-            self.assertTrue(comparison(da_n, da0, da64)["passed"])
-            dpb_ref = db0.sum(dim=(0, 2, 3))
-            dpb_64 = db64.sum(dim=(0, 2, 3))
-            self.assertTrue(comparison(dpb_n, dpb_ref, dpb_64)["passed"])
-
+            br_nhwc = ops._layout_nchw_to_nhwc(branch)
+            res_nhwc = ops._layout_nchw_to_nhwc(res)
             up_nhwc = ops._layout_nchw_to_nhwc(up)
+            y_pure = ops._alpha_residual_pure_nhwc_forward(alpha, br_nhwc, res_nhwc)
+            self.assert_bytes_equal(ops._layout_nhwc_to_nchw(y_pure, B, H, W), y_ref, "alpha_res_pure_nhwc fwd")
+
             da_pure, dbr_pure, dpb_pure = ops._alpha_residual_pure_nhwc_backward(
                 up_nhwc, alpha, br_nhwc, True, True, True)
-            self.assert_bytes_equal(dbr_pure, dbr_n, "alpha_res_pure_nhwc d_br")
+            self.assert_bytes_equal(dbr_pure, db0.permute(0, 2, 3, 1).contiguous().view(-1, C), "alpha_res_pure_nhwc d_br")
             self.assertTrue(comparison(da_pure, da0, da64)["passed"])
+            dpb_ref = db0.sum(dim=(0, 2, 3))
+            dpb_64 = db64.sum(dim=(0, 2, 3))
             self.assertTrue(comparison(dpb_pure, dpb_ref, dpb_64)["passed"])
 
     def test_fused_exact_gelu_layout_bridges_and_dbias(self):
@@ -387,19 +377,22 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
             res_g = torch.randn((B, C, H, W), generator=g, device="cuda")
             dy_nhwc = dy_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C)
 
+            x_nhwc = ops._layout_nchw_to_nhwc(x)
+            rg_nhwc = ops._layout_nchw_to_nhwc(res_g)
             _, m1, d1 = ops._channel_layernorm_forward_stats(x, w, b, 1e-5)
-            _, m2, d2 = ops._channel_layernorm_nhwc_forward_stats(x, w, b, 1e-5)
+            _, m2, d2 = ops._channel_layernorm_pure_nhwc_forward_stats(x_nhwc, w, b, 1e-5)
             dx1, dw1, db1 = ops._channel_layernorm_backward(dy_nchw, x, m1, d1, w, True, True, True)
-            dx2, dw2, db2 = ops._channel_layernorm_nhwc_backward(dy_nhwc, x, m2, d2, w, res_g, True, True, True)
-            self.assert_bytes_equal(dx2, dx1 + res_g, f"LN 2-stage dx+res C={C}")
-            self.assert_bytes_equal(dw2, dw1, f"LN 2-stage dw C={C}")
-            self.assert_bytes_equal(db2, db1, f"LN 2-stage db C={C}")
+            dx2, dw2, db2 = ops._channel_layernorm_pure_nhwc_backward(dy_nhwc, x_nhwc, m2, d2, w, rg_nhwc, True, True, True)
+            torch.testing.assert_close(ops._layout_nhwc_to_nchw(dx2, B, H, W), dx1 + res_g, atol=5e-6, rtol=5e-6)
+            torch.testing.assert_close(dw2, dw1, atol=5e-5, rtol=5e-5)
+            torch.testing.assert_close(db2, db1, atol=5e-5, rtol=5e-5)
 
             # Zero-copy _into writing into a contiguous batch slice matches allocating call bit-for-bit.
-            out_dx = torch.empty((B + 2, C, H, W), device="cuda")
-            dw_into, db_into = ops._channel_layernorm_nhwc_backward_into(
-                dy_nhwc, x, m2, d2, w, res_g, out_dx[1:1 + B], True, True, True)
-            self.assert_bytes_equal(out_dx[1:1 + B], dx2, f"LN _into dx C={C}")
+            out_dx = torch.empty(((B + 2) * H * W, C), device="cuda")
+            sl = slice(H * W, (1 + B) * H * W)
+            dw_into, db_into = ops._channel_layernorm_pure_nhwc_backward_into(
+                dy_nhwc, x_nhwc, m2, d2, w, rg_nhwc, out_dx[sl], True, True, True)
+            self.assert_bytes_equal(out_dx[sl], dx2, f"LN _into dx C={C}")
             self.assert_bytes_equal(dw_into, dw2, f"LN _into dw C={C}")
             self.assert_bytes_equal(db_into, db2, f"LN _into db C={C}")
 
@@ -426,10 +419,12 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
         x_nhwc = x_nchw.permute(0, 2, 3, 1).contiguous().view(-1, C)
         dy_nhwc = torch.randn_like(x_nhwc)
 
-        ref_ar = ops._alpha_residual_nhwc_forward(alpha, x_nhwc, res)
-        buf_ar = torch.empty((B + 2, C, H, W), device="cuda")
-        ops._alpha_residual_nhwc_forward_into(alpha, x_nhwc, res, buf_ar[1:1 + B])
-        self.assert_bytes_equal(buf_ar[1:1 + B], ref_ar, "alpha_residual_nhwc_forward_into")
+        res_nhwc = ops._layout_nchw_to_nhwc(res)
+        ref_ar = ops._alpha_residual_pure_nhwc_forward(alpha, x_nhwc, res_nhwc)
+        buf_ar = torch.empty(((B + 2) * H * W, C), device="cuda")
+        sl = slice(H * W, (1 + B) * H * W)
+        ops._alpha_residual_pure_nhwc_forward_into(alpha, x_nhwc, res_nhwc, buf_ar[sl])
+        self.assert_bytes_equal(buf_ar[sl], ref_ar, "alpha_residual_pure_nhwc_forward_into")
 
         ref_g1 = ops._fused_gelu_nhwc_to_nchw_fwd(x_nhwc, B, H, W)
         buf_g1 = torch.empty((B + 2, C, H, W), device="cuda")
@@ -584,14 +579,16 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
                 dy_nhwc = ops._layout_nchw_to_nhwc(dy)
                 rg_nhwc = ops._layout_nchw_to_nhwc(res_g)
 
-                y_ref, m_ref, d_ref = ops._channel_layernorm_nhwc_forward_stats(x, w, b, 1e-5)
+                y_ref_nchw, m_ref, d_ref = ops._channel_layernorm_forward_stats(x, w, b, 1e-5)
+                y_ref = ops._layout_nchw_to_nhwc(y_ref_nchw)
                 y_p, m_p, d_p = ops._channel_layernorm_pure_nhwc_forward_stats(x_nhwc, w, b, 1e-5)
                 torch.testing.assert_close(y_p, y_ref, atol=2e-6, rtol=2e-6)
                 torch.testing.assert_close(m_p, m_ref, atol=2e-6, rtol=2e-6)
                 torch.testing.assert_close(d_p, d_ref, atol=2e-6, rtol=2e-6)
 
-                dx_ref, dw_ref, db_ref = ops._channel_layernorm_nhwc_backward(
-                    dy_nhwc, x, m_ref, d_ref, w, res_g, True, True, True)
+                dx_nchw_ref, dw_ref, db_ref = ops._channel_layernorm_backward(
+                    dy, x, m_ref, d_ref, w, True, True, True)
+                dx_ref = dx_nchw_ref + res_g
                 dx_p, dw_p, db_p = ops._channel_layernorm_pure_nhwc_backward(
                     dy_nhwc, x_nhwc, m_p, d_p, w, rg_nhwc, True, True, True)
                 torch.testing.assert_close(ops._layout_nhwc_to_nchw(dx_p, B, H, W), dx_ref, atol=5e-6, rtol=5e-6)
@@ -607,7 +604,8 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
 
                 # Fused AlphaRes + LayerNorm pure NHWC
                 x_ar_ref = alpha * br + x
-                ln_ar_ref, _, _ = ops._channel_layernorm_nhwc_forward_stats(x_ar_ref, w, b, 1e-5)
+                ln_ar_ref_nchw, _, _ = ops._channel_layernorm_forward_stats(x_ar_ref, w, b, 1e-5)
+                ln_ar_ref = ops._layout_nchw_to_nhwc(ln_ar_ref_nchw)
                 x_ar_p, ln_ar_p, _, _ = ops._alpha_residual_layernorm_pure_nhwc_forward(
                     alpha, br_nhwc, x_nhwc, w, b, 1e-5, None, False)
                 self.assert_bytes_equal(ops._layout_nhwc_to_nchw(x_ar_p, B, H, W), x_ar_ref, f"fused_ar_ln x C={C}")
@@ -623,7 +621,9 @@ class PeripheralNHWCFusionCUDA(CUDATestCase):
                 ops._alpha_residual_pure_nhwc_to_nchw_into(alpha, br_nhwc, x_nhwc, ar_nchw)
                 self.assert_bytes_equal(ar_nchw, x_ar_ref, f"pure_ar_to_nchw C={C}")
 
-                da_ref, dbr_ref, dbias_ref = ops._alpha_residual_nhwc_backward(dy, alpha, br_nhwc, True, True, True)
+                dbr_ref = (dy * alpha).permute(0, 2, 3, 1).contiguous().view(-1, C)
+                da_ref = (dy * br).sum(dim=(0, 2, 3), keepdim=True)
+                dbias_ref = (dy * alpha).sum(dim=(0, 2, 3))
                 da_p, dbr_p, dbias_p = ops._alpha_residual_pure_nhwc_backward(dy_nhwc, alpha, br_nhwc, True, True, True)
                 self.assert_bytes_equal(dbr_p, dbr_ref, f"pure_ar bwd dbr C={C}")
                 torch.testing.assert_close(da_p, da_ref, atol=2e-5, rtol=2e-5)

@@ -60,10 +60,9 @@ void execute(tc::Operation op, const Tensor& x, at::ScalarType low, int channels
     TORCH_CHECK(converse2d::sm_supports_mixed_dtype(cc, mixed_dt),
                 "requested Tensor Core branch_dtype is not supported on sm_", cc);
     const auto* device = at::cuda::getDeviceProperties(dev);
-    TORCH_CHECK(variant >= -1 && variant <= tc::WideK64, "unknown Tensor Core variant");
-    TORCH_CHECK(variant <= tc::Mma || (variant <= tc::WmmaPreload32) == (channels == 64),
+    TORCH_CHECK(variant >= -1 && variant <= tc::Persistent32, "unknown Tensor Core variant");
+    TORCH_CHECK(variant <= tc::Mma || channels == 64,
                 "this FFN variant does not support the requested C");
-    TORCH_CHECK(variant < tc::Wide64 || cc >= 80, "wide FFN tiles require sm_80+");
     if (args.batch == 0) return;
     args.x = x.const_data_ptr();
     args.out = out.mutable_data_ptr();
@@ -92,8 +91,7 @@ Tensor run_ffn(const Tensor& x, const Tensor& ln_w, const Tensor& ln_b,
                const Tensor& w1, const Tensor& b1, const Tensor& w2, const Tensor& b2,
                const Tensor& alpha, double eps, at::ScalarType low,
                const c10::optional<Tensor>& out_nchw, int64_t b, int64_t h, int64_t w,
-               int64_t variant, const Tensor* y = nullptr, const Tensor* pw = nullptr,
-               const Tensor* pb = nullptr, const Tensor* pa = nullptr) {
+               int64_t variant) {
     const int c = check_input(x, b, h, w, low);
     check_epsilon(eps);
     check_tensor(w1, x, low, {2 * c, c}, "w2_1");
@@ -104,11 +102,6 @@ Tensor run_ffn(const Tensor& x, const Tensor& ln_w, const Tensor& ln_b,
     check_parameter(ln_b, x, c, "ln2_b");
     check_parameter(alpha, x, c, "alpha2");
     tc::Arguments args{};
-    if (y) {
-        TORCH_CHECK(c == 64, "Post + FFN fusion requires C=64");
-        TORCH_CHECK(variant == -1 || variant == tc::Preload32, "Post + FFN supports Preload32");
-        post_params(args, *y, x, *pw, *pb, *pa, b, h, w, c, low);
-    }
     args.norm_weight = ln_w.const_data_ptr<float>();
     args.norm_bias = ln_b.const_data_ptr<float>();
     args.expand_weight = w1.const_data_ptr();
@@ -122,12 +115,11 @@ Tensor run_ffn(const Tensor& x, const Tensor& ln_w, const Tensor& ln_b,
     auto out = out_nchw.has_value() ? *out_nchw : at::empty_like(x);
     if (out_nchw.has_value()) {
         check_tensor(out, x, x.scalar_type(), {b, c, h, w}, "out_nchw");
-        for (const auto* input : {&x, &ln_w, &ln_b, &w1, &b1, &w2, &b2, &alpha, y, pw, pb, pa}) {
-            if (input) at::assert_no_overlap(out, *input);
+        for (const auto* input : {&x, &ln_w, &ln_b, &w1, &b1, &w2, &b2, &alpha}) {
+            at::assert_no_overlap(out, *input);
         }
     }
-    execute(y ? tc::Operation::PostFfn : tc::Operation::Ffn, x, low, c,
-            out_nchw.has_value(), variant, args, out);
+    execute(tc::Operation::Ffn, x, low, c, out_nchw.has_value(), variant, args, out);
     return out;
 }
 #endif
@@ -199,24 +191,6 @@ at::Tensor fused_ffn_tc_fwd(
                    alpha2, eps, branch_dtype, out_nchw_opt, B, H, W, variant);
 #else
     TORCH_CHECK(false, "fused_ffn_tc_fwd requires the CUDA build");
-#endif
-}
-
-at::Tensor fused_post_ffn_tc_fwd(
-    const at::Tensor& y_nchw, const at::Tensor& x_nhwc,
-    const at::Tensor& w1_2, const at::Tensor& b1_2, const at::Tensor& alpha1,
-    const at::Tensor& ln2_w, const at::Tensor& ln2_b,
-    const at::Tensor& w2_1, const at::Tensor& b2_1,
-    const at::Tensor& w2_2, const at::Tensor& b2_2,
-    const at::Tensor& alpha2, double eps, at::ScalarType branch_dtype,
-    const c10::optional<at::Tensor>& out_nchw_opt,
-    int64_t B, int64_t H, int64_t W, int64_t variant) {
-#ifdef CONVERSE2D_WITH_CUDA
-    return run_ffn(x_nhwc, ln2_w, ln2_b, w2_1, b2_1, w2_2, b2_2,
-                   alpha2, eps, branch_dtype, out_nchw_opt, B, H, W, variant,
-                   &y_nchw, &w1_2, &b1_2, &alpha1);
-#else
-    TORCH_CHECK(false, "fused_post_ffn_tc_fwd requires the CUDA build");
 #endif
 }
 

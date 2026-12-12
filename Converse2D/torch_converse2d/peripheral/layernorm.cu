@@ -68,17 +68,16 @@ int reduction_stride(int channels,int pixels,int hw,uintptr_t pointer,size_t ele
     return channels>=std::min(height*16,256) ? height : 1;
 }
 
-template<int Channels,bool OutputNHWC,typename InT=float,typename OutT=float>
+template<int Channels,typename IoT=float>
 __global__ void full_layernorm_parallel_two_pass(
-    const InT* __restrict__ input,const float* __restrict__ weight,
-    const float* __restrict__ bias,OutT* __restrict__ output,
+    const IoT* __restrict__ input,const float* __restrict__ weight,
+    const float* __restrict__ bias,IoT* __restrict__ output,
     float* __restrict__ mean_out,float* __restrict__ denominator_out,
     int pixels,int hw,int mean_stride,int variance_stride,float factor,float eps) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-    if constexpr (std::is_same_v<InT,__nv_bfloat16> || std::is_same_v<OutT,__nv_bfloat16>) return;
+    if constexpr (std::is_same_v<IoT,__nv_bfloat16>) return;
 #endif
-    using InTraits = converse2d::IoTraits<InT>;
-    using OutTraits = converse2d::IoTraits<OutT>;
+    using IoTraits = converse2d::IoTraits<IoT>;
     __shared__ float tile[Channels][33];
     __shared__ float scratch[8][32];
     __shared__ float means[32];
@@ -90,7 +89,7 @@ __global__ void full_layernorm_parallel_two_pass(
     if(valid) {
         #pragma unroll 1
         for(int c=y;c<Channels;c+=int(blockDim.y))
-            tile[c][x]=InTraits::load(input,static_cast<size_t>(base+c*hw));
+            tile[c][x]=IoTraits::load(input,static_cast<size_t>(base+c*hw));
     }
     __syncthreads();
 
@@ -129,36 +128,13 @@ __global__ void full_layernorm_parallel_two_pass(
     }
     __syncthreads();
 
-    if constexpr (!OutputNHWC) {
-        if(!valid)return;
-        const float denominator=denominators[x];
-        #pragma unroll 1
-        for(int c=y;c<Channels;c+=int(blockDim.y)) {
-            const int index=base+c*hw;
-            const float normalized=__fdiv_rn(__fsub_rn(tile[c][x],mean),denominator);
-            OutTraits::store(output,static_cast<size_t>(index),__fadd_rn(__fmul_rn(weight[c],normalized),bias[c]));
-        }
-    } else {
-        if(valid) {
-            const float denominator=denominators[x];
-            #pragma unroll 1
-            for(int c=y;c<Channels;c+=int(blockDim.y)) {
-                const float normalized=__fdiv_rn(__fsub_rn(tile[c][x],mean),denominator);
-                tile[c][x]=__fadd_rn(__fmul_rn(weight[c],normalized),bias[c]);
-            }
-        }
-        __syncthreads();
-        const int tid=y*32+x;
-        const int nthreads=int(blockDim.y)*32;
-        const int pix0=int(blockIdx.x)*32;
-        for(int e=tid;e<32*Channels;e+=nthreads) {
-            const int p_local=e/Channels;
-            const int c_out=e-p_local*Channels;
-            const int p_global=pix0+p_local;
-            if(p_global<pixels) {
-                OutTraits::store(output,size_t(p_global)*Channels+c_out,tile[c_out][p_local]);
-            }
-        }
+    if(!valid)return;
+    const float denominator=denominators[x];
+    #pragma unroll 1
+    for(int c=y;c<Channels;c+=int(blockDim.y)) {
+        const int index=base+c*hw;
+        const float normalized=__fdiv_rn(__fsub_rn(tile[c][x],mean),denominator);
+        IoTraits::store(output,static_cast<size_t>(index),__fadd_rn(__fmul_rn(weight[c],normalized),bias[c]));
     }
 }
 
@@ -172,75 +148,23 @@ __device__ __forceinline__ void two_sum_accumulate(float& hi,float& lo,float val
     lo=__fadd_rn(lo,err);
 }
 
-template<int Channels,typename IoT,typename GradT,typename KernelT>
-void configure_max_smem_carveout_once(KernelT kernel,int device) {
-    static std::atomic<uint8_t> configured[64]{};
-    if(device>=0 && device<64 &&
-       configured[device].load(std::memory_order_acquire)!=0) {
-        return;
-    }
-    C10_CUDA_CHECK(cudaFuncSetAttribute(
-        kernel,cudaFuncAttributePreferredSharedMemoryCarveout,cudaSharedmemCarveoutMaxShared));
-    if(device>=0 && device<64) {
-        configured[device].store(1,std::memory_order_release);
-    }
-}
-
 // Single-pass register-cached LayerNorm backward for C <= 64 (32, 48, 64).
 // Uses 64 threads (2 warps = 64 pixels/CTA) and 4-way batched global loads
 // for memory-level parallelism. Each pixel reads input and grad ONCE and
 // computes xhat = (input - m) / d ONCE, keeping exact bitwise-identical dx
 // with STACK:0 / LOCAL:0 across sm_75, sm_80, sm_89 and sm_120.
-template<typename IoT,typename GradT>
-constexpr int reg64_min_blocks() {
-    return (std::is_same_v<IoT,float> && std::is_same_v<GradT,float>) ? 6 : 4;
-}
-
-template<int Channels,bool GradNHWC,typename IoT=float,typename GradT=float>
-__global__ void __launch_bounds__(64, reg64_min_blocks<IoT,GradT>()) full_layernorm_backward_reg64(
-    const GradT* __restrict__ grad,const IoT* __restrict__ input,
+template<int Channels>
+__global__ void __launch_bounds__(64, 6) full_layernorm_backward_reg64(
+    const float* __restrict__ grad,const float* __restrict__ input,
     const float* __restrict__ mean,const float* __restrict__ denominator,
-    const float* __restrict__ weight,const IoT* __restrict__ res_grad,
-    IoT* __restrict__ grad_input,float* __restrict__ partials,
+    const float* __restrict__ weight,float* __restrict__ grad_input,
+    float* __restrict__ partials,
     int pixels,int hw,bool needs_input,bool needs_params) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-    if constexpr (std::is_same_v<IoT,__nv_bfloat16> || std::is_same_v<GradT,__nv_bfloat16>) return;
-#endif
-    using IoTr = converse2d::IoTraits<IoT>;
-    using GTr = converse2d::IoTraits<GradT>;
     __shared__ float w[Channels];
     __shared__ float sums[2][2][Channels];
-    __shared__ float s_g[GradNHWC ? Channels : 1][GradNHWC ? 65 : 1];
 
     const int tid=int(threadIdx.x),lane=tid&31,warp=tid>>5;
     for(int c=tid;c<Channels;c+=64)w[c]=weight[c];
-    if constexpr (GradNHWC) {
-        constexpr int C4=Channels/4;
-        const int pix0=int(blockIdx.x)*64;
-        const bool vec_ok=((reinterpret_cast<uintptr_t>(grad)&(GTr::vec4_align-1u))==0u);
-        if(vec_ok) {
-            #pragma unroll 4
-            for(int e=tid;e<64*C4;e+=64) {
-                const int p_local=e/C4;
-                const int v4=e-p_local*C4;
-                const int p_global=pix0+p_local;
-                const float4 gv=(p_global<pixels)
-                    ? GTr::load4(grad,(size_t(p_global)*Channels+v4*4)/4)
-                    : make_float4(0.f,0.f,0.f,0.f);
-                s_g[v4*4+0][p_local]=gv.x;
-                s_g[v4*4+1][p_local]=gv.y;
-                s_g[v4*4+2][p_local]=gv.z;
-                s_g[v4*4+3][p_local]=gv.w;
-            }
-        } else {
-            for(int e=tid;e<64*Channels;e+=64) {
-                const int p_local=e/Channels;
-                const int c_in=e-p_local*Channels;
-                const int p_global=pix0+p_local;
-                s_g[c_in][p_local]=(p_global<pixels) ? GTr::load(grad,size_t(p_global)*Channels+c_in) : 0.f;
-            }
-        }
-    }
     __syncthreads();
 
     const int pixel=int(blockIdx.x)*64+tid;
@@ -258,19 +182,14 @@ __global__ void __launch_bounds__(64, reg64_min_blocks<IoT,GradT>()) full_layern
         float gs[4]={0.f,0.f,0.f,0.f};
         float xs[4]={0.f,0.f,0.f,0.f};
         if(valid) {
-            if constexpr (GradNHWC) {
-                gs[0]=s_g[c+0][tid]; gs[1]=s_g[c+1][tid];
-                gs[2]=s_g[c+2][tid]; gs[3]=s_g[c+3][tid];
-            } else {
-                gs[0]=GTr::load(grad,static_cast<size_t>(base+(c+0)*hw));
-                gs[1]=GTr::load(grad,static_cast<size_t>(base+(c+1)*hw));
-                gs[2]=GTr::load(grad,static_cast<size_t>(base+(c+2)*hw));
-                gs[3]=GTr::load(grad,static_cast<size_t>(base+(c+3)*hw));
-            }
-            xs[0]=IoTr::load(input,static_cast<size_t>(base+(c+0)*hw));
-            xs[1]=IoTr::load(input,static_cast<size_t>(base+(c+1)*hw));
-            xs[2]=IoTr::load(input,static_cast<size_t>(base+(c+2)*hw));
-            xs[3]=IoTr::load(input,static_cast<size_t>(base+(c+3)*hw));
+            gs[0]=grad[base+(c+0)*hw];
+            gs[1]=grad[base+(c+1)*hw];
+            gs[2]=grad[base+(c+2)*hw];
+            gs[3]=grad[base+(c+3)*hw];
+            xs[0]=input[base+(c+0)*hw];
+            xs[1]=input[base+(c+1)*hw];
+            xs[2]=input[base+(c+2)*hw];
+            xs[3]=input[base+(c+3)*hw];
         }
         #pragma unroll
         for(int k=0;k<4;++k) {
@@ -299,23 +218,9 @@ __global__ void __launch_bounds__(64, reg64_min_blocks<IoT,GradT>()) full_layern
         constexpr float factor=1.f/Channels;
         const float a=__fmul_rn(__fadd_rn(sum_g,sum_g_lo),factor);
         const float b=__fmul_rn(__fadd_rn(sum_gx,sum_gx_lo),factor);
-        if(res_grad) {
-            #pragma unroll
-            for(int c=0;c<Channels;c+=4) {
-                const float r0=IoTr::ldg(res_grad,static_cast<size_t>(base+(c+0)*hw));
-                const float r1=IoTr::ldg(res_grad,static_cast<size_t>(base+(c+1)*hw));
-                const float r2=IoTr::ldg(res_grad,static_cast<size_t>(base+(c+2)*hw));
-                const float r3=IoTr::ldg(res_grad,static_cast<size_t>(base+(c+3)*hw));
-                IoTr::store(grad_input,static_cast<size_t>(base+(c+0)*hw),__fadd_rn(__fdiv_rn(__fsub_rn(__fsub_rn(r_gw[c+0],a),__fmul_rn(r_xhat[c+0],b)),d),r0));
-                IoTr::store(grad_input,static_cast<size_t>(base+(c+1)*hw),__fadd_rn(__fdiv_rn(__fsub_rn(__fsub_rn(r_gw[c+1],a),__fmul_rn(r_xhat[c+1],b)),d),r1));
-                IoTr::store(grad_input,static_cast<size_t>(base+(c+2)*hw),__fadd_rn(__fdiv_rn(__fsub_rn(__fsub_rn(r_gw[c+2],a),__fmul_rn(r_xhat[c+2],b)),d),r2));
-                IoTr::store(grad_input,static_cast<size_t>(base+(c+3)*hw),__fadd_rn(__fdiv_rn(__fsub_rn(__fsub_rn(r_gw[c+3],a),__fmul_rn(r_xhat[c+3],b)),d),r3));
-            }
-        } else {
-            #pragma unroll
-            for(int c=0;c<Channels;++c) {
-                IoTr::store(grad_input,static_cast<size_t>(base+c*hw),__fdiv_rn(__fsub_rn(__fsub_rn(r_gw[c],a),__fmul_rn(r_xhat[c],b)),d));
-            }
+        #pragma unroll
+        for(int c=0;c<Channels;++c) {
+            grad_input[base+c*hw]=__fdiv_rn(__fsub_rn(__fsub_rn(r_gw[c],a),__fmul_rn(r_xhat[c],b)),d);
         }
     }
 
@@ -328,21 +233,15 @@ __global__ void __launch_bounds__(64, reg64_min_blocks<IoT,GradT>()) full_layern
     }
 }
 
-template<int Channels,bool GradNHWC,typename IoT=float,typename GradT=float>
+template<int Channels>
 __global__ void __launch_bounds__(128) full_layernorm_backward_ilp4(
-    const GradT* __restrict__ grad,const IoT* __restrict__ input,
+    const float* __restrict__ grad,const float* __restrict__ input,
     const float* __restrict__ mean,const float* __restrict__ denominator,
-    const float* __restrict__ weight,const IoT* __restrict__ res_grad,
-    IoT* __restrict__ grad_input,float* __restrict__ partials,
+    const float* __restrict__ weight,float* __restrict__ grad_input,
+    float* __restrict__ partials,
     int pixels,int hw,bool needs_input,bool needs_params) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-    if constexpr (std::is_same_v<IoT,__nv_bfloat16> || std::is_same_v<GradT,__nv_bfloat16>) return;
-#endif
-    using IoTr = converse2d::IoTraits<IoT>;
-    using GTr = converse2d::IoTraits<GradT>;
     __shared__ float w[Channels];
     __shared__ float sums[4][2][Channels];
-    __shared__ float s_g[GradNHWC ? 32 : 1][GradNHWC ? 129 : 1];
 
     const int tid=int(threadIdx.x),lane=tid&31,warp=tid>>5;
     for(int c=tid;c<Channels;c+=128)w[c]=weight[c];
@@ -357,33 +256,19 @@ __global__ void __launch_bounds__(128) full_layernorm_backward_ilp4(
 
     float sum_g=0.f,sum_g_lo=0.f,sum_gx=0.f,sum_gx_lo=0.f;
     for(int c_blk=0;c_blk<Channels;c_blk+=32) {
-        if constexpr (GradNHWC) {
-            for(int e=tid;e<128*32;e+=128) {
-                const int p_local=e>>5;
-                const int c_off=e&31;
-                const int p_global=pix0+p_local;
-                s_g[c_off][p_local]=(p_global<pixels) ? GTr::load(grad,size_t(p_global)*Channels+c_blk+c_off) : 0.f;
-            }
-            __syncthreads();
-        }
         for(int c_off=0;c_off<32;c_off+=4) {
             const int c=c_blk+c_off;
             float gs[4]={0.f,0.f,0.f,0.f};
             float xs[4]={0.f,0.f,0.f,0.f};
             if(valid) {
-                if constexpr (GradNHWC) {
-                    gs[0]=s_g[c_off+0][tid]; gs[1]=s_g[c_off+1][tid];
-                    gs[2]=s_g[c_off+2][tid]; gs[3]=s_g[c_off+3][tid];
-                } else {
-                    gs[0]=GTr::load(grad,static_cast<size_t>(base+(c+0)*hw));
-                    gs[1]=GTr::load(grad,static_cast<size_t>(base+(c+1)*hw));
-                    gs[2]=GTr::load(grad,static_cast<size_t>(base+(c+2)*hw));
-                    gs[3]=GTr::load(grad,static_cast<size_t>(base+(c+3)*hw));
-                }
-                xs[0]=IoTr::load(input,static_cast<size_t>(base+(c+0)*hw));
-                xs[1]=IoTr::load(input,static_cast<size_t>(base+(c+1)*hw));
-                xs[2]=IoTr::load(input,static_cast<size_t>(base+(c+2)*hw));
-                xs[3]=IoTr::load(input,static_cast<size_t>(base+(c+3)*hw));
+                gs[0]=grad[base+(c+0)*hw];
+                gs[1]=grad[base+(c+1)*hw];
+                gs[2]=grad[base+(c+2)*hw];
+                gs[3]=grad[base+(c+3)*hw];
+                xs[0]=input[base+(c+0)*hw];
+                xs[1]=input[base+(c+1)*hw];
+                xs[2]=input[base+(c+2)*hw];
+                xs[3]=input[base+(c+3)*hw];
             }
             #pragma unroll
             for(int k=0;k<4;++k) {
@@ -405,7 +290,6 @@ __global__ void __launch_bounds__(128) full_layernorm_backward_ilp4(
                 }
             }
         }
-        if constexpr (GradNHWC) __syncthreads();
     }
 
     if(needs_input) {
@@ -413,44 +297,22 @@ __global__ void __launch_bounds__(128) full_layernorm_backward_ilp4(
         const float a=__fmul_rn(__fadd_rn(sum_g,sum_g_lo),factor);
         const float b=__fmul_rn(__fadd_rn(sum_gx,sum_gx_lo),factor);
         for(int c_blk=0;c_blk<Channels;c_blk+=32) {
-            if constexpr (GradNHWC) {
-                for(int e=tid;e<128*32;e+=128) {
-                    const int p_local=e>>5;
-                    const int c_off=e&31;
-                    const int p_global=pix0+p_local;
-                    s_g[c_off][p_local]=(p_global<pixels) ? GTr::load(grad,size_t(p_global)*Channels+c_blk+c_off) : 0.f;
-                }
-                __syncthreads();
-            }
             if(valid) {
                 for(int c_off=0;c_off<32;c_off+=4) {
                     const int c=c_blk+c_off;
-                    float gs[4];
-                    if constexpr (GradNHWC) {
-                        gs[0]=s_g[c_off+0][tid]; gs[1]=s_g[c_off+1][tid];
-                        gs[2]=s_g[c_off+2][tid]; gs[3]=s_g[c_off+3][tid];
-                    } else {
-                        gs[0]=GTr::load(grad,static_cast<size_t>(base+(c+0)*hw));
-                        gs[1]=GTr::load(grad,static_cast<size_t>(base+(c+1)*hw));
-                        gs[2]=GTr::load(grad,static_cast<size_t>(base+(c+2)*hw));
-                        gs[3]=GTr::load(grad,static_cast<size_t>(base+(c+3)*hw));
-                    }
-                    const float x0=IoTr::load(input,static_cast<size_t>(base+(c+0)*hw));
-                    const float x1=IoTr::load(input,static_cast<size_t>(base+(c+1)*hw));
-                    const float x2=IoTr::load(input,static_cast<size_t>(base+(c+2)*hw));
-                    const float x3=IoTr::load(input,static_cast<size_t>(base+(c+3)*hw));
-                    const float xs[4]={x0,x1,x2,x3};
+                    const float gs[4]={grad[base+(c+0)*hw],grad[base+(c+1)*hw],
+                                       grad[base+(c+2)*hw],grad[base+(c+3)*hw]};
+                    const float xs[4]={input[base+(c+0)*hw],input[base+(c+1)*hw],
+                                       input[base+(c+2)*hw],input[base+(c+3)*hw]};
                     #pragma unroll
                     for(int k=0;k<4;++k) {
-                        const size_t i=static_cast<size_t>(base+(c+k)*hw);
+                        const int i=base+(c+k)*hw;
                         const float xhat=__fdiv_rn(__fsub_rn(xs[k],m),d);
                         const float gw=__fmul_rn(gs[k],w[c+k]);
-                        const float dx_val=__fdiv_rn(__fsub_rn(__fsub_rn(gw,a),__fmul_rn(xhat,b)),d);
-                        IoTr::store(grad_input,i,res_grad ? __fadd_rn(dx_val,IoTr::load(res_grad,i)) : dx_val);
+                        grad_input[i]=__fdiv_rn(__fsub_rn(__fsub_rn(gw,a),__fmul_rn(xhat,b)),d);
                     }
                 }
             }
-            if constexpr (GradNHWC) __syncthreads();
         }
     }
 
@@ -1136,16 +998,11 @@ void dispatch_ln_io_single(at::ScalarType st, Fn&& fn) {
 
 at::Tensor channel_layernorm_cuda(const at::Tensor& input,const at::Tensor& weight,
                                   const at::Tensor& bias,double eps,
-                                  at::Tensor* mean_out,at::Tensor* denominator_out,
-                                  bool output_nhwc,
-                                  c10::optional<at::ScalarType> out_dtype) {
+                                  at::Tensor* mean_out,at::Tensor* denominator_out) {
     const auto hw=input.size(2)*input.size(3);
     const auto pixels=input.size(0)*hw;
-    const auto target_dt=out_dtype.value_or(input.scalar_type());
-    const auto out_opts=input.options().dtype(target_dt);
     const auto fp32_opts=weight.options();
-    auto output=output_nhwc ? at::empty({pixels,input.size(1)},out_opts)
-                            : at::empty(input.sizes(),out_opts);
+    auto output=at::empty(input.sizes(),input.options());
     float* mean_pointer=nullptr;
     float* denominator_pointer=nullptr;
     if(mean_out && denominator_out) {
@@ -1165,21 +1022,13 @@ at::Tensor channel_layernorm_cuda(const at::Tensor& input,const at::Tensor& weig
     const dim3 block(32,unsigned(block_y));
     const dim3 grid(unsigned((pixels+31)/32));
     const auto stream=c10::cuda::getCurrentCUDAStream(input.get_device());
-    dispatch_ln_channels_and_io(input.size(1),input.scalar_type(),target_dt,[&](auto tag,auto* in_tag,auto* out_tag) {
+    dispatch_ln_channels_and_io(input.size(1),input.scalar_type(),input.scalar_type(),[&](auto tag,auto* io_tag,auto*) {
         constexpr int C=decltype(tag)::value;
-        using InT=std::remove_pointer_t<decltype(in_tag)>;
-        using OutT=std::remove_pointer_t<decltype(out_tag)>;
-        if(output_nhwc) {
-            full_layernorm_parallel_two_pass<C,true,InT,OutT><<<grid,block,0,stream>>>(
-                static_cast<const InT*>(input.const_data_ptr()),weight.const_data_ptr<float>(),
-                bias.const_data_ptr<float>(),static_cast<OutT*>(output.data_ptr()),mean_pointer,denominator_pointer,
-                int(pixels),int(hw),mean_stride,variance_stride,factor,float(eps));
-        } else if constexpr (std::is_same_v<InT,OutT>) {
-            full_layernorm_parallel_two_pass<C,false,InT,OutT><<<grid,block,0,stream>>>(
-                static_cast<const InT*>(input.const_data_ptr()),weight.const_data_ptr<float>(),
-                bias.const_data_ptr<float>(),static_cast<OutT*>(output.data_ptr()),mean_pointer,denominator_pointer,
-                int(pixels),int(hw),mean_stride,variance_stride,factor,float(eps));
-        }
+        using IoT=std::remove_pointer_t<decltype(io_tag)>;
+        full_layernorm_parallel_two_pass<C,IoT><<<grid,block,0,stream>>>(
+            static_cast<const IoT*>(input.const_data_ptr()),weight.const_data_ptr<float>(),
+            bias.const_data_ptr<float>(),static_cast<IoT*>(output.data_ptr()),mean_pointer,denominator_pointer,
+            int(pixels),int(hw),mean_stride,variance_stride,factor,float(eps));
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return output;
@@ -1188,69 +1037,38 @@ at::Tensor channel_layernorm_cuda(const at::Tensor& input,const at::Tensor& weig
 std::tuple<at::Tensor,at::Tensor,at::Tensor> channel_layernorm_backward_cuda(
     const at::Tensor& grad_output,const at::Tensor& input,const at::Tensor& mean,
     const at::Tensor& denominator,const at::Tensor& weight,
-    bool needs_input,bool needs_weight,bool needs_bias,
-    bool grad_nhwc,const at::Tensor* residual_grad,at::Tensor* out_dx_opt) {
+    bool needs_input,bool needs_weight,bool needs_bias) {
     const auto channels=input.size(1);
     const auto hw=input.size(2)*input.size(3);
     const auto pixels=input.size(0)*hw;
     const bool needs_params=needs_weight || needs_bias;
     const auto fp32_opts=weight.options();
     at::Tensor grad_input,grad_weight,grad_bias,partials;
-    if(needs_input) {
-        grad_input=(out_dx_opt && out_dx_opt->defined()) ? *out_dx_opt : at::empty(input.sizes(),input.options());
-    }
+    if(needs_input) grad_input=at::empty(input.sizes(),input.options());
     const int pix_per_block=(channels<=64) ? 64 : 128;
     const int blocks=int((pixels+pix_per_block-1)/pix_per_block);
     if(needs_params)partials=at::empty({blocks,2,channels},fp32_opts);
     const int device=input.get_device();
     const auto stream=c10::cuda::getCurrentCUDAStream(device);
-    const void* res_raw=(residual_grad && residual_grad->defined())
-        ? residual_grad->const_data_ptr() : nullptr;
 
-    dispatch_ln_channels_and_io(channels,input.scalar_type(),grad_output.scalar_type(),[&](auto tag,auto* io_tag,auto* g_tag) {
+    dispatch_channels(channels,[&](auto tag) {
         constexpr int C=decltype(tag)::value;
-        using IoT=std::remove_pointer_t<decltype(io_tag)>;
-        using GradT=std::remove_pointer_t<decltype(g_tag)>;
-        const IoT* res_ptr=static_cast<const IoT*>(res_raw);
-        IoT* dx_ptr=needs_input ? static_cast<IoT*>(grad_input.data_ptr()) : nullptr;
         if constexpr (C<=64) {
-            if(grad_nhwc) {
-                configure_max_smem_carveout_once<C,IoT,GradT>(full_layernorm_backward_reg64<C,true,IoT,GradT>,device);
-                full_layernorm_backward_reg64<C,true,IoT,GradT><<<blocks,64,0,stream>>>(
-                    static_cast<const GradT*>(grad_output.const_data_ptr()),
-                    static_cast<const IoT*>(input.const_data_ptr()),
-                    mean.const_data_ptr<float>(),denominator.const_data_ptr<float>(),
-                    weight.const_data_ptr<float>(),res_ptr,dx_ptr,
-                    needs_params ? partials.data_ptr<float>() : nullptr,
-                    int(pixels),int(hw),needs_input,needs_params);
-            } else if constexpr (std::is_same_v<IoT,float> && std::is_same_v<GradT,float>) {
-                full_layernorm_backward_reg64<C,false,float,float><<<blocks,64,0,stream>>>(
-                    grad_output.const_data_ptr<float>(),input.const_data_ptr<float>(),
-                    mean.const_data_ptr<float>(),denominator.const_data_ptr<float>(),
-                    weight.const_data_ptr<float>(),static_cast<const float*>(res_raw),
-                    needs_input ? grad_input.data_ptr<float>() : nullptr,
-                    needs_params ? partials.data_ptr<float>() : nullptr,
-                    int(pixels),int(hw),needs_input,needs_params);
-            }
+            full_layernorm_backward_reg64<C><<<blocks,64,0,stream>>>(
+                grad_output.const_data_ptr<float>(),input.const_data_ptr<float>(),
+                mean.const_data_ptr<float>(),denominator.const_data_ptr<float>(),
+                weight.const_data_ptr<float>(),
+                needs_input ? grad_input.data_ptr<float>() : nullptr,
+                needs_params ? partials.data_ptr<float>() : nullptr,
+                int(pixels),int(hw),needs_input,needs_params);
         } else {
-            if(grad_nhwc) {
-                configure_max_smem_carveout_once<C,IoT,GradT>(full_layernorm_backward_ilp4<C,true,IoT,GradT>,device);
-                full_layernorm_backward_ilp4<C,true,IoT,GradT><<<blocks,128,0,stream>>>(
-                    static_cast<const GradT*>(grad_output.const_data_ptr()),
-                    static_cast<const IoT*>(input.const_data_ptr()),
-                    mean.const_data_ptr<float>(),denominator.const_data_ptr<float>(),
-                    weight.const_data_ptr<float>(),res_ptr,dx_ptr,
-                    needs_params ? partials.data_ptr<float>() : nullptr,
-                    int(pixels),int(hw),needs_input,needs_params);
-            } else if constexpr (std::is_same_v<IoT,float> && std::is_same_v<GradT,float>) {
-                full_layernorm_backward_ilp4<C,false,float,float><<<blocks,128,0,stream>>>(
-                    grad_output.const_data_ptr<float>(),input.const_data_ptr<float>(),
-                    mean.const_data_ptr<float>(),denominator.const_data_ptr<float>(),
-                    weight.const_data_ptr<float>(),static_cast<const float*>(res_raw),
-                    needs_input ? grad_input.data_ptr<float>() : nullptr,
-                    needs_params ? partials.data_ptr<float>() : nullptr,
-                    int(pixels),int(hw),needs_input,needs_params);
-            }
+            full_layernorm_backward_ilp4<C><<<blocks,128,0,stream>>>(
+                grad_output.const_data_ptr<float>(),input.const_data_ptr<float>(),
+                mean.const_data_ptr<float>(),denominator.const_data_ptr<float>(),
+                weight.const_data_ptr<float>(),
+                needs_input ? grad_input.data_ptr<float>() : nullptr,
+                needs_params ? partials.data_ptr<float>() : nullptr,
+                int(pixels),int(hw),needs_input,needs_params);
         }
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();

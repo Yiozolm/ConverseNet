@@ -10,10 +10,9 @@
 namespace converse2d::peripheral {
 
 // Fused inference Tensor Core kernels for ConverseBlock pointwise 1x1 chains:
-//   - Pre:     [LN1] -> pw1_1 (C->2C) -> exact GELU -> NHWC-to-NCHW
-//   - Post:    NCHW-to-NHWC + exact GELU -> pw1_2 (2C->C) -> AlphaResidual
+//   - Pre:      [LN1] -> pw1_1 (C->2C) -> exact GELU -> NHWC-to-NCHW
+//   - Post:     NCHW-to-NHWC + exact GELU -> pw1_2 (2C->C) -> AlphaResidual
 //   - FlashFFN: LN2 -> pw2_1 (C->2C) -> exact GELU -> pw2_2 (2C->C) -> AlphaResidual [+ optional NHWC->NCHW]
-//   - PostFfn:  combined Post + FlashFFN (C=64)
 at::Tensor fused_conv1_pre_tc_fwd(
     const at::Tensor& x_nhwc, const at::Tensor& ln1_w, const at::Tensor& ln1_b,
     const at::Tensor& w1_1, const at::Tensor& b1_1,
@@ -33,31 +32,16 @@ at::Tensor fused_ffn_tc_fwd(
     const c10::optional<at::Tensor>& out_nchw_opt,
     int64_t B, int64_t H, int64_t W, int64_t variant = -1);
 
-at::Tensor fused_post_ffn_tc_fwd(
-    const at::Tensor& y_nchw, const at::Tensor& x_nhwc,
-    const at::Tensor& w1_2, const at::Tensor& b1_2, const at::Tensor& alpha1,
-    const at::Tensor& ln2_w, const at::Tensor& ln2_b,
-    const at::Tensor& w2_1, const at::Tensor& b2_1,
-    const at::Tensor& w2_2, const at::Tensor& b2_2,
-    const at::Tensor& alpha2, double eps, at::ScalarType branch_dtype,
-    const c10::optional<at::Tensor>& out_nchw_opt,
-    int64_t B, int64_t H, int64_t W, int64_t variant = -1);
-
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 namespace tc {
 
-enum class Operation { Pre, Post, Ffn, PostFfn };
+enum class Operation { Pre, Post, Ffn };
 enum class Precision { Fp16, Bf16 };
 enum Variant {
     Wmma = 0,
     Mma = 1,
     Preload32 = 2,
     Persistent32 = 3,
-    Persistent64 = 4,
-    Preload64 = 5,
-    WmmaPreload32 = 6,
-    Wide64 = 7,
-    WideK64 = 8,
 };
 
 struct Arguments {

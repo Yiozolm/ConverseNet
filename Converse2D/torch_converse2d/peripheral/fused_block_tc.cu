@@ -1,5 +1,5 @@
 // Fused Tensor Core kernels for ConverseBlock pointwise 1x1 chains (Pre, Post,
-// FlashFFN, PostFfn). Uses mma.sync.aligned.m16n8k16 + ldmatrix + cp.async on
+// FlashFFN). Uses mma.sync.aligned.m16n8k16 + ldmatrix + cp.async on
 // sm_80+ and nvcuda::wmma on sm_75, with exact erff GELU and FP32 accumulators.
 #include "fused_block_tc.h"
 
@@ -348,20 +348,17 @@ template <class L, class R, int C, int Rows, Operation Op, bool Nchw, int V>
 struct Shared {
     static constexpr bool pre = Op == Operation::Pre;
     static constexpr bool post = Op == Operation::Post;
-    static constexpr bool mega = Op == Operation::PostFfn;
-    static constexpr bool load_post = post || mega;
-    static constexpr bool resident = V >= Preload32 && V <= WmmaPreload32;
-    static constexpr bool persistent = V == Persistent32 || V == Persistent64;
-    static constexpr bool use_wmma = V == Wmma || V == WmmaPreload32;
+    static constexpr bool resident = V == Preload32 || V == Persistent32;
+    static constexpr bool persistent = V == Persistent32;
+    static constexpr bool use_wmma = V == Wmma;
     static constexpr int k_tile =
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
         16;
 #else
-        V == WideK64 ? 64 : C == 192 || (C == 128 && (post || use_wmma)) ? 16 : 32;
+        C == 192 || (C == 128 && (post || use_wmma)) ? 16 : 32;
 #endif
     static constexpr int a_bytes = post ? 0 : align32(Rows * (C + kSkew) * sizeof(L));
     static constexpr int hidden_bytes = pre ? 0 : align32(Rows * (2 * C + kSkew) * sizeof(L));
-    static constexpr int res_bytes = mega ? align32(Rows * (C + kSkew) * sizeof(R)) : 0;
     static constexpr int stage1_bytes =
         (post ? C : 2 * C) * ((resident ? (post ? 2 * C : C) : k_tile) + kSkew) * sizeof(L);
     static constexpr int stage2_bytes =
@@ -371,7 +368,7 @@ struct Shared {
         pre ? 2 * C * transpose_pitch<Rows, L> * sizeof(L) :
               C * transpose_pitch<Rows, R> * sizeof(R)) : 0;
     // Each GEMM consumes its full input tile before writing the next tile.
-    static constexpr int activation_bytes = max_size(max_size(a_bytes, hidden_bytes), trans_bytes) + res_bytes;
+    static constexpr int activation_bytes = max_size(max_size(a_bytes, hidden_bytes), trans_bytes);
     static constexpr int bytes_for(bool wmma) {
         return activation_bytes + stage1_bytes + stage2_bytes + (wmma ? wmma_bytes : 0);
     }
@@ -394,14 +391,13 @@ void fused_tile(Arguments arg, int tiles_per_image) {
         extern __shared__ __align__(32) unsigned char shared[];
         auto* a = reinterpret_cast<L*>(shared);
         auto* hidden = a;
-        auto* mid_shared = reinterpret_cast<R*>(shared + S::activation_bytes - S::res_bytes);
         auto* weight_tile = reinterpret_cast<L*>(shared + S::activation_bytes);
         auto* project_tile = reinterpret_cast<L*>(reinterpret_cast<char*>(weight_tile) + S::stage1_bytes);
         auto* scratch = reinterpret_cast<float*>(shared + S::bytes_for(false));
         const auto* w1 = static_cast<const L*>(arg.expand_weight);
         const auto* w2 = static_cast<const L*>(arg.project_weight);
-        const auto* wp = static_cast<const L*>(arg.pre_weight);
-        if constexpr (S::resident && !S::mega) {
+        [[maybe_unused]] const auto* wp = static_cast<const L*>(arg.pre_weight);
+        if constexpr (S::resident) {
             if constexpr (S::post) {
                 load_weights<C, 2 * C, 2 * C>(wp, weight_tile, 0);
             } else {
@@ -417,32 +413,19 @@ void fused_tile(Arguments arg, int tiles_per_image) {
             const int valid = min(Rows, arg.spatial - pixel);
             const size_t start = size_t(b) * arg.spatial + pixel;
             const auto* x = static_cast<const R*>(arg.x) + start * C;
-            const R* mid = x;
-            if constexpr (S::load_post) {
-                constexpr bool preloaded_post = S::resident && S::post;
-                constexpr int k_post = preloaded_post ? 2 * C : S::k_tile;
+            if constexpr (S::post) {
+                constexpr int k_post = S::resident ? 2 * C : S::k_tile;
                 const auto* y = static_cast<const L*>(arg.y) + size_t(b) * (2 * C) * arg.spatial + pixel;
                 gelu_nchw_to_tile<Rows, 2 * C>(y, hidden, valid, arg.spatial);
                 __syncthreads();
-                gemm<Rows, C, 2 * C, k_post, preloaded_post, S::use_wmma>(
+                gemm<Rows, C, 2 * C, k_post, S::resident, S::use_wmma>(
                     hidden, wp, weight_tile, scratch, [&](int row, int c, float acc) {
                         if (row >= valid) return;
                         const float branch = acc + arg.pre_bias[c];
-                        const R value = cast_low<R>(fmaf(arg.pre_alpha[c], branch, fp32(x[row * C + c])));
-                        if constexpr (S::post) {
-                            static_cast<R*>(arg.out)[start * C + row * C + c] = value;
-                        } else {
-                            mid_shared[row * (C + kSkew) + c] = value;
-                        }
+                        static_cast<R*>(arg.out)[start * C + row * C + c] =
+                            cast_low<R>(fmaf(arg.pre_alpha[c], branch, fp32(x[row * C + c])));
                     });
-            }
-            if constexpr (S::mega) {
-                mid = mid_shared;
-                load_weights<2 * C, C, C>(w1, weight_tile, 0);
-                load_weights<C, 2 * C, 2 * C>(w2, project_tile, 0);
-                __syncthreads();
-            }
-            if constexpr (!S::post) {
+            } else {
                 if constexpr (S::pre && std::is_same_v<L, R>) {
                     if (arg.apply_norm) {
                         layernorm<C, Rows, C>(x, a, valid, arg.norm_weight, arg.norm_bias, arg.eps);
@@ -450,8 +433,7 @@ void fused_tile(Arguments arg, int tiles_per_image) {
                         copy_nhwc<Rows, C>(x, a, valid);
                     }
                 } else {
-                    layernorm<C, Rows, S::mega ? C + kSkew : C>(
-                        mid, a, valid, arg.norm_weight, arg.norm_bias, arg.eps);
+                    layernorm<C, Rows, C>(x, a, valid, arg.norm_weight, arg.norm_bias, arg.eps);
                 }
                 __syncthreads();
                 constexpr int k_expand = S::resident ? C : S::k_tile;
@@ -473,9 +455,8 @@ void fused_tile(Arguments arg, int tiles_per_image) {
                         hidden, w2, S::resident ? project_tile : weight_tile, scratch,
                         [&](int row, int c, float acc) {
                             if (row >= valid) return;
-                            constexpr int pitch = S::mega ? C + kSkew : C;
                             const float branch = acc + arg.project_bias[c];
-                            const R value = cast_low<R>(fmaf(arg.project_alpha[c], branch, fp32(mid[row * pitch + c])));
+                            const R value = cast_low<R>(fmaf(arg.project_alpha[c], branch, fp32(x[row * C + c])));
                             if constexpr (Nchw) {
                                 reinterpret_cast<R*>(a)[c * transpose_pitch<Rows, R> + row] = value;
                             } else {
@@ -516,16 +497,8 @@ template <class L, class R, int C, bool Nchw>
 cudaError_t launch_ffn(int v, int sm_count, const Arguments& arg, cudaStream_t stream) {
     if (v == Wmma) return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, Wmma>(sm_count, arg, stream);
     if constexpr (C == 64) {
-        switch (v) {
-        case Preload32: return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, Preload32>(sm_count, arg, stream);
-        case Persistent32: return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, Persistent32>(sm_count, arg, stream);
-        case Persistent64: return launch_tile<L, R, C, 64, Operation::Ffn, Nchw, Persistent64>(sm_count, arg, stream);
-        case Preload64: return launch_tile<L, R, C, 64, Operation::Ffn, Nchw, Preload64>(sm_count, arg, stream);
-        case WmmaPreload32: return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, WmmaPreload32>(sm_count, arg, stream);
-        }
-    } else {
-        if (v == Wide64) return launch_tile<L, R, C, 64, Operation::Ffn, Nchw, Wide64>(sm_count, arg, stream);
-        if (v == WideK64) return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, WideK64>(sm_count, arg, stream);
+        if (v == Preload32) return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, Preload32>(sm_count, arg, stream);
+        if (v == Persistent32) return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, Persistent32>(sm_count, arg, stream);
     }
     return launch_tile<L, R, C, 32, Operation::Ffn, Nchw, Mma>(sm_count, arg, stream);
 }
@@ -565,12 +538,6 @@ cudaError_t dispatch_op(Operation op, bool nchw, int v, int sm_count, int cc,
         }
         return nchw ? launch_ffn<L, R, C, true>(v, sm_count, arg, stream) :
                       launch_ffn<L, R, C, false>(v, sm_count, arg, stream);
-    case Operation::PostFfn:
-        if constexpr (C == 64) {
-            return nchw ? launch_tile<L, R, C, 32, Operation::PostFfn, true, Preload32>(sm_count, arg, stream) :
-                          launch_tile<L, R, C, 32, Operation::PostFfn, false, Preload32>(sm_count, arg, stream);
-        }
-        return cudaErrorInvalidValue;
     }
     return cudaErrorInvalidValue;
 }

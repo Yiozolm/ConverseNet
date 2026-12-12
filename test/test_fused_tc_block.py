@@ -1,4 +1,4 @@
-"""Unit tests for fused Tensor Core inference ops (Pre, Post, FlashFFN, PostFfn)."""
+"""Unit tests for fused Tensor Core inference ops (Pre, Post, FlashFFN)."""
 import os
 import unittest
 from unittest.mock import patch
@@ -148,14 +148,6 @@ class FusedTCBlockCUDA(CUDATestCase):
                                     w2_2.to(low_dt), b2_2, alpha2, 1e-5, low_dt, out_buf, B, H, W, -1)
                                 self.assertEqual(ffn_nchw.data_ptr(), out_buf.data_ptr())
                                 self.assertLess(_rel_l2(ffn_nchw, ffn_nchw_ref), tol * 1.5)
-
-                                if C == 64:
-                                    mega_buf = torch.empty((B, C, H, W), device="cuda", dtype=res_dt)
-                                    mega_out = ops._fused_post_ffn_tc_fwd(
-                                        y_nchw_32.to(low_dt), x_in, w1_2.to(low_dt), b1_2, alpha1,
-                                        ln2_w, ln2_b, w2_1.to(low_dt), b2_1, w2_2.to(low_dt), b2_2,
-                                        alpha2, 1e-5, low_dt, mega_buf, B, H, W, -1)
-                                    self.assertLess(_rel_l2(mega_out, ffn_nchw_ref), tol * 1.5)
 
     def test_converse_block_and_usrnet_cuda_graph_parity(self):
         from models.converse_usrnet import ConverseUSRNet

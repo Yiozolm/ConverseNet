@@ -360,14 +360,14 @@ class MixedPrecisionH4CUDA(CUDATestCase):
         with patch.dict(os.environ, {"CONVERSE2D_AMP_MODE": "io"}):
             for C in (64, 128):
                 g = torch.Generator(device="cuda").manual_seed(7400 + C)
-                x32 = torch.randn((4, C, 32, 32), generator=g, device="cuda")
+                x32 = torch.randn((4 * 32 * 32, C), generator=g, device="cuda")
                 w = torch.randn(C, generator=g, device="cuda")
                 b = torch.randn(C, generator=g, device="cuda")
                 dy32 = torch.randn((4 * 32 * 32, C), generator=g, device="cuda")
                 rg32 = torch.randn_like(x32)
 
-                y_ref, m_ref, d_ref = ops._channel_layernorm_nhwc_forward_stats(x32, w, b, 1e-5)
-                dx_ref, dw_ref, _ = ops._channel_layernorm_nhwc_backward(
+                y_ref, m_ref, d_ref = ops._channel_layernorm_pure_nhwc_forward_stats(x32, w, b, 1e-5)
+                dx_ref, dw_ref, _ = ops._channel_layernorm_pure_nhwc_backward(
                     dy32, x32, m_ref, d_ref, w, rg32, True, True, True)
 
                 combos = [
@@ -381,8 +381,8 @@ class MixedPrecisionH4CUDA(CUDATestCase):
                     ])
                 for in_dt, out_dt, tol in combos:
                     xin = x32.to(in_dt)
-                    yl, ml, dl = ops._channel_layernorm_nhwc_forward_stats(xin, w, b, 1e-5, out_dt)
-                    dxl, dwl, dbl = ops._channel_layernorm_nhwc_backward(
+                    yl, ml, dl = ops._channel_layernorm_pure_nhwc_forward_stats(xin, w, b, 1e-5, out_dt)
+                    dxl, dwl, dbl = ops._channel_layernorm_pure_nhwc_backward(
                         dy32.to(out_dt), xin, ml, dl, w, rg32.to(in_dt), True, True, True)
                     self.assertEqual(yl.dtype, out_dt)
                     self.assertEqual(dxl.dtype, in_dt)
