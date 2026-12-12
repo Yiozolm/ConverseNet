@@ -24,6 +24,12 @@ class CUDAGraphSignatureCPU(unittest.TestCase):
     def signature(self):
         return self.runner._model_signature(self.device)[0]
 
+    def test_zero_warmup_is_rejected(self):
+        from models.cuda_graph import USRNetCUDAGraph
+
+        with self.assertRaisesRegex(ValueError, 'warmup must be a positive integer'):
+            USRNetCUDAGraph(self.model, warmup=0)
+
     def test_shared_parameters_and_buffers_keep_module_collection_order(self):
         self.model.register_parameter('_shared_parameter', self.model.conv1.weight)
         self.model.register_parameter('_empty_parameter', None)

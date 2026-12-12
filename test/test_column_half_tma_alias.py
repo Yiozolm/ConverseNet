@@ -1,5 +1,10 @@
 """Scaled half-spectrum inference through the unpadded and alias column passes."""
+import json
 import os
+from pathlib import Path
+import subprocess
+import sys
+from textwrap import dedent
 from unittest.mock import patch
 
 import torch
@@ -350,6 +355,60 @@ class ColumnHalfCUDA(CUDATestCase):
                         self.assertTrue(torch.equal(graph, eager))
                         self.assertLess(error_metrics(graph, fp32)["rel_l2"], 5e-3)
                 runner.clear()
+
+    def test_fresh_process_cold_start_usrnet_cuda_graph(self):
+        repo = Path(__file__).resolve().parents[1]
+        child = dedent("""\
+            import json
+            from pathlib import Path
+            import sys
+
+            repo = Path.cwd()
+            sys.path[:0] = [str(repo), str(repo / "test")]
+
+            import torch
+            from models.converse_usrnet import ConverseUSRNet
+            from models.cuda_graph import USRNetCUDAGraph
+            from test_column_half_tma_alias import profile_call
+            from support import CUDATestCase
+
+            CUDATestCase.setUpClass()
+            torch.manual_seed(841)
+            model = ConverseUSRNet(num_iterations=1, num_blocks=1, backend="cuda").cuda().eval()
+            runner = USRNetCUDAGraph(model, warmup=1)
+            gen = torch.Generator(device="cuda").manual_seed(840)
+            x = torch.rand((1, 3, 256, 256), device="cuda", generator=gen)
+            kernel = torch.randn((1, 1, 49), device="cuda", generator=gen).softmax(-1)
+            kernel = kernel.view(1, 1, 7, 7)
+            checks = CUDATestCase()
+            try:
+                with torch.inference_mode():
+                    # The runner is the first caller of the full model in this process.
+                    graph = runner(x, kernel, 2)
+                    checks.assertEqual((runner.captures, runner.cached_graphs), (1, 1))
+                    changed = x.mul(0.75)
+                    replay, names = profile_call(lambda: runner(changed, kernel, 2), warm=False)
+                    checks.assertEqual((runner.captures, runner.cached_graphs), (1, 1))
+                    checks.assert_bytes_equal(graph, model(x, kernel, 2), "cold graph")
+                    checks.assert_bytes_equal(replay, model(changed, kernel, 2), "graph replay")
+            finally:
+                runner.clear()
+            print(json.dumps(sorted(names)))
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", child], cwd=repo, env={
+                **os.environ,
+                "CONVERSE2D_SKIP_BUILD": "1",
+                "CONVERSE2D_AMP_MODE": "full",
+                "CONVERSE2D_SCALED_SPECTRUM": "1",
+            }, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        names = json.loads(result.stdout.splitlines()[-1])
+        if self.half_fits(256, 256, 2, True) and self.auto_column_half(2, True, 256, 64):
+            self.assert_kernels(names, 2, nearest=True)
+        else:
+            self.assert_column_float(names, 2)
 
     @torch.no_grad()
     def test_cold_graph_min_lambda_prewarm(self):

@@ -41,7 +41,7 @@ class USRNetCUDAGraph:
 
     Use an eval-mode ConverseUSRNet with FP32 CUDA inputs inside no_grad
     or inference_mode. Each call copies inputs and returns an independent output.
-    A miss captures synchronously, with optional warmup forwards before capture.
+    A miss warms up and captures synchronously; only hits have replay latency.
     Parameter versions, addresses, module configuration and backend flags are
     checked on every call. Normal load_state_dict/optimizer edits invalidate the
     cache automatically. After edits through .data or custom Python behavior,
@@ -57,8 +57,8 @@ class USRNetCUDAGraph:
             raise TypeError("model must be a ConverseUSRNet")
         if type(max_graphs) is not int or max_graphs < 1:
             raise ValueError("max_graphs must be a positive integer")
-        if type(warmup) is not int or warmup < 0:
-            raise ValueError("warmup must be a non-negative integer")
+        if type(warmup) is not int or warmup < 1:
+            raise ValueError("warmup must be a positive integer")
         self.model = model
         self.max_graphs = max_graphs
         self.warmup = warmup
