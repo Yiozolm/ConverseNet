@@ -87,19 +87,7 @@ struct ZSplitTrainMixed : FusedBase {
 
 template <class P>
 __device__ __forceinline__ float2 sym_twid_mixed(const float2 *stwid, unsigned t, unsigned i) {
-    constexpr unsigned period = P::EPT_C / P::TURNS;
-    const float2 tw = stwid[t + (i % period) * P::TX];
-    if constexpr (P::TURNS == 4u) {
-        switch (i / period) {
-        case 1u: return make_float2(tw.y, -tw.x);
-        case 2u: return make_float2(-tw.x, -tw.y);
-        case 3u: return make_float2(-tw.y, tw.x);
-        }
-    } else if constexpr (P::TURNS == 2u) {
-        if (i >= period)
-            return make_float2(-tw.x, -tw.y);
-    }
-    return tw;
+    return dx::sym_twid<P::EPT_C, P::TURNS, P::TX>(stwid, t, i);
 }
 
 template <class P, typename IoT, bool BATCH_KERNELS, int KH>
@@ -496,25 +484,7 @@ __device__ __forceinline__ void
                                 fmaf(g.x, q.y, -g.y * q.x) -
                                     fmaf(y_uv.x, r.y, -y_uv.y * r.x));
                             if constexpr (smem_gt) {
-                                float2 *dst = s_gt + (j * TX + t) * KH;
-                                dst[0].x += gkr;
-                                dst[0].y += gki;
-                                dst[1].x = fmaf(t1.x, gkr, dst[1].x);
-                                dst[1].y = fmaf(t1.x, gki, dst[1].y);
-                                dst[2].x = fmaf(t1.y, gkr, dst[2].x);
-                                dst[2].y = fmaf(t1.y, gki, dst[2].y);
-                                const float c2 = fmaf(2.0f * t1.x, t1.x, -1.0f);
-                                const float s2 = 2.0f * t1.x * t1.y;
-                                dst[3].x = fmaf(c2, gkr, dst[3].x);
-                                dst[3].y = fmaf(c2, gki, dst[3].y);
-                                dst[4].x = fmaf(s2, gkr, dst[4].x);
-                                dst[4].y = fmaf(s2, gki, dst[4].y);
-                                const float c3 = fmaf(2.0f * t1.x, c2, -t1.x);
-                                const float s3 = fmaf(2.0f * t1.x, s2, -t1.y);
-                                dst[5].x = fmaf(c3, gkr, dst[5].x);
-                                dst[5].y = fmaf(c3, gki, dst[5].y);
-                                dst[6].x = fmaf(s3, gkr, dst[6].x);
-                                dst[6].y = fmaf(s3, gki, dst[6].y);
+                                accumulate_tap_gradient_ptr<KH>(s_gt + (j * TX + t) * KH, t1, gkr, gki);
                             } else {
                                 accumulate_tap_gradient<KH>(gt_acc, t1, gkr, gki);
                             }

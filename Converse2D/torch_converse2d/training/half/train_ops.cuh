@@ -84,8 +84,8 @@ __device__ __forceinline__ float fold_padded_grad(
 
 // --- Separable Chebyshev tap gradient accumulation (formerly tap_gradient.cuh) ---
 template <int KH>
-__device__ __forceinline__ void accumulate_tap_gradient(float2 (&gt)[KH],
-                                                       float2 t, float gr, float gi) {
+__device__ __forceinline__ void accumulate_tap_gradient_ptr(float2 *gt,
+                                                           float2 t, float gr, float gi) {
     gt[0].x += gr;
     gt[0].y += gi;
     gt[1].x = fmaf(t.x, gr, gt[1].x);
@@ -106,6 +106,12 @@ __device__ __forceinline__ void accumulate_tap_gradient(float2 (&gt)[KH],
             gt[6].y = fmaf(s3, gi, gt[6].y);
         }
     }
+}
+
+template <int KH>
+__device__ __forceinline__ void accumulate_tap_gradient(float2 (&gt)[KH],
+                                                       float2 t, float gr, float gi) {
+    accumulate_tap_gradient_ptr<KH>(static_cast<float2 *>(gt), t, gr, gi);
 }
 
 } // namespace converse2d::half_training

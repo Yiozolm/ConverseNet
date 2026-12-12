@@ -196,19 +196,7 @@ struct Tables {
     }
 
     __device__ __forceinline__ float2 twiddle(unsigned tx, unsigned i) const {
-        constexpr unsigned period = P::EPT / P::turns;
-        const float2 t = twid[tx + (i % period) * P::TX];
-        if constexpr (P::turns == 4) {
-            switch (i / period) {
-            case 1: return make_float2(t.y, -t.x);
-            case 2: return make_float2(-t.x, -t.y);
-            case 3: return make_float2(-t.y, t.x);
-            }
-        } else if constexpr (P::turns == 2) {
-            if (i >= period)
-                return make_float2(-t.x, -t.y);
-        }
-        return t;
+        return dx::sym_twid<P::EPT, P::turns, P::TX>(twid, tx, i);
     }
 
     __device__ __forceinline__ float2 filter(unsigned f_lane, float2 tw) const {

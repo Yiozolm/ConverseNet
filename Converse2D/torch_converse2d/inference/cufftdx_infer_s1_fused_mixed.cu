@@ -300,6 +300,7 @@ __global__ void __launch_bounds__(P::threads, 1)
     fused_gen_mixed_impl<P, IoT, BATCH_KERNELS, KH>(x, out, channels, tp);
 }
 
+using Z36 = FusedZSplitMixed<dx::FusedPairs<36, 36, 6, 6, 19, ARCH>, 21>;
 using Z32x40 = FusedZSplitMixed<dx::FusedPairs<32, 40, 8, 10, 21, ARCH>, 23>;
 using Z64 = FusedZSplitMixed<dx::FusedPairs<64, 64, 8, 8, 33, ARCH>, 35>;
 using Z64x96 = FusedZSplitMixed<dx::FusedPairs<64, 96, 8, 12, 49, ARCH>, 51>;
@@ -315,6 +316,7 @@ using Z128 = FusedZSplitMixed<dx::FusedPairs<128, 128, 16, 16, 65, ARCH>, 67>;
 
 template <class Result, class Visitor>
 Result visit_zsplit_all(int64_t H, int64_t W, Result fallback, Visitor visit) {
+    if (H == 36 && W == 36) return visit(Z36{});
     if (H == 32 && W == 40) return visit(Z32x40{});
     if (H == 64 && W == 64) return visit(Z64{});
     if (H == 64 && W == 96) return visit(Z64x96{});

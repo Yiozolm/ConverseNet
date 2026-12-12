@@ -14,21 +14,6 @@ float prewarm_min_lambda(const at::Tensor &bias, double eps);
 namespace converse2d::cache {
 using at::Tensor;
 
-struct CacheEntry {
-    // Holding the source prevents TensorImpl address reuse by a new weight.
-    Tensor source, fb, invw;
-    const void *data;
-    uint32_t version;
-    int64_t h, w, scale, stream;
-    bool real_fft, inference;
-    size_t bytes;
-    // Value snapshots: source aliases the caller's TensorImpl, so reading its
-    // current metadata cannot detect a layout replacement through .data.
-    std::vector<int64_t> sizes, strides;
-    int64_t storage_offset;
-    bool negative, conjugate;
-};
-
 // Value snapshot of a cached source tensor: identity alone cannot detect
 // in-place updates, .data replacement or lazy neg/conj flips.
 struct Snapshot {
@@ -49,6 +34,15 @@ struct Snapshot {
                storage_offset == t.storage_offset() &&
                negative == t.is_neg() && conjugate == t.is_conj();
     }
+};
+
+struct CacheEntry {
+    // Holding the source prevents TensorImpl address reuse by a new weight.
+    Tensor source, fb, invw;
+    Snapshot source_state;
+    int64_t h, w, scale, stream;
+    bool real_fft, inference;
+    size_t bytes;
 };
 
 // Trainable leaves retain a version counter even during inference mode.

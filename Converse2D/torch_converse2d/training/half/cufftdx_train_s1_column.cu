@@ -183,19 +183,7 @@ __device__ __forceinline__ void load_tables(const ColumnArgs &a, float2 *stab,
 
 template <class P>
 __device__ __forceinline__ float2 twiddle(const float2 *stwid, unsigned tx, unsigned i) {
-    constexpr unsigned period = P::EPT / P::turns;
-    const float2 t = stwid[tx + (i % period) * P::TX];
-    if constexpr (P::turns == 4) {
-        switch (i / period) {
-        case 1: return make_float2(t.y, -t.x);
-        case 2: return make_float2(-t.x, -t.y);
-        case 3: return make_float2(-t.y, t.x);
-        }
-    } else if constexpr (P::turns == 2) {
-        if (i >= period)
-            return make_float2(-t.x, -t.y);
-    }
-    return t;
+    return dx::sym_twid<P::EPT, P::turns, P::TX>(stwid, tx, i);
 }
 
 template <class P, int KH>
@@ -244,13 +232,13 @@ col_s1_train_fwd_kernel(ColumnArgs a) {
     store_column<P>(reg, zp, tile, tid, tx, f_lane, v0, valid_f, a.pitch, a.inv_w);
 }
 
-template <class P, int KH>
+template <class P, int KH, unsigned F = P::F>
 __device__ __forceinline__ void reduce_gradients(
     const ColumnArgs &a, unsigned char *work, const float2 (&gt_acc)[KH],
     float gd_hi, float gd_lo, unsigned tid, unsigned v0, unsigned valid_f,
     int64_t plane, int64_t channel) {
     auto *s_gt = reinterpret_cast<float2 *>(work);
-    auto *s_gd_warp = reinterpret_cast<float2 *>(work + dx::round16(P::F * P::TX * 7u * 8u));
+    auto *s_gd_warp = reinterpret_cast<float2 *>(work + dx::round16(F * P::TX * 7u * 8u));
     __syncthreads();
     if (a.grad_tab) {
 #pragma unroll
@@ -385,23 +373,6 @@ col_s1_train_bwd_kernel(ColumnArgs a) {
 // Uses residual-form IEEE-754 Full-G and Full-VJP so writeback is a pure
 // async TMA 3D S2G overwrite (zero 2nd global read of zp/up).
 // ---------------------------------------------------------------------------
-template <class P>
-__device__ __forceinline__ float2 tma_sym_twid(const float2 *stwid, unsigned tx, unsigned i) {
-    constexpr unsigned period = P::EPT_ / P::turns;
-    const float2 tw = stwid[tx + (i % period) * P::TX];
-    if constexpr (P::turns == 4u) {
-        switch (i / period) {
-        case 1u: return make_float2(tw.y, -tw.x);
-        case 2u: return make_float2(-tw.x, -tw.y);
-        case 3u: return make_float2(-tw.y, tw.x);
-        }
-    } else if constexpr (P::turns == 2u) {
-        if (i >= period)
-            return make_float2(-tw.x, -tw.y);
-    }
-    return tw;
-}
-
 template <class P, int KH, bool USE_PDL>
 #ifdef __CUDA_ARCH__
 __global__ void __launch_bounds__(P::threads, P::min_blocks_t(__CUDA_ARCH__, P::fwd_smem, 64u))
@@ -470,7 +441,7 @@ __global__ void __launch_bounds__(P::threads, 1)
         const float lam = __ldg(a.lam + channel);
 #pragma unroll
         for (unsigned i = 0; i < EPT; ++i) {
-            const float2 fb = dx::eval_taps<KH>(ctab, tma_sym_twid<P>(stwid, tx, i));
+            const float2 fb = dx::eval_taps<KH>(ctab, dx::sym_twid<P::EPT_, P::turns, P::TX>(stwid, tx, i));
             const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
             const float inv_d = __fdiv_rn(1.0f, power + lam);
             const float gr = fmaf(fb.x - power, inv_d, 1.0f) * a.inv_hw;
@@ -596,7 +567,7 @@ __global__ void __launch_bounds__(P::threads, 1)
 #pragma unroll
             for (unsigned i = 0; i < EPT; ++i) {
                 const unsigned u_row = tx + i * P::TX;
-                const float2 tw = tma_sym_twid<P>(stwid, tx, i);
+                const float2 tw = dx::sym_twid<P::EPT_, P::turns, P::TX>(stwid, tx, i);
                 const float2 kv = dx::eval_taps<KH>(ctab, tw);
                 const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                 const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};
@@ -625,38 +596,8 @@ __global__ void __launch_bounds__(P::threads, 1)
                 }
             }
         }
-        if (has_y) {
-            auto *s_gt = reinterpret_cast<float2 *>(smem);
-            auto *s_gd_warp = reinterpret_cast<float2 *>(smem + dx::round16(F * P::TX * 7u * 8u));
-            __syncthreads();
-            if (a.grad_tab) {
-#pragma unroll
-                for (int m = 0; m < KH; ++m)
-                    s_gt[tid * KH + m] = gt_acc[m];
-            }
-            if (a.grad_lam)
-                converse2d::warp_reduce_two_sum_f32<P::threads>(gd_hi, gd_lo, s_gd_warp, tid);
-            __syncthreads();
-            if (a.grad_tab) {
-                for (unsigned e = tid; e < valid_f * static_cast<unsigned>(KH); e += P::threads) {
-                    const unsigned f = e / KH, m = e - f * KH;
-                    float2 sum{0.f, 0.f};
-#pragma unroll 1
-                    for (unsigned tx_i = 0; tx_i < P::TX; ++tx_i) {
-                        const float2 tval = s_gt[(f * P::TX + tx_i) * KH + m];
-                        sum.x += tval.x;
-                        sum.y += tval.y;
-                    }
-                    a.grad_tab[(plane * a.half + v0 + f) * KH + m] = sum;
-                }
-            }
-            if (a.grad_lam) {
-                converse2d::warp0_finalize_two_sum_f32<P::threads>(
-                    s_gd_warp, tid,
-                    &a.grad_lam[((plane / a.channels) * gridDim.x + blockIdx.x) * a.channels + channel]);
-            }
-            __syncthreads();
-        }
+        if (has_y)
+            reduce_gradients<P, KH, F>(a, smem, gt_acc, gd_hi, gd_lo, tid, v0, valid_f, plane, channel);
     }
     if (!a.need_x)
         return;

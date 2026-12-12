@@ -83,41 +83,12 @@ struct AliasColArgs {
 };
 
 template <class P, int KH, bool NEAREST>
-__device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned char *smem) {
-    using ColF = typename P::ColF;
-    using ColI = typename P::ColI;
-    using C = typename P::complex_type;
-    constexpr unsigned HS = P::height;
-    constexpr unsigned S = P::S;
-    constexpr unsigned G = P::G_;
-    constexpr unsigned F = P::F;
-    constexpr unsigned H = P::H_LR;
-    constexpr unsigned PADF = P::PADF;
-    constexpr unsigned EPT = ColF::elements_per_thread;
-    constexpr unsigned K_SUB = P::K_SUB;
-    constexpr unsigned PADG = P::PADG;
-
-    C *tile = reinterpret_cast<C *>(smem);
-    float2 *stab = reinterpret_cast<float2 *>(smem + P::main_bytes);
-    float2 *stwid = reinterpret_cast<float2 *>(smem + P::main_bytes + P::tap_bytes);
-    [[maybe_unused]] float2 *suz = reinterpret_cast<float2 *>(smem + P::smem_bytes);
-    Part3 *part_smem = reinterpret_cast<Part3 *>(smem);
-    float2 *fy_smem = reinterpret_cast<float2 *>(smem + P::part_bytes);
-
-    const unsigned plane = blockIdx.y;
-    const unsigned gplane = a.batch_kernels
-                                ? (plane + a.plane_offset)
-                                : (plane + a.plane_offset) % a.channels;
-    const unsigned c = (plane + a.plane_offset) % a.channels;
-    const unsigned w0 = blockIdx.x * G;
-    const unsigned Ws = a.W * S;
-    const unsigned Ws_half = Ws / 2;
-    const unsigned tid = column_tid<ColF>();
-    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
-
-    C *zp = reinterpret_cast<C *>(a.z) + static_cast<size_t>(plane) * HS * a.pitch;
-    const float2 *fyp = a.fy + static_cast<size_t>(plane) * H * a.lr_half;
-
+__device__ __forceinline__ void alias_load_taps_smem(
+    const AliasColArgs &a, float2 *stab, float2 *suz, unsigned tid,
+    unsigned gplane, unsigned w0) {
+    constexpr unsigned F = P::F, G = P::G_;
+    const unsigned Ws = a.W * P::S;
+    const unsigned Ws_half = Ws / 2u;
     if (tid < F) {
         const unsigned b = tid / G, g = tid - b * G;
         const unsigned w = w0 + g;
@@ -145,6 +116,148 @@ __device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned
             }
         }
     }
+}
+
+template <class P, int KH, bool NEAREST>
+__device__ __forceinline__ void alias_spectral_solve(
+    typename P::complex_type (&reg)[P::storage], const float2 *stab, const float2 *stwid,
+    const float2 *suz, const float2 *fy_smem, Part3 *part_smem,
+    const AliasColArgs &a, unsigned tx, unsigned f_lane, unsigned g_lane,
+    unsigned c, bool active) {
+    using C = typename P::complex_type;
+    constexpr unsigned HS = P::height, S = P::S, G = P::G_, F = P::F;
+    constexpr unsigned EPT = P::ColF::elements_per_thread;
+    constexpr unsigned K_SUB = P::K_SUB, PADG = P::PADG;
+    float2 fb_reg[EPT];
+    float2 fy_reg[NEAREST ? K_SUB : 1];
+    if (active) {
+        float2 tw_reg[EPT];
+        if constexpr (EPT % 4u == 0u && HS % 4u == 0u) {
+            constexpr unsigned Q = EPT / 4u;
+#pragma unroll
+            for (unsigned i = 0; i < Q; ++i) {
+                const float2 t0 = stwid[tx + i * P::TX];
+                tw_reg[i] = t0;
+                tw_reg[i + Q] = make_float2(t0.y, -t0.x);
+                tw_reg[i + 2u * Q] = make_float2(-t0.x, -t0.y);
+                tw_reg[i + 3u * Q] = make_float2(-t0.y, t0.x);
+            }
+        } else if constexpr (EPT % 2u == 0u && HS % 2u == 0u) {
+            constexpr unsigned Q = EPT / 2u;
+#pragma unroll
+            for (unsigned i = 0; i < Q; ++i) {
+                const float2 t0 = stwid[tx + i * P::TX];
+                tw_reg[i] = t0;
+                tw_reg[i + Q] = make_float2(-t0.x, -t0.y);
+            }
+        } else {
+#pragma unroll
+            for (unsigned i = 0; i < EPT; ++i)
+                tw_reg[i] = stwid[tx + i * P::TX];
+        }
+        float2 ctab_local[KH];
+#pragma unroll
+        for (int k = 0; k < KH; ++k)
+            ctab_local[k] = stab[f_lane * KH + k];
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i)
+            fb_reg[i] = eval_taps<KH>(ctab_local, tw_reg[i]);
+#pragma unroll
+        for (unsigned m = 0; m < K_SUB; ++m) {
+            float sr = 0.f, si = 0.f, pw = 0.f;
+            if constexpr (NEAREST) {
+                const unsigned h = tx + m * P::TX;
+                fy_reg[m] = fy_smem[h * PADG + g_lane];
+            }
+#pragma unroll
+            for (unsigned di = 0; di < S; ++di) {
+                const unsigned idx = m + di * K_SUB;
+                if constexpr (NEAREST) {
+                    const auto u = taps_detail::nearest_repeat_factor<S>(tw_reg[idx]);
+                    const auto p = cmul(fy_reg[m], cmul(u, suz[f_lane]));
+                    reg[idx] = C{p.x, p.y};
+                }
+                const C x0 = reg[idx];
+                const float2 fb = fb_reg[idx];
+                sr = fmaf(fb.x, x0.x, fmaf(-fb.y, x0.y, sr));
+                si = fmaf(fb.x, x0.y, fmaf(fb.y, x0.x, si));
+                pw = fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, pw));
+            }
+            part_smem[(m * F + f_lane) * P::TX + tx] = Part3{sr, si, pw};
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        const float lam = __ldg(a.lamv + c);
+        constexpr float s2 = static_cast<float>(S * S);
+#pragma unroll
+        for (unsigned m = 0; m < K_SUB; ++m) {
+            const unsigned h = tx + m * P::TX;
+            float total_sr = 0.f, total_si = 0.f, total_pw = 0.f;
+#pragma unroll
+            for (unsigned dj = 0; dj < S; ++dj) {
+                const Part3 p = part_smem[(m * F + (dj * G + g_lane)) * P::TX + tx];
+                total_sr += p.sr;
+                total_si += p.si;
+                total_pw += p.pw;
+            }
+            const float2 fy = NEAREST ? fy_reg[m] : fy_smem[h * PADG + g_lane];
+            const float den = total_pw / s2 + lam;
+            const float qr = (fy.x - total_sr / s2) / den;
+            const float qi = (fy.y - total_si / s2) / den;
+#pragma unroll
+            for (unsigned di = 0; di < S; ++di) {
+                const unsigned idx = m + di * K_SUB;
+                const C x0 = reg[idx];
+                const float2 fb = fb_reg[idx];
+                const float vr = NEAREST ? fmaf(fb.x, qr, fmaf(fb.y, qi, x0.x))
+                                         : x0.x + fmaf(fb.x, qr, fb.y * qi);
+                const float vi = NEAREST ? fmaf(fb.x, qi, fmaf(-fb.y, qr, x0.y))
+                                         : x0.y + fmaf(fb.x, qi, -fb.y * qr);
+                reg[idx] = C{vr * a.inv_hw, vi * a.inv_hw};
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <class P, int KH, bool NEAREST>
+__device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned char *smem) {
+    using ColF = typename P::ColF;
+    using ColI = typename P::ColI;
+    using C = typename P::complex_type;
+    constexpr unsigned HS = P::height;
+    constexpr unsigned S = P::S;
+    constexpr unsigned G = P::G_;
+    constexpr unsigned F = P::F;
+    constexpr unsigned H = P::H_LR;
+    constexpr unsigned PADF = P::PADF;
+    constexpr unsigned EPT = ColF::elements_per_thread;
+    constexpr unsigned PADG = P::PADG;
+
+    C *tile = reinterpret_cast<C *>(smem);
+    float2 *stab = reinterpret_cast<float2 *>(smem + P::main_bytes);
+    float2 *stwid = reinterpret_cast<float2 *>(smem + P::main_bytes + P::tap_bytes);
+    [[maybe_unused]] float2 *suz = reinterpret_cast<float2 *>(smem + P::smem_bytes);
+    Part3 *part_smem = reinterpret_cast<Part3 *>(smem);
+    float2 *fy_smem = reinterpret_cast<float2 *>(smem + P::part_bytes);
+
+    const unsigned plane = blockIdx.y;
+    const unsigned gplane = a.batch_kernels
+                                ? (plane + a.plane_offset)
+                                : (plane + a.plane_offset) % a.channels;
+    const unsigned c = (plane + a.plane_offset) % a.channels;
+    const unsigned w0 = blockIdx.x * G;
+    const unsigned Ws = a.W * S;
+    const unsigned Ws_half = Ws / 2;
+    const unsigned tid = column_tid<ColF>();
+    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
+
+    C *zp = reinterpret_cast<C *>(a.z) + static_cast<size_t>(plane) * HS * a.pitch;
+    const float2 *fyp = a.fy + static_cast<size_t>(plane) * H * a.lr_half;
+
+    alias_load_taps_smem<P, KH, NEAREST>(a, stab, suz, tid, gplane, w0);
 
     for (unsigned e = tid; e < P::TW_N; e += P::threads)
         stwid[e] = __ldg(&a.twid[e]);
@@ -191,100 +304,8 @@ __device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned
         load_fy();
     }
 
-    float2 fb_reg[EPT];
-    float2 fy_reg[NEAREST ? K_SUB : 1];
-    if (active) {
-        float2 tw_reg[EPT];
-        if constexpr (EPT % 4 == 0 && HS % 4 == 0) {
-            constexpr unsigned Q = EPT / 4;
-#pragma unroll
-            for (unsigned i = 0; i < Q; ++i) {
-                const float2 t0 = stwid[tx + i * P::TX];
-                tw_reg[i] = t0;
-                tw_reg[i + Q] = make_float2(t0.y, -t0.x);
-                tw_reg[i + 2 * Q] = make_float2(-t0.x, -t0.y);
-                tw_reg[i + 3 * Q] = make_float2(-t0.y, t0.x);
-            }
-        } else if constexpr (EPT % 2 == 0 && HS % 2 == 0) {
-            constexpr unsigned Q = EPT / 2;
-#pragma unroll
-            for (unsigned i = 0; i < Q; ++i) {
-                const float2 t0 = stwid[tx + i * P::TX];
-                tw_reg[i] = t0;
-                tw_reg[i + Q] = make_float2(-t0.x, -t0.y);
-            }
-        } else {
-#pragma unroll
-            for (unsigned i = 0; i < EPT; ++i)
-                tw_reg[i] = stwid[tx + i * P::TX];
-        }
-        float2 ctab_local[KH];
-#pragma unroll
-        for (int k = 0; k < KH; ++k)
-            ctab_local[k] = stab[f_lane * KH + k];
-#pragma unroll
-        for (unsigned i = 0; i < EPT; ++i)
-            fb_reg[i] = eval_taps<KH>(ctab_local, tw_reg[i]);
-#pragma unroll
-        for (unsigned m = 0; m < K_SUB; ++m) {
-            float sr = 0.f, si = 0.f, pw = 0.f;
-            if constexpr (NEAREST) {
-                const unsigned h = tx + m * P::TX;
-                fy_reg[m] = fy_smem[h * PADG + g_lane];
-            }
-#pragma unroll
-            for (unsigned di = 0; di < S; ++di) {
-                const unsigned idx = m + di * K_SUB;
-                if constexpr (NEAREST) {
-                    const auto u = taps_detail::nearest_repeat_factor<S>(tw_reg[idx]);
-                    const auto p = cmul(fy_reg[m], cmul(u, suz[f_lane]));
-                    reg[idx] = C{p.x, p.y};
-                }
-                const C x0 = reg[idx];
-                const float2 fb = fb_reg[idx];
-                sr = fmaf(fb.x, x0.x, fmaf(-fb.y, x0.y, sr));
-                si = fmaf(fb.x, x0.y, fmaf(fb.y, x0.x, si));
-                pw = fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, pw));
-            }
-            part_smem[(m * F + f_lane) * P::TX + tx] =
-                Part3{sr, si, pw};
-        }
-    }
-    __syncthreads();
-
-    if (active) {
-        const float lam = __ldg(a.lamv + c);
-        constexpr float s2 = static_cast<float>(S * S);
-#pragma unroll
-        for (unsigned m = 0; m < K_SUB; ++m) {
-            const unsigned h = tx + m * P::TX;
-            float total_sr = 0.f, total_si = 0.f, total_pw = 0.f;
-#pragma unroll
-            for (unsigned dj = 0; dj < S; ++dj) {
-                const Part3 p =
-                    part_smem[(m * F + (dj * G + g_lane)) * P::TX + tx];
-                total_sr += p.sr;
-                total_si += p.si;
-                total_pw += p.pw;
-            }
-            const float2 fy = NEAREST ? fy_reg[m] : fy_smem[h * PADG + g_lane];
-            const float den = total_pw / s2 + lam;
-            const float qr = (fy.x - total_sr / s2) / den;
-            const float qi = (fy.y - total_si / s2) / den;
-#pragma unroll
-            for (unsigned di = 0; di < S; ++di) {
-                const unsigned idx = m + di * K_SUB;
-                const C x0 = reg[idx];
-                const float2 fb = fb_reg[idx];
-                const float vr = NEAREST ? fmaf(fb.x, qr, fmaf(fb.y, qi, x0.x))
-                                         : x0.x + fmaf(fb.x, qr, fb.y * qi);
-                const float vi = NEAREST ? fmaf(fb.x, qi, fmaf(-fb.y, qr, x0.y))
-                                         : x0.y + fmaf(fb.x, qi, -fb.y * qr);
-                reg[idx] = C{vr * a.inv_hw, vi * a.inv_hw};
-            }
-        }
-    }
-    __syncthreads();
+    alias_spectral_solve<P, KH, NEAREST>(
+        reg, stab, stwid, suz, fy_smem, part_smem, a, tx, f_lane, g_lane, c, active);
 
     ColI().execute(reg, smem);
     __syncthreads();

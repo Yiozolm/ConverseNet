@@ -75,7 +75,8 @@ __host__ __device__ constexpr unsigned arch_optin_smem(unsigned sm_cc) {
         return 167936u; // 164 KiB
     if (sm_cc >= 900u && sm_cc < 1200u)
         return 232448u; // 227 KiB (Hopper / Blackwell DC)
-    return 101376u;     // 99 KiB (sm_86/89/120 consumer & L4/L40)
+    // Conservative 99 KiB fallback for sm_86/89/120 consumer & unknown future SMs.
+    return 101376u;
 }
 
 __host__ __device__ constexpr unsigned arch_max_threads_per_sm(unsigned sm_cc) {
@@ -103,6 +104,24 @@ __host__ __device__ constexpr unsigned column_min_blocks(unsigned sm_cc, unsigne
 template <class T>
 __device__ __forceinline__ T cmul(const T &a, const T &b) {
     return T{a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x};
+}
+
+// Reconstruct full-height column twiddle from quarter-/half-wave SMEM table.
+template <unsigned EPT, unsigned TURNS, unsigned TX>
+__device__ __forceinline__ float2 sym_twid(const float2 *stwid, unsigned tx, unsigned i) {
+    constexpr unsigned period = EPT / TURNS;
+    const float2 tw = stwid[tx + (i % period) * TX];
+    if constexpr (TURNS == 4u) {
+        switch (i / period) {
+        case 1u: return make_float2(tw.y, -tw.x);
+        case 2u: return make_float2(-tw.x, -tw.y);
+        case 3u: return make_float2(-tw.y, tw.x);
+        }
+    } else if constexpr (TURNS == 2u) {
+        if (i >= period)
+            return make_float2(-tw.x, -tw.y);
+    }
+    return tw;
 }
 
 // Factor heights whose cuFFTDx 25.6 layouts are missing or constrained.

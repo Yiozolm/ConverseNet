@@ -99,15 +99,38 @@ float cached_min_lambda(const Tensor &bias, double eps) {
     return fixed_parameter(bias) ? prewarm_min_lambda(bias, eps) : 0.f;
 }
 
-// Lookup/admit a cached G^T entry (for kernels whose kh is not in {3, 5, 7}).
-Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
-                         int64_t H, int64_t W, int64_t channels) {
+// Shared LRU lookup/admission for cached TransferEntry (either G^T or separable taps).
+template <class Builder>
+const TransferEntry *lookup_or_admit_transfer(
+    const Tensor &weight, const Tensor &bias, double eps, int64_t H, int64_t W,
+    bool is_taps, int64_t nearest_scale, size_t bytes, TransferEntry &ephemeral_out,
+    Builder &&build_entry) {
     const int64_t stream = c10::cuda::getCurrentCUDAStream(weight.get_device()).id();
     const bool inference = c10::InferenceMode::is_enabled();
-    const size_t bytes = static_cast<size_t>(weight.size(0) * channels * (W / 2 + 1) * H) *
-                             sizeof(c10::complex<float>) +
-                         weight.nbytes() + bias.nbytes();
     auto &entries = graph_cache_active ? graph_transfers : transfers;
+    auto matches_key = [&](const TransferEntry &e) {
+        const Tensor &dev_holder = is_taps ? e.tab : e.transfer;
+        return e.is_taps == is_taps && e.eps == eps && e.h == H && e.w == W &&
+               e.nearest_scale == nearest_scale && e.stream == stream &&
+               e.inference == inference && dev_holder.device() == weight.device();
+    };
+    auto evict_for_budget = [&](uint64_t now) {
+        if (bytes > TRANSFER_BYTES_LIMIT)
+            return false;
+        while (!transfers.empty() &&
+               (transfer_bytes + bytes > TRANSFER_BYTES_LIMIT ||
+                transfers.size() >= TRANSFER_ENTRIES_LIMIT)) {
+            const uint64_t age = now >= transfers.back().last_used
+                                     ? now - transfers.back().last_used
+                                     : 0;
+            if (age <= TRANSFER_IDLE_LOOKUPS)
+                return false;
+            transfer_bytes -= transfers.back().bytes;
+            transfers.pop_back();
+        }
+        return true;
+    };
+
     uint64_t now = 0;
     {
         std::lock_guard<std::mutex> lock(cache_mutex);
@@ -121,72 +144,63 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
                     it = entries.erase(it);
                     continue;
                 }
-                if (!it->is_taps && it->eps == eps && it->h == H && it->w == W &&
-                    it->stream == stream && it->inference == inference &&
-                    it->transfer.device() == weight.device()) {
+                if (matches_key(*it)) {
                     it->last_used = now;
-                    auto result = it->transfer;
                     entries.splice(entries.begin(), entries, it);
-                    return result;
+                    return &(*entries.begin());
                 }
             }
             ++it;
         }
-        if (!graph_cache_active) {
-            if (bytes > TRANSFER_BYTES_LIMIT)
-                return Tensor();
-            while (!transfers.empty() &&
-                   (transfer_bytes + bytes > TRANSFER_BYTES_LIMIT ||
-                    transfers.size() >= TRANSFER_ENTRIES_LIMIT)) {
-                if (now - transfers.back().last_used <= TRANSFER_IDLE_LOOKUPS)
-                    return Tensor();
-                transfer_bytes -= transfers.back().bytes;
-                transfers.pop_back();
-            }
-        }
+        if (!graph_cache_active && !evict_for_budget(now))
+            return nullptr;
     }
+
     const Snapshot weight_snap(weight), bias_snap(bias);
-    auto source = weight.resolve_conj().resolve_neg().contiguous();
-    auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
-    auto gt = at::empty({source.size(0), channels, W / 2 + 1, H},
-                        source.options().dtype(at::kComplexFloat));
-    launch_fixed_filter_transfer(source, lambda, gt, H, W);
+    ephemeral_out = build_entry(weight_snap, bias_snap, stream, inference, now);
     std::lock_guard<std::mutex> lock(cache_mutex);
     if (!weight_snap.matches(weight) || !bias_snap.matches(bias))
-        return gt;
+        return &ephemeral_out;
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (it->weight.is_same(weight) && it->bias.is_same(bias) &&
-            !it->is_taps && it->eps == eps && it->h == H && it->w == W &&
-            it->stream == stream && it->inference == inference &&
-            it->transfer.device() == weight.device() &&
-            it->weight_state.matches(weight) && it->bias_state.matches(bias)) {
+            matches_key(*it) && it->weight_state.matches(weight) &&
+            it->bias_state.matches(bias)) {
             it->last_used = now;
             entries.splice(entries.begin(), entries, it);
-            return it->transfer;
+            return &(*entries.begin());
         }
     }
     if (!graph_cache_active) {
         now = transfer_clock;
-        if (bytes > TRANSFER_BYTES_LIMIT)
-            return gt;
-        while (!transfers.empty() &&
-               (transfer_bytes + bytes > TRANSFER_BYTES_LIMIT ||
-                transfers.size() >= TRANSFER_ENTRIES_LIMIT)) {
-            const uint64_t age = now >= transfers.back().last_used
-                                     ? now - transfers.back().last_used
-                                     : 0;
-            if (age <= TRANSFER_IDLE_LOOKUPS)
-                return gt;
-            transfer_bytes -= transfers.back().bytes;
-            transfers.pop_back();
-        }
-    }
-    entries.push_front({weight, bias, gt, Tensor(), Tensor(), Tensor(), Tensor(),
-                        weight_snap, bias_snap, eps, H, W, stream, 1,
-                        inference, false, bytes, now});
-    if (!graph_cache_active)
+        if (!evict_for_budget(now))
+            return &ephemeral_out;
+        ephemeral_out.last_used = now;
         transfer_bytes += bytes;
-    return gt;
+    }
+    entries.push_front(std::move(ephemeral_out));
+    return &(*entries.begin());
+}
+
+// Lookup/admit a cached G^T entry (for kernels whose kh is not in {3, 5, 7}).
+Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
+                         int64_t H, int64_t W, int64_t channels) {
+    const size_t bytes = static_cast<size_t>(weight.size(0) * channels * (W / 2 + 1) * H) *
+                             sizeof(c10::complex<float>) +
+                         weight.nbytes() + bias.nbytes();
+    TransferEntry ephemeral{Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(),
+                            Snapshot(weight), Snapshot(bias), eps, H, W, 0, 1, false, false, bytes, 0};
+    const TransferEntry *hit = lookup_or_admit_transfer(
+        weight, bias, eps, H, W, /*is_taps=*/false, /*nearest_scale=*/1, bytes, ephemeral,
+        [&](const Snapshot &ws, const Snapshot &bs, int64_t stream, bool inference, uint64_t now) {
+            auto source = weight.resolve_conj().resolve_neg().contiguous();
+            auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
+            auto gt = at::empty({source.size(0), channels, W / 2 + 1, H},
+                                source.options().dtype(at::kComplexFloat));
+            launch_fixed_filter_transfer(source, lambda, gt, H, W);
+            return TransferEntry{weight, bias, gt, Tensor(), Tensor(), Tensor(), Tensor(),
+                                 ws, bs, eps, H, W, stream, 1, inference, false, bytes, now};
+        });
+    return hit ? hit->transfer : Tensor();
 }
 
 // Lookup/admit cached separable tap tables {tab, twid, lambda, uz} for odd kh in {3, 5, 7}.
@@ -202,8 +216,6 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
                              bool check_lambda, int64_t nearest_scale = 1) {
     const float min_lambda = check_lambda ? cached_min_lambda(bias, eps) : 0.f;
     const int64_t kh = weight.size(2), half = W / 2 + 1;
-    const int64_t stream = c10::cuda::getCurrentCUDAStream(weight.get_device()).id();
-    const bool inference = c10::InferenceMode::is_enabled();
     const size_t uz_bytes =
         nearest_scale > 1 ? static_cast<size_t>(half) * sizeof(c10::complex<float>) : 0;
     const size_t bytes =
@@ -211,91 +223,24 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
             sizeof(c10::complex<float>) +
         uz_bytes + static_cast<size_t>(channels) * sizeof(float) +
         weight.nbytes() + bias.nbytes();
-    auto &entries = graph_cache_active ? graph_transfers : transfers;
-    uint64_t now = 0;
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex);
-        if (!graph_cache_active)
-            now = ++transfer_clock;
-        for (auto it = entries.begin(); it != entries.end();) {
-            if (it->weight.is_same(weight) && it->bias.is_same(bias)) {
-                if (!it->weight_state.matches(weight) || !it->bias_state.matches(bias)) {
-                    if (!graph_cache_active)
-                        transfer_bytes -= it->bytes;
-                    it = entries.erase(it);
-                    continue;
-                }
-                if (it->is_taps && it->eps == eps && it->h == H && it->w == W &&
-                    it->nearest_scale == nearest_scale &&
-                    it->stream == stream && it->inference == inference &&
-                    it->tab.device() == weight.device()) {
-                    it->last_used = now;
-                    CachedTaps result{it->tab, it->twid, it->lambda, it->uz,
-                                      static_cast<int>(kh), min_lambda};
-                    entries.splice(entries.begin(), entries, it);
-                    return result;
-                }
-            }
-            ++it;
-        }
-        if (!graph_cache_active) {
-            if (bytes > TRANSFER_BYTES_LIMIT)
-                return {};
-            while (!transfers.empty() &&
-                   (transfer_bytes + bytes > TRANSFER_BYTES_LIMIT ||
-                    transfers.size() >= TRANSFER_ENTRIES_LIMIT)) {
-                if (now - transfers.back().last_used <= TRANSFER_IDLE_LOOKUPS)
-                    return {};
-                transfer_bytes -= transfers.back().bytes;
-                transfers.pop_back();
-            }
-        }
-    }
-    const Snapshot weight_snap(weight), bias_snap(bias);
-    auto source = weight.resolve_conj().resolve_neg().contiguous();
-    auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
-    const auto copt = source.options().dtype(at::kComplexFloat);
-    auto tab = at::empty({source.size(0), channels, half, kh}, copt);
-    auto twid = at::empty({H}, copt);
-    auto uz = nearest_scale > 1 ? at::empty({half}, copt) : Tensor();
-    launch_fixed_filter_tap_tables(source, tab, twid, uz, H, W, channels, nearest_scale);
-    std::lock_guard<std::mutex> lock(cache_mutex);
-    if (!weight_snap.matches(weight) || !bias_snap.matches(bias))
-        return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->weight.is_same(weight) && it->bias.is_same(bias) &&
-            it->is_taps && it->eps == eps && it->h == H && it->w == W &&
-            it->nearest_scale == nearest_scale &&
-            it->stream == stream && it->inference == inference &&
-            it->tab.device() == weight.device() &&
-            it->weight_state.matches(weight) && it->bias_state.matches(bias)) {
-            it->last_used = now;
-            entries.splice(entries.begin(), entries, it);
-            return {it->tab, it->twid, it->lambda, it->uz, static_cast<int>(kh), min_lambda};
-        }
-    }
-    if (!graph_cache_active) {
-        now = transfer_clock;
-        if (bytes > TRANSFER_BYTES_LIMIT)
-            return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
-        while (!transfers.empty() &&
-               (transfer_bytes + bytes > TRANSFER_BYTES_LIMIT ||
-                transfers.size() >= TRANSFER_ENTRIES_LIMIT)) {
-            const uint64_t age = now >= transfers.back().last_used
-                                     ? now - transfers.back().last_used
-                                     : 0;
-            if (age <= TRANSFER_IDLE_LOOKUPS)
-                return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
-            transfer_bytes -= transfers.back().bytes;
-            transfers.pop_back();
-        }
-    }
-    entries.push_front({weight, bias, Tensor(), tab, twid, lambda, uz,
-                        weight_snap, bias_snap, eps, H, W, stream, nearest_scale,
-                        inference, true, bytes, now});
-    if (!graph_cache_active)
-        transfer_bytes += bytes;
-    return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
+    TransferEntry ephemeral{Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(),
+                            Snapshot(weight), Snapshot(bias), eps, H, W, 0, nearest_scale, false, true, bytes, 0};
+    const TransferEntry *hit = lookup_or_admit_transfer(
+        weight, bias, eps, H, W, /*is_taps=*/true, nearest_scale, bytes, ephemeral,
+        [&](const Snapshot &ws, const Snapshot &bs, int64_t stream, bool inference, uint64_t now) {
+            auto source = weight.resolve_conj().resolve_neg().contiguous();
+            auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
+            const auto copt = source.options().dtype(at::kComplexFloat);
+            auto tab = at::empty({source.size(0), channels, half, kh}, copt);
+            auto twid = at::empty({H}, copt);
+            auto uz = nearest_scale > 1 ? at::empty({half}, copt) : Tensor();
+            launch_fixed_filter_tap_tables(source, tab, twid, uz, H, W, channels, nearest_scale);
+            return TransferEntry{weight, bias, Tensor(), tab, twid, lambda, uz,
+                                 ws, bs, eps, H, W, stream, nearest_scale, inference, true, bytes, now};
+        });
+    if (!hit)
+        return {};
+    return {hit->tab, hit->twid, hit->lambda, hit->uz, static_cast<int>(kh), min_lambda};
 }
 
 bool aligned16(const void *pointer) {
