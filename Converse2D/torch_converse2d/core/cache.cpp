@@ -1,4 +1,10 @@
 #include "cache.h"
+#include <ATen/core/grad_mode.h>
+#include <optional>
+#ifdef CONVERSE2D_WITH_CUDA
+#include <c10/cuda/CUDAGraphsC10Utils.h>
+#include <c10/cuda/CUDAGuard.h>
+#endif
 
 namespace converse2d::cache {
 std::list<CacheEntry> cache;
@@ -16,10 +22,74 @@ thread_local std::list<TransferEntry> graph_transfers;
 } // namespace converse2d::cache
 using at::Tensor;
 using namespace converse2d::cache;
+
+namespace {
+struct MinLambdaEntry {
+    Tensor bias;
+    Snapshot state;
+    double eps;
+    float value;
+};
+
+std::list<MinLambdaEntry> min_lambdas;
+thread_local std::list<MinLambdaEntry> graph_min_lambdas;
+
+auto find_min_lambda(std::list<MinLambdaEntry> &entries, const Tensor &bias, double eps) {
+    for (auto it = entries.begin(); it != entries.end();) {
+        if (it->bias.is_same(bias)) {
+            if (!it->state.matches(bias)) {
+                it = entries.erase(it);
+                continue;
+            }
+            if (it->eps == eps) {
+                entries.splice(entries.begin(), entries, it);
+                return it;
+            }
+        }
+        ++it;
+    }
+    return entries.end();
+}
+} // namespace
+
+float prewarm_min_lambda(const Tensor &bias, double eps) {
+    TORCH_CHECK(bias.scalar_type() == at::kFloat, "Converse2D requires FP32 bias");
+    const bool cacheable = fixed_parameter(bias);
+    auto &entries = graph_cache_active ? graph_min_lambdas : min_lambdas;
+    if (cacheable) {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (const auto it = find_min_lambda(entries, bias, eps); it != entries.end())
+            return it->value;
+    }
+#ifdef CONVERSE2D_WITH_CUDA
+    c10::cuda::OptionalCUDAGuard guard;
+    if (bias.is_cuda()) {
+        guard.set_device(bias.device());
+        if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None)
+            return 0.f;
+    }
+#endif
+    at::NoGradGuard no_grad;
+    const auto state = cacheable ? std::optional<Snapshot>(bias) : std::nullopt;
+    const float value = (at::sigmoid(bias - 9.0) + eps).min().item<float>();
+    if (!state)
+        return value;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    if (!state->matches(bias))
+        return 0.f;
+    if (const auto it = find_min_lambda(entries, bias, eps); it != entries.end())
+        return it->value;
+    if (!graph_cache_active && entries.size() >= CACHE_ENTRIES_LIMIT)
+        entries.pop_back();
+    entries.push_front({bias, *state, eps, value});
+    return value;
+}
+
 void clear_fb_cache() {
     std::lock_guard<std::mutex> lock(cache_mutex);
     cache.clear();
     transfers.clear();
+    min_lambdas.clear();
     cache_bytes = 0;
     transfer_bytes = 0;
 }
@@ -30,6 +100,7 @@ void begin_graph_cache() {
     TORCH_CHECK(!graph_cache_active, "graph cache scopes cannot be nested");
     graph_cache.clear();
     graph_transfers.clear();
+    graph_min_lambdas.clear();
     graph_cache_active = true;
 }
 
@@ -58,6 +129,7 @@ std::vector<Tensor> end_graph_cache() {
     }
     graph_cache.clear();
     graph_transfers.clear();
+    graph_min_lambdas.clear();
     graph_cache_active = false;
     return owned;
 }

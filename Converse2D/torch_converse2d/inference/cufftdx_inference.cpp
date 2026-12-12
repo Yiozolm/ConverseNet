@@ -31,13 +31,6 @@ namespace converse2d::inference {
 namespace {
 constexpr int64_t kMaxTaps = 64; // direct-sum transfer / tap tables
 
-// Module parameters only (trainable leaves outside inference mode) so dynamic
-// per-call kernels keep the folded path and captures without a graph cache
-// scope never read evictable eager entries.
-bool fixed_parameter(const Tensor &t) {
-    return t.is_leaf() && t.requires_grad() && !t.is_inference();
-}
-
 bool cacheable(const Tensor &weight, const Tensor &bias) {
     return fixed_parameter(weight) && fixed_parameter(bias) &&
            (graph_cache_active || c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
@@ -64,16 +57,46 @@ ScaledSpectrumMode scaled_spectrum_mode() {
 
 bool loop_half_hw_eligible(int64_t loop_smem, int64_t planes, const HardwareProfile &hw,
                            ScaledSpectrumMode mode) {
-    if (mode == ScaledSpectrumMode::Off || loop_smem <= 0 || loop_smem > hw.max_smem)
+    if (mode == ScaledSpectrumMode::Off || loop_smem <= 0 ||
+        (hw.max_smem > 0 && loop_smem > hw.max_smem))
         return false;
     if (mode == ScaledSpectrumMode::Force)
         return true;
     // High-L2/SM GDDR GPUs (e.g. L4, RTX 5060 Ti) win across the SMEM cliff.
-    // On HBM GPUs (A100/H200), cap SMEM at 100 KiB to avoid the 1-blk/SM
-    // Volkov occupancy cliff and require >= 2*SM planes for wave saturation.
     if (hw.l2_per_sm >= kHighL2PerSmThreshold)
         return true;
-    return loop_smem <= 100 * 1024 && planes >= 2 * static_cast<int64_t>(hw.sm_count);
+    // Low L2/SM needs two resident CTAs and at least 93.75% of two waves.
+    return 2 * loop_smem <= hw.max_smem && planes * 8 >= int64_t{hw.sm_count} * 15;
+}
+
+struct ColumnHalfRouteCtx {
+    int64_t H, W, scale;
+    bool is_alias, is_nearest, is_padded, force;
+};
+
+bool column_half_hw_eligible(const HardwareProfile &hw, const ColumnHalfRouteCtx &ctx) {
+    const int64_t req_smem = ctx.is_alias
+        ? ff::alias_column_half_smem(ctx.H, ctx.W, ctx.scale, ctx.is_nearest)
+        : (ctx.is_padded ? ff::padded_column_half_smem(ctx.H, ctx.W) : ff::column_half_smem(ctx.H));
+    if (req_smem <= 0 || (hw.max_smem > 0 && req_smem > hw.max_smem))
+        return false;
+    if (ctx.force)
+        return true;
+
+    const bool has_tma = hw.cc >= 90;
+    const bool big_l2_per_sm = hw.l2_per_sm >= kHighL2PerSmThreshold;
+    const bool is_high_sm_hbm = !big_l2_per_sm && hw.sm_count >= 80;
+    if (!has_tma && big_l2_per_sm)
+        return false;
+    if (has_tma)
+        return ctx.is_alias || !is_high_sm_hbm || (ctx.is_padded && ctx.H <= 256);
+    if (is_high_sm_hbm)
+        return ctx.is_alias && ctx.is_nearest;
+    return ctx.is_alias || ctx.is_padded;
+}
+
+float cached_min_lambda(const Tensor &bias, double eps) {
+    return fixed_parameter(bias) ? prewarm_min_lambda(bias, eps) : 0.f;
 }
 
 // Lookup/admit a cached G^T entry (for kernels whose kh is not in {3, 5, 7}).
@@ -160,7 +183,7 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
     }
     entries.push_front({weight, bias, gt, Tensor(), Tensor(), Tensor(), Tensor(),
                         weight_snap, bias_snap, eps, H, W, stream, 1,
-                        inference, false, bytes, now, 0.f});
+                        inference, false, bytes, now});
     if (!graph_cache_active)
         transfer_bytes += bytes;
     return gt;
@@ -176,7 +199,8 @@ struct CachedTaps {
 
 CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double eps,
                              int64_t H, int64_t W, int64_t channels,
-                             int64_t nearest_scale = 1) {
+                             bool check_lambda, int64_t nearest_scale = 1) {
+    const float min_lambda = check_lambda ? cached_min_lambda(bias, eps) : 0.f;
     const int64_t kh = weight.size(2), half = W / 2 + 1;
     const int64_t stream = c10::cuda::getCurrentCUDAStream(weight.get_device()).id();
     const bool inference = c10::InferenceMode::is_enabled();
@@ -207,7 +231,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
                     it->tab.device() == weight.device()) {
                     it->last_used = now;
                     CachedTaps result{it->tab, it->twid, it->lambda, it->uz,
-                                      static_cast<int>(kh), it->min_lambda};
+                                      static_cast<int>(kh), min_lambda};
                     entries.splice(entries.begin(), entries, it);
                     return result;
                 }
@@ -230,9 +254,6 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
     const Snapshot weight_snap(weight), bias_snap(bias);
     auto source = weight.resolve_conj().resolve_neg().contiguous();
     auto lambda = (at::sigmoid(bias - 9.0) + eps).contiguous().view({-1});
-    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
-                           c10::cuda::CaptureStatus::None;
-    const float min_lambda = capturing ? 0.f : lambda.min().item<float>();
     const auto copt = source.options().dtype(at::kComplexFloat);
     auto tab = at::empty({source.size(0), channels, half, kh}, copt);
     auto twid = at::empty({H}, copt);
@@ -250,7 +271,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
             it->weight_state.matches(weight) && it->bias_state.matches(bias)) {
             it->last_used = now;
             entries.splice(entries.begin(), entries, it);
-            return {it->tab, it->twid, it->lambda, it->uz, static_cast<int>(kh), it->min_lambda};
+            return {it->tab, it->twid, it->lambda, it->uz, static_cast<int>(kh), min_lambda};
         }
     }
     if (!graph_cache_active) {
@@ -271,7 +292,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
     }
     entries.push_front({weight, bias, Tensor(), tab, twid, lambda, uz,
                         weight_snap, bias_snap, eps, H, W, stream, nearest_scale,
-                        inference, true, bytes, now, min_lambda});
+                        inference, true, bytes, now});
     if (!graph_cache_active)
         transfer_bytes += bytes;
     return {tab, twid, lambda, uz, static_cast<int>(kh), min_lambda};
@@ -351,9 +372,21 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     auto stream = at::cuda::getCurrentCUDAStream();
     const HardwareProfile hw = query_hardware(dev);
     const bool batch_kernels = weight.size(0) == B && B > 1;
+    const int64_t planes = B * C, pitch = ff::pitch(Ws);
+    const bool hr_row_dx =
+        row_tma::supported(dev, Hs, Ws, io_dt) &&
+        (nearest || row_tma::supported(dev, Hs, Ws, io_dt, x0.const_data_ptr()));
+    const auto scaled_mode = scaled_spectrum_mode();
+    const bool force = scaled_mode == ScaledSpectrumMode::Force;
+    const int64_t fp32_plane_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
+    const int64_t budget = hw.l2_bytes > 0 ? int64_t(0.55 * hw.l2_bytes) : (4ll << 20);
+    const bool can_column_half = io_dt != MixedDtype::Float32 &&
+        scaled_mode != ScaledSpectrumMode::Off && fixed_parameter(bias) && hr_row_dx &&
+        (force || planes * fp32_plane_bytes > budget) &&
+        column_half_hw_eligible(hw, {Hs, Ws, scale, true, nearest, false, force});
 
     auto ctaps = use_cache
-        ? cached_tap_tables(weight, bias, eps, Hs, Ws, C, nearest ? scale : 1)
+        ? cached_tap_tables(weight, bias, eps, Hs, Ws, C, can_column_half, nearest ? scale : 1)
         : ephemeral_tap_tables(weight, bias, eps, Hs, Ws, C, nearest ? scale : 1);
     if (!ctaps.defined())
         return Tensor();
@@ -379,23 +412,13 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
         return io_dt == MixedDtype::Float32 ? out32 : out32.to(x.scalar_type());
     };
 
-    const int64_t planes = B * C, pitch = ff::pitch(Ws);
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
-    const bool hr_row_dx =
-        converse2d::row_tma::supported(dev, Hs, Ws, io_dt) &&
-        (nearest || converse2d::row_tma::supported(dev, Hs, Ws, io_dt, x0.const_data_ptr()));
-    const auto scaled_mode = scaled_spectrum_mode();
-    const int64_t fp32_plane_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
-    const int64_t budget = hw.l2_bytes > 0 ? int64_t(0.55 * hw.l2_bytes) : (4ll << 20);
-    const bool column_half = io_dt != MixedDtype::Float32 &&
-        scaled_mode != ScaledSpectrumMode::Off && use_cache && ctaps.min_lambda >= 1e-5f &&
-        hr_row_dx && ff::alias_column_half_supported(Hs, Ws, scale, nearest) &&
-        (scaled_mode == ScaledSpectrumMode::Force || planes * fp32_plane_bytes > budget);
-    const int64_t alias_need = column_half ? ff::alias_column_half_smem(Hs, Ws, scale, nearest)
-                                           : ff::alias_smem(Hs, Ws, scale, nearest);
-    if (alias_need <= 0 ||
-        (hw.max_smem > 0 && alias_need > static_cast<int64_t>(hw.max_smem)))
+    const bool column_half = can_column_half &&
+        (use_cache ? ctaps.min_lambda : cached_min_lambda(bias, eps)) >= 1e-5f;
+    const int64_t alias_need = ff::alias_smem(Hs, Ws, scale, nearest);
+    const bool has_col_float = alias_need > 0 && (hw.max_smem <= 0 || alias_need <= hw.max_smem);
+    if (!column_half && !has_col_float)
         return nearest ? spectral_fallback() : Tensor();
 
     L2TilePlan l2plan{planes, false, 0};
@@ -427,6 +450,8 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
                     batch_kernels, first, s, taps, dev, use_pdl));
             }))
         return out;
+    if (!has_col_float)
+        return nearest ? spectral_fallback() : Tensor();
     const bool ok = run_fixed_alias_row_column(
         x, x0, out, l2plan.chunk, l2plan,
         [&](void *z, const void *fy, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
@@ -464,18 +489,25 @@ Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
         need_smem > 0 && (hw.max_smem <= 0 || need_smem <= static_cast<int64_t>(hw.max_smem));
     const int64_t planes = B * C;
     const bool use_cache = cacheable(weight, bias);
-    const auto scaled_mode = scaled_spectrum_mode();
+    const auto scaled_mode = !use_zsplit && io_dt != MixedDtype::Float32 && fixed_parameter(bias)
+        ? scaled_spectrum_mode() : ScaledSpectrumMode::Off;
     const int64_t loop_smem = ff::loop_half_smem(H, W);
-    const bool can_loop_half =
-        !use_zsplit && io_dt != MixedDtype::Float32 && use_cache &&
-        loop_half_hw_eligible(loop_smem, planes, hw, scaled_mode);
+    const bool can_loop_half = loop_half_hw_eligible(loop_smem, planes, hw, scaled_mode);
     const bool can_col_float =
         !use_zsplit && io_dt != MixedDtype::Float32 && ff::padded_column_float_supported(H, W);
     if (!use_zsplit && !can_loop_half && !can_col_float)
         return Tensor();
+    const int64_t p = ff::pitch(W), half = W / 2 + 1;
+    const int64_t fp32_plane_bytes = H * p * static_cast<int64_t>(sizeof(float2));
+    const int64_t budget = hw.l2_bytes > 0 ? int64_t(0.55 * hw.l2_bytes) : (4ll << 20);
+    const bool force = scaled_mode == ScaledSpectrumMode::Force;
+    const bool can_col_half = scaled_mode != ScaledSpectrumMode::Off &&
+        (force || planes * fp32_plane_bytes > budget) &&
+        column_half_hw_eligible(hw, {H, W, 1, false, false, true, force});
+    const bool check_lambda = can_loop_half || can_col_half;
     const bool batch_kernels = weight.size(0) == B && B > 1;
     auto ctaps = use_cache
-        ? cached_tap_tables(weight, bias, eps, H, W, C)
+        ? cached_tap_tables(weight, bias, eps, H, W, C, check_lambda)
         : ephemeral_tap_tables(weight, bias, eps, H, W, C);
     if (!ctaps.defined())
         return Tensor();
@@ -490,7 +522,9 @@ Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
             pad, pad_mode, io_dt, batch_kernels, stream, &taps, dev));
         return out;
     }
-    if (can_loop_half && ctaps.min_lambda >= 1e-5f) {
+    const bool safe_lambda = check_lambda &&
+        (use_cache ? ctaps.min_lambda : cached_min_lambda(bias, eps)) >= 1e-5f;
+    if (can_loop_half && safe_lambda) {
         auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
         reset_l2_persistence_dev(dev);
         C10_CUDA_CHECK(ff::launch_padded_loop_half(
@@ -499,24 +533,16 @@ Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
         return out;
     }
     if (can_col_float) {
-        const int64_t p = ff::pitch(W);
-        const int64_t half = W / 2 + 1;
-        const int64_t fp32_plane_bytes = H * p * static_cast<int64_t>(sizeof(float2));
-        const int64_t fp32_ws_bytes = planes * fp32_plane_bytes;
-        const int64_t budget = hw.l2_bytes > 0
-            ? static_cast<int64_t>(static_cast<double>(hw.l2_bytes) * 0.55)
-            : (4ll << 20);
-        const bool use_col_half =
-            scaled_mode != ScaledSpectrumMode::Off && use_cache && ctaps.min_lambda >= 1e-5f &&
-            ff::padded_column_half_supported(H, W) &&
-            (scaled_mode == ScaledSpectrumMode::Force || fp32_ws_bytes > budget);
+        const bool use_col_half = can_col_half && safe_lambda;
         // Store each half2 in one 32-bit allocation slot.
         const int64_t plane_bytes = use_col_half
             ? H * p * static_cast<int64_t>(sizeof(int32_t)) +
                 (H + half) * static_cast<int64_t>(sizeof(float))
             : fp32_plane_bytes;
-        const int64_t chunk = std::clamp<int64_t>(
+        const int64_t max_chunk = std::clamp<int64_t>(
             budget / plane_bytes, 1, std::min(planes, ff::kMaxGridY));
+        const int64_t nchunks = (planes + max_chunk - 1) / max_chunk;
+        const int64_t chunk = (planes + nchunks - 1) / nchunks;
         auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
         reset_l2_persistence_dev(dev);
         if (use_col_half) {
@@ -584,7 +610,7 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
          (hw.l2_per_sm >= kHighL2PerSmThreshold) ||
          (hw.max_threads_per_sm > 0 && hw.max_threads_per_sm <= 1024) ||
          !has_col_path);
-    const auto scaled_mode = !packed_fused && io_dt != MixedDtype::Float32 && use_taps && use_cache
+    const auto scaled_mode = !packed_fused && io_dt != MixedDtype::Float32 && use_taps && fixed_parameter(bias)
         ? scaled_spectrum_mode() : ScaledSpectrumMode::Off;
     const int64_t loop_smem = scaled_mode != ScaledSpectrumMode::Off ? ff::loop_half_smem(H, W) : 0;
     // On unpadded planes, keep the multi-CTA 3-pass cuFFTDx column path when
@@ -596,15 +622,29 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
            (gen_fused && 2 * gen_smem > hw.max_smem && 2 * loop_smem <= hw.max_smem));
     const bool can_loop_half =
         loop_half_gain && loop_half_hw_eligible(loop_smem, planes, hw, scaled_mode);
-    if (!packed_fused && !gen_fused && !can_loop_half && !has_col_path)
+    const int64_t fp32_plane_bytes = H * pitch * static_cast<int64_t>(sizeof(float2));
+    const int64_t fp16_plane_bytes = H * pitch * 4 + (H + W / 2 + 1) * 4;
+    const int64_t budget = hw.l2_bytes > 0 ? int64_t(0.55 * hw.l2_bytes) : (4ll << 20);
+    const bool force = scaled_mode == ScaledSpectrumMode::Force;
+    // Keep the efficient FP32 column path when compression still leaves a
+    // tiled workload and FP32 chunks already hold at least eight planes.
+    const bool prefer_col_float = scaled_mode == ScaledSpectrumMode::Auto && has_col_path &&
+        hw.cc >= 90 && hw.l2_per_sm >= kHighL2PerSmThreshold &&
+        planes > l2_whole_budget(hw) / fp16_plane_bytes && l2_chunk_budget(hw) / fp32_plane_bytes >= 8;
+    const bool can_col_half = !gen_fused && scaled_mode != ScaledSpectrumMode::Off &&
+        (force || (!prefer_col_float && planes * fp32_plane_bytes > budget)) &&
+        row_tma::supported(dev, H, W, io_dt, x.const_data_ptr()) &&
+        column_half_hw_eligible(hw, {H, W, 1, false, false, false, force});
+    if (!packed_fused && !gen_fused && !can_loop_half && !has_col_path && !can_col_half)
         return Tensor();
+    const bool check_lambda = can_loop_half || can_col_half;
 
     Tensor gt;
     CachedTaps ctaps;
     ff::TapTables taps{};
     if (use_taps) {
         ctaps = use_cache
-            ? cached_tap_tables(weight, bias, eps, H, W, C)
+            ? cached_tap_tables(weight, bias, eps, H, W, C, check_lambda)
             : ephemeral_tap_tables(weight, bias, eps, H, W, C);
         if (!ctaps.defined())
             return Tensor();
@@ -641,7 +681,9 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
             stream, use_taps ? &taps : nullptr, dev));
         return out;
     }
-    if (can_loop_half && ctaps.min_lambda >= 1e-5f) {
+    const bool safe_lambda = check_lambda &&
+        (use_cache ? ctaps.min_lambda : cached_min_lambda(bias, eps)) >= 1e-5f;
+    if (can_loop_half && safe_lambda) {
         reset_l2_persistence_dev(dev);
         C10_CUDA_CHECK(ff::launch_padded_loop_half(
             x.const_data_ptr(), out.data_ptr(), planes, C, H, W, 0, 0, io_dt,
@@ -667,26 +709,20 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
         return out;
     }
 
-    if (!has_col_path)
-        return Tensor();
     const bool row_dx =
         row_tma::supported(dev, H, W, io_dt, x.const_data_ptr()) &&
         row_tma::supported(dev, H, W, io_dt, out.data_ptr());
-    const int64_t fp32_plane_bytes = H * pitch * static_cast<int64_t>(sizeof(float2));
-    const int64_t budget = hw.l2_bytes > 0 ? int64_t(0.55 * hw.l2_bytes) : (4ll << 20);
-    const bool column_half = scaled_mode != ScaledSpectrumMode::Off && ctaps.min_lambda >= 1e-5f &&
-        row_dx && ff::column_half_supported(H) &&
-        (scaled_mode == ScaledSpectrumMode::Force || planes * fp32_plane_bytes > budget);
+    const bool column_half = can_col_half && safe_lambda && row_dx;
+    if (!column_half && !has_col_path)
+        return Tensor();
     L2TilePlan l2plan{planes, false, 0};
-    if (column_half || (io_dt != MixedDtype::Float32 && !row_dx) ||
-        hw.l2_per_sm >= kHighL2PerSmThreshold) {
-        const int64_t spectrum_bytes = column_half ? H * pitch * 4 : fp32_plane_bytes;
-        const int64_t scale_bytes = column_half ? (H + W / 2 + 1) * 4 : 0;
+    if ((io_dt != MixedDtype::Float32 && !row_dx) || hw.l2_per_sm >= kHighL2PerSmThreshold) {
         const int64_t io_plane_bytes = (io_dt != MixedDtype::Float32 && !row_dx)
             ? H * W * static_cast<int64_t>(sizeof(float))
             : 0;
-        l2plan = plan_l2_tiling(dev, planes, spectrum_bytes + scale_bytes + io_plane_bytes,
-                                spectrum_bytes, ff::column_groups(H, W));
+        l2plan = plan_l2_tiling(dev, planes,
+                               (column_half ? fp16_plane_bytes : fp32_plane_bytes) + io_plane_bytes,
+                               column_half ? H * pitch * 4 : fp32_plane_bytes, ff::column_groups(H, W));
     }
     if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
         l2plan.use_persist = false;
@@ -702,6 +738,8 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
             }))
         return out;
 
+    if (!has_col_path)
+        return Tensor();
     const void *gptr = gt.defined() ? gt.const_data_ptr() : nullptr;
     const bool ok = run_fixed_s1_row_column(
         x, out, l2plan.chunk, l2plan,

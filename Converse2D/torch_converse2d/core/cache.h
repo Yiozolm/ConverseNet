@@ -9,6 +9,7 @@ void clear_fb_cache();
 bool supports_cuda_graphs();
 void begin_graph_cache();
 std::vector<at::Tensor> end_graph_cache();
+float prewarm_min_lambda(const at::Tensor &bias, double eps);
 
 namespace converse2d::cache {
 using at::Tensor;
@@ -50,6 +51,11 @@ struct Snapshot {
     }
 };
 
+// Trainable leaves retain a version counter even during inference mode.
+inline bool fixed_parameter(const Tensor &t) {
+    return t.is_leaf() && t.requires_grad() && !t.is_inference();
+}
+
 // Fixed-filter cached representations (fixed_filter.cpp), keyed on weight and
 // bias; they share the mutex and graph scope of the spectra but have their
 // own budget and admission (fixed_filter.cpp). Either `transfer` (G^T for
@@ -64,7 +70,6 @@ struct TransferEntry {
     bool inference, is_taps;
     size_t bytes;
     uint64_t last_used; // transfer_clock of the latest lookup that used it
-    float min_lambda = 0.f; // cached min(lambda) for scaled-spectrum safety gate
 };
 
 extern std::list<CacheEntry> cache;

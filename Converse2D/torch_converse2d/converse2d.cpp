@@ -3,6 +3,9 @@
 #include "core/runtime.h"
 #include "dispatch.h"
 #include "inference/cufftdx_inference.h"
+#ifdef CONVERSE2D_WITH_CUDA
+#include "inference/cufftdx_infer.h"
+#endif
 #include "peripheral/alpha_residual.h"
 #include "peripheral/fused_block_tc.h"
 #include "peripheral/fused_gelu.h"
@@ -18,6 +21,19 @@ static void clear_all_caches() {
 #ifdef CONVERSE2D_WITH_CUDA
     converse2d::runtime::reset_l2_persistence();
     converse2d::half_training::clear_half_training_cache();
+#endif
+}
+
+static int64_t column_half_smem(int64_t h, int64_t w, int64_t scale, bool nearest, bool padded) {
+#ifdef CONVERSE2D_WITH_CUDA
+    namespace ff = converse2d::fixed_filter;
+    if (scale != 1)
+        return ff::alias_column_half_smem(h, w, scale, nearest);
+    if (padded)
+        return ff::padded_column_half_smem(h, w);
+    return ff::column_half_smem(h);
+#else
+    return 0;
 #endif
 }
 static bool sm_supports_dtype(int64_t cc, at::ScalarType st) {
@@ -151,6 +167,8 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("supports_cuda_graphs() -> bool");
     m.def("begin_graph_cache() -> ()");
     m.def("end_graph_cache() -> Tensor[]");
+    m.def("prewarm_min_lambda(Tensor bias, float eps) -> float");
+    m.def("_column_half_smem(int h, int w, int scale=1, bool nearest=False, bool padded=False) -> int");
 }
 TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
     m.impl("forward", TORCH_FN(converse2d_forward));
@@ -252,5 +270,9 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("supports_cuda_graphs", TORCH_FN(supports_cuda_graphs));
     m.impl("begin_graph_cache", TORCH_FN(begin_graph_cache));
     m.impl("end_graph_cache", TORCH_FN(end_graph_cache));
+    m.impl("prewarm_min_lambda", [](const at::Tensor &bias, double eps) -> double {
+        return prewarm_min_lambda(bias, eps);
+    });
+    m.impl("_column_half_smem", TORCH_FN(column_half_smem));
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}
