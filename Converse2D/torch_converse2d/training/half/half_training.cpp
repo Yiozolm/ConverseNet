@@ -994,6 +994,36 @@ class MixedSpatialFallbackTrain
         const bool create_graph = at::GradMode::is_enabled();
         c10::cuda::CUDAGuard guard(x.device());
 
+        if (create_graph) {
+            const std::vector<Tensor> proxy = {
+                x.view_as(x), mode == 1 ? prior.view_as(prior) : Tensor(),
+                weight.view_as(weight), bias.view_as(bias)};
+            const bool needs_grad[] = {need_x, need_p, need_w, need_b};
+            std::vector<Tensor> req;
+            for (int i = 0; i < 4; ++i)
+                if (needs_grad[i])
+                    req.push_back(proxy[i]);
+
+            Tensor out;
+            if (mode == 3) {
+                out = padded_s1_reference(proxy[0], proxy[2], proxy[3], pad,
+                                          pad_mode, eps);
+            } else {
+                auto xf = proxy[0].to(at::kFloat);
+                auto pf = mode == 1 ? proxy[1].to(at::kFloat) : xf;
+                out = spatial_half_reference(xf, pf, proxy[2], proxy[3], scale,
+                                             eps, /*same_prior=*/mode == 0,
+                                             /*nearest=*/mode == 2).to(low_dt);
+            }
+            auto grads = torch::autograd::grad({out}, req, {incoming[0]}, true,
+                                               true, true);
+            size_t idx = 0;
+            for (int i = 0; i < 4; ++i)
+                if (needs_grad[i])
+                    result[i] = grads[idx++];
+            return result;
+        }
+
         at::AutoGradMode enable_grad(true);
         auto xf = x.detach().to(at::kFloat).set_requires_grad(need_x);
         auto pf = mode == 1 ? prior.detach().to(at::kFloat).set_requires_grad(need_p) : xf;
@@ -1014,7 +1044,7 @@ class MixedSpatialFallbackTrain
         if (mode == 1 && pf.requires_grad()) leaves.push_back(pf);
         if (wf.requires_grad()) leaves.push_back(wf);
         if (bf.requires_grad()) leaves.push_back(bf);
-        auto grads = torch::autograd::grad({out32}, leaves, {gf}, create_graph, create_graph);
+        auto grads = torch::autograd::grad({out32}, leaves, {gf}, false, false);
         size_t idx = 0;
         Tensor g_xf = xf.requires_grad() ? grads[idx++] : Tensor();
         Tensor g_pf = (mode == 1 && pf.requires_grad()) ? grads[idx++] : Tensor();

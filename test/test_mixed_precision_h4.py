@@ -8,7 +8,7 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
-from support import CUDATestCase, ExtensionTestCase
+from support import CUDATestCase, ExtensionTestCase, training_path_scope
 
 
 def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -243,6 +243,94 @@ class MixedPrecisionH4CUDA(CUDATestCase):
                         self.assertLess(_rel_l2(yl, y32), tol)
                         self.assertLess(_rel_l2(xl.grad, x32.grad), tol)
                         self.assertLess(_rel_l2(wl.grad, w32.grad), tol * 2.5)
+
+    def test_mixed_spatial_fallback_second_derivatives(self):
+        from models.converse_core import converse2d_reference
+
+        if _device_cc() < 75:
+            self.skipTest("mixed FP16 I/O requires SM75 or later")
+
+        ops = torch.ops.converse2d
+        dtypes = [("fp16", torch.float16, 6e-3)]
+        if _has_bf16():
+            dtypes.append(("bf16", torch.bfloat16, 4e-2))
+        cases = (
+            ("shared", 1, 130, 130, 0),
+            ("explicit_prior", 2, 16, 18, 0),
+            ("nearest", 2, 16, 18, 0),
+            ("padded", 1, 130, 130, 2),
+        )
+        eps = 1e-2
+
+        def second_derivatives(out, targets):
+            inputs = tuple(targets.values())
+            g1 = torch.autograd.grad(out.float().square().mean(), inputs, create_graph=True)
+            for name, grad in zip(targets, g1):
+                self.assertTrue(grad.requires_grad, name)
+            g2 = torch.autograd.grad(sum(g.float().square().sum() for g in g1),
+                                     inputs, allow_unused=True)
+            for name, grad in zip(targets, g2):
+                self.assertIsNotNone(grad, name)
+                self.assertTrue(torch.isfinite(grad).all().item(), name)
+            return g2
+
+        def native_derivatives(mode, scale, pad, dtype, targets, path):
+            x, weight, bias = (targets[name] for name in ("x", "weight", "bias"))
+            with training_path_scope(path):
+                if pad:
+                    out = ops._training_padded_s1(x, weight, bias, pad, "reflect", eps)
+                elif mode == "nearest":
+                    out = ops._nearest_forward(x, weight, bias, scale, eps, "v7")
+                else:
+                    out = ops.forward(x, targets.get("prior", x), weight, bias, scale, eps, "v7")
+                self.assertEqual(out.dtype, dtype)
+                if path != "full":
+                    self.assertIn("MixedSpatialFallbackTrain", out.grad_fn.name())
+                return second_derivatives(out, targets)
+
+        for mode, scale, h, w, pad in cases:
+            generator = torch.Generator(device="cuda").manual_seed(7250 + h + pad)
+            x32 = torch.randn((1, 2, h, w), generator=generator, device="cuda")
+            w32 = torch.randn((1, 2, 9), generator=generator, device="cuda")
+            w32 = w32.softmax(-1).view(1, 2, 3, 3)
+            b32 = torch.full((1, 2, 1, 1), 4.0, device="cuda")
+            targets_by_name = {"x": x32}
+            if mode == "explicit_prior":
+                targets_by_name["prior"] = torch.randn(
+                    (1, 2, h * scale, w * scale), generator=generator, device="cuda")
+            targets_by_name.update(weight=w32, bias=b32)
+
+            for dtype_name, dtype, tol in dtypes:
+                with self.subTest(mode=mode, dtype=dtype_name), patch.dict(os.environ, {
+                    "CONVERSE2D_AMP_MODE": "io", "CONVERSE2D_AMP_DTYPE": dtype_name,
+                }):
+                    targets = {
+                        name: (value.to(dtype) if name in ("x", "prior") else value)
+                        .detach().requires_grad_(True)
+                        for name, value in targets_by_name.items()
+                    }
+                    x, weight, bias = (targets[name] for name in ("x", "weight", "bias"))
+                    xf = x.float()
+                    if pad:
+                        xf = F.pad(xf, (pad,) * 4, mode="reflect")
+                    if mode == "explicit_prior":
+                        pf = targets["prior"].float()
+                    elif mode == "nearest":
+                        pf = F.interpolate(xf, scale_factor=scale, mode="nearest")
+                    else:
+                        pf = xf
+                    ref = converse2d_reference(xf, pf, weight, bias, scale, eps)
+                    if pad:
+                        ref = ref[..., pad:-pad, pad:-pad]
+                    ref_g2 = second_derivatives(ref.to(dtype), targets)
+                    full_g2 = native_derivatives(mode, scale, pad, dtype, targets, "full")
+
+                    for path in ("half", "half_h1"):
+                        with self.subTest(path=path):
+                            g2 = native_derivatives(mode, scale, pad, dtype, targets, path)
+                            for name, grad, full, ref_grad in zip(targets, g2, full_g2, ref_g2):
+                                self.assertLess(_rel_l2(grad, full), tol, f"{name} vs full")
+                                self.assertLess(_rel_l2(grad, ref_grad), tol, f"{name} vs Python FP32")
 
     def test_weak_regularization_dweight_overflow_immunity(self):
         ops = torch.ops.converse2d
