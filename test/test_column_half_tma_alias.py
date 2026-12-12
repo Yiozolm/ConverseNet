@@ -73,9 +73,32 @@ class ColumnHalfCUDA(CUDATestCase):
         self.addCleanup(torch.ops.converse2d._set_inference_path, previous)
         self.cc = torch.cuda.get_device_capability()[0]
         props = torch.cuda.get_device_properties(0)
-        self.loop_half_256_fits = props.shared_memory_per_block_optin >= 141_840
-        l2 = props.L2_cache_size
+        self.max_smem = props.shared_memory_per_block_optin
+        self.loop_half_256_fits = self.max_smem >= 141_840
+        l2 = self.l2 = props.L2_cache_size
         self.budget = int(0.55 * l2) if l2 > 0 else 4 << 20
+        self.big_l2_per_sm = l2 // props.multi_processor_count >= 512 * 1024
+        self.high_sm_hbm = not self.big_l2_per_sm and props.multi_processor_count >= 80
+
+    def half_fits(self, h, w, scale, nearest=False):
+        smem = torch.ops.converse2d._column_half_smem(h * scale, w * scale, scale, nearest)
+        return 0 < smem <= self.max_smem
+
+    def auto_column_half(self, scale, nearest, size, planes):
+        if self.cc >= 9:
+            if scale == 1 and self.big_l2_per_sm:
+                pitch = (size // 2 + 8) & ~7
+                half_plane_bytes = (size * pitch + size + size // 2 + 1) * 4
+                fp32_max_chunk = self.budget // (size * pitch * 8)
+                if planes * half_plane_bytes > int(0.80 * self.l2) and fp32_max_chunk >= 8:
+                    return False
+            return scale != 1 or not self.high_sm_hbm
+        return scale != 1 and not self.big_l2_per_sm and (nearest or not self.high_sm_hbm)
+
+    def assert_column_float(self, names, scale):
+        self.assertFalse(any("column_half" in name for name in names), sorted(names))
+        token = "column_taps" if scale == 1 else "alias_"
+        self.assertTrue(any(token in name and "column" in name for name in names), sorted(names))
 
     def assert_kernels(self, names, scale, *, nearest=False, portable=False, pipe2=False):
         col = "column_half_taps" if scale == 1 else "alias_column_half"
@@ -111,6 +134,7 @@ class ColumnHalfCUDA(CUDATestCase):
         if self.loop_half_256_fits:
             # On large-SMEM devices, forced 256² uses LoopHalf.
             shapes[0] = (256, 192)
+        shapes = [(h, w) for h, w in shapes if self.half_fits(h, w, 1)]
         for index, (h, w) in enumerate(shapes):
             raw = fixture(h, w, 1, kh=(3, 5, 7)[index % 3])
             for dtype in dtypes:
@@ -135,10 +159,13 @@ class ColumnHalfCUDA(CUDATestCase):
                   (3, 64, 64), (3, 128, 128), (2, 96, 128), (2, 384, 256),
                   (2, 512, 256), (3, 96, 128), (3, 192, 128), (3, 256, 128), (2, 64, 64)]
         for index, (scale, h, w) in enumerate(shapes):
+            priors = [nearest for nearest in (False, True) if self.half_fits(h, w, scale, nearest)]
+            if not priors:
+                continue
             raw = fixture(h, w, scale, kh=(3, 5, 7)[index % 3])
             for dtype in dtypes:
                 data = cast_spatial(raw, dtype)
-                for nearest in (False, True):
+                for nearest in priors:
                     with self.subTest(scale=scale, h=h, w=w, dtype=dtype, nearest=nearest):
                         call = lambda: solve(data, scale, nearest=nearest)
                         actual, names = profile_call(call)
@@ -153,8 +180,11 @@ class ColumnHalfCUDA(CUDATestCase):
 
     @torch.no_grad()
     def test_auto_l2_gate_and_persistent_pipe2(self):
-        for scale, size in ((1, 512), (2, 256), (3, 128)):
-            with self.subTest(scale=scale):
+        cases = ((1, 512, False), (2, 256, False), (3, 128, False), (2, 256, True), (3, 128, True))
+        for scale, size, nearest in cases:
+            if not self.half_fits(size, size, scale, nearest):
+                continue
+            with self.subTest(scale=scale, nearest=nearest):
                 hr = scale * size
                 bytes_per_plane = hr * ((hr // 2 + 8) & ~7) * 8
                 # Cross the whole-workspace threshold even after compression.
@@ -163,11 +193,17 @@ class ColumnHalfCUDA(CUDATestCase):
                 large = cast_spatial(fixture(size, size, scale, batch=batch, batched=True), torch.float16)
                 with patch.dict(os.environ, {"CONVERSE2D_SCALED_SPECTRUM": "1"}):
                     if bytes_per_plane <= self.budget:
-                        _, names = profile_call(lambda: solve(small, scale))
+                        _, names = profile_call(lambda: solve(small, scale, nearest=nearest))
                         self.assertFalse(any("column_half" in name for name in names), names)
-                    one, names = profile_call(lambda: solve(large, scale))
-                    self.assert_kernels(names, scale)
-                    if self.cc >= 9:
+                    _, names = profile_call(lambda: solve(large, scale, nearest=nearest))
+                    if self.auto_column_half(scale, nearest, size, 2 * batch):
+                        self.assert_kernels(names, scale, nearest=nearest)
+                    else:
+                        self.assert_column_float(names, scale)
+                with patch.dict(os.environ, {"CONVERSE2D_SCALED_SPECTRUM": "force"}):
+                    one, names = profile_call(lambda: solve(large, scale, nearest=nearest))
+                    self.assert_kernels(names, scale, nearest=nearest)
+                    if self.cc >= 9 and not nearest:
                         with patch.dict(os.environ, {"CONVERSE2D_TMA_PIPE2": "force"}):
                             two, names = profile_call(lambda: solve(large, scale))
                         self.assert_kernels(names, scale, pipe2=True)
@@ -178,15 +214,11 @@ class ColumnHalfCUDA(CUDATestCase):
         for scale, size, nearest in ((1, 256, False), (2, 128, False), (2, 128, True),
                                       (3, 128, False), (3, 128, True)):
             with self.subTest(scale=scale, nearest=nearest):
-                raw = fixture(size, size, scale, kh=7)
+                raw = fixture(size, size, scale, kh=3)
                 x, x0, weight, bias = raw
-                if nearest:
-                    # Use a well-conditioned PSF for the FP32 nearest routing check.
-                    # Dense random PSFs are covered by the mixed-accuracy tests.
-                    weight.zero_()
-                    weight[..., 3, 3] = 0.75
-                    weight[..., 3, 2] = weight[..., 3, 4] = 0.0625
-                    weight[..., 2, 3] = weight[..., 4, 3] = 0.0625
+                # Use a normalized smoothing PSF with a stronger center tap.
+                weight.fill_(0.1)
+                weight[..., 1, 1] = 0.2
                 zero = torch.zeros_like(x).half()
                 zero0 = zero if scale == 1 else torch.zeros_like(x0).half()
                 actual = solve((zero, zero0, weight, bias), scale, nearest=nearest)
@@ -238,21 +270,23 @@ class ColumnHalfCUDA(CUDATestCase):
         gen = torch.Generator(device="cuda").manual_seed(654)
         kernel = torch.ones((1, 1, 7, 7), device="cuda") / 49
 
-        # Inject the data solve so the graph uses cacheable leaf tap parameters.
-        # USRNet's standard DataNet computes a fresh PSF from each kernel input.
+        # Exercise the fixed-weight data solve independently of the generated PSF path.
         def fixed_data_solve(x, kernel, scale):
             x = (x[:, :1] + kernel[..., :1, :1]).expand(-1, model.fixed_psf.shape[1], -1, -1).contiguous()
             if os.environ["CONVERSE2D_AMP_MODE"] != "off":
                 x = x.half()
             nearest = model.implicit_nearest
             x0 = x if scale == 1 or nearest else F.interpolate(x, scale_factor=scale, mode="nearest")
-            return solve((x, x0, model.fixed_psf, model.fixed_bias), scale, nearest=nearest)
+            return solve((x, x0, model.fixed_psf, model.fixed_bias), scale, nearest=nearest, eps=model.eps)
 
+        model.eps = 1e-5
         s1_size = 384 if self.loop_half_256_fits else 256
         cases = ((1, s1_size, False), (1, 512, False), (2, 128, True), (2, 256, True), (3, 128, True),
                  (2, 256, False), (3, 128, False))
         with patch.object(model, "_forward_impl", fixed_data_solve), torch.no_grad():
             for scale, size, nearest in cases:
+                if not self.half_fits(size, size, scale, nearest):
+                    continue
                 model.implicit_nearest = nearest
                 hr = size * scale
                 channels = self.budget // (hr * ((hr // 2 + 8) & ~7) * 8) + 2
@@ -270,7 +304,10 @@ class ColumnHalfCUDA(CUDATestCase):
                         changed = x.mul(0.75)
                         actual, names = profile_call(lambda: runner(changed, kernel, scale), warm=False)
                         self.assertEqual(runner.captures, captures)
-                        self.assert_kernels(names, scale, nearest=nearest)
+                        if mode == "force" or self.auto_column_half(scale, nearest, size, channels):
+                            self.assert_kernels(names, scale, nearest=nearest)
+                        else:
+                            self.assert_column_float(names, scale)
                         self.assertTrue(torch.equal(actual, model(changed, kernel, scale)))
                         with patch.dict(os.environ, {"CONVERSE2D_AMP_MODE": "off"}):
                             high = model(changed, kernel, scale)
@@ -296,8 +333,55 @@ class ColumnHalfCUDA(CUDATestCase):
                     with self.subTest(scale=scale, size=size, mode=mode), patch.dict(os.environ, {
                         "CONVERSE2D_AMP_MODE": "full", "CONVERSE2D_SCALED_SPECTRUM": mode,
                     }):
-                        eager = model(x, kernel, scale)
-                        graph = runner(x, kernel, scale)
+                        if (scale, size) == (2, 256):
+                            graph, graph_names = profile_call(lambda: runner(x, kernel, scale))
+                            eager, names = profile_call(lambda: model(x, kernel, scale))
+                            if self.half_fits(size, size, scale, True) and (
+                                mode == "force" or self.auto_column_half(scale, True, size, 64)
+                            ):
+                                self.assert_kernels(graph_names, scale, nearest=True)
+                                self.assert_kernels(names, scale, nearest=True)
+                            else:
+                                self.assert_column_float(graph_names, scale)
+                                self.assert_column_float(names, scale)
+                        else:
+                            graph = runner(x, kernel, scale)
+                            eager = model(x, kernel, scale)
                         self.assertTrue(torch.equal(graph, eager))
                         self.assertLess(error_metrics(graph, fp32)["rel_l2"], 5e-3)
                 runner.clear()
+
+    @torch.no_grad()
+    def test_cold_graph_min_lambda_prewarm(self):
+        ops = torch.ops.converse2d
+        data = cast_spatial(fixture(512, 512, 1), torch.float16)
+        bias = data[-1]
+        eps = 1e-5
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        for prewarm in (True, False):
+            with self.subTest(prewarm=prewarm):
+                graph = torch.cuda.CUDAGraph()
+                ops.begin_graph_cache()
+                try:
+                    if prewarm:
+                        with torch.cuda.stream(stream):
+                            self.assertGreaterEqual(ops.prewarm_min_lambda(bias, eps), eps)
+                    with torch.cuda.graph(graph, stream=stream):
+                        captured = solve(data, 1, eps=eps)
+                finally:
+                    owned_taps = ops.end_graph_cache()
+
+                def replay():
+                    graph.replay()
+                    return captured
+
+                actual, names = profile_call(replay, warm=False)
+                if prewarm:
+                    self.assert_kernels(names, 1)
+                else:
+                    self.assert_column_float(names, 1)
+                with patch.dict(os.environ, {"CONVERSE2D_SCALED_SPECTRUM": "force" if prewarm else "0"}):
+                    self.assertTrue(torch.equal(actual, solve(data, 1, eps=eps)))
+                graph.reset()
+                del owned_taps

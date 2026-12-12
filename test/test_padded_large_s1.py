@@ -78,6 +78,18 @@ def _column_kernels(call):
 
 
 class PaddedLargeS1PolicyCPU(ExtensionTestCase):
+    def test_prewarm_min_lambda_cpu_tracks_bias_and_epsilon(self):
+        bias = torch.nn.Parameter(torch.tensor([0.0, -3.0]))
+        ops = torch.ops.converse2d
+        self.addCleanup(ops.clear_cache)
+        with torch.no_grad():
+            for eps in (1e-5, 1e-3):
+                self.assertEqual(ops.prewarm_min_lambda(bias, eps), ((bias - 9).sigmoid() + eps).min().item())
+            bias.fill_(-40)
+            self.assertEqual(ops.prewarm_min_lambda(bias, eps), ((bias - 9).sigmoid() + eps).min().item())
+            bias.data = torch.tensor([-8.0, -12.0])
+            self.assertEqual(ops.prewarm_min_lambda(bias, eps), ((bias - 9).sigmoid() + eps).min().item())
+
     def test_cuda_graph_signature_tracks_scaled_spectrum_env(self):
         from models.converse_usrnet import ConverseUSRNet
         from models.cuda_graph import USRNetCUDAGraph
@@ -146,7 +158,8 @@ class PaddedLargeS1CUDA(CUDATestCase):
                         )
                         auto_gain = not has_col_path or 2 * half_smem <= max_smem
                         auto_hw = l2_per_sm >= 512 * 1024 or (
-                            half_smem <= 100 * 1024 and x.shape[0] * x.shape[1] >= 2 * props.multi_processor_count
+                            2 * half_smem <= max_smem and
+                            x.shape[0] * x.shape[1] * 8 >= props.multi_processor_count * 15
                         )
                         fp32 = _padded_reference(converse2d_fp32, mixed.float(), weight, bias, 0, "", 1e-5)
                         fp64 = _padded_reference(converse2d_reference, mixed.double(), weight.double(),
@@ -295,6 +308,10 @@ class PaddedLargeS1CUDA(CUDATestCase):
         cases = [(2, "circular", 3), (2, "replicate", 5), (2, "reflect", 7),
                  (2, "constant", 5), (0, "circular", 3)]
         props = torch.cuda.get_device_properties(0)
+        big_l2_per_sm = props.L2_cache_size // props.multi_processor_count >= 512 * 1024
+        high_sm_hbm = not big_l2_per_sm and props.multi_processor_count >= 80
+        has_tma = _device_cc() >= 90
+        budget = int(0.55 * props.L2_cache_size) if props.L2_cache_size else 4 << 20
         with patch.dict(os.environ, {"CONVERSE2D_AMP_MODE": "io"}):
             for size in (256, 384, 512, 1024):
                 if size == 256 and props.shared_memory_per_block_optin >= _LOOP_PLANS[(256, 256)][0]:
@@ -305,6 +322,10 @@ class PaddedLargeS1CUDA(CUDATestCase):
                 batch = 2 + props.L2_cache_size // (2 * size * pitch * 8)
                 for mode, settings in (("force", cases), ("1", cases[:4])):
                     for pad, padding_mode, kernel in settings:
+                        smem = torch.ops.converse2d._column_half_smem(size, size, padded=pad > 0)
+                        fits_half = 0 < smem <= props.shared_memory_per_block_optin
+                        if mode == "force" and not fits_half:
+                            continue
                         x, weight, bias = _column_fixture(
                             size, kernel, pad=pad, batch=batch if mode == "1" else 1,
                             batched_kernels=mode == "1")
@@ -323,7 +344,11 @@ class PaddedLargeS1CUDA(CUDATestCase):
 
                                 if padding_mode == "reflect" and dtype == torch.float16:
                                     actual, kernels = _column_kernels(call)
-                                    self.assert_column_path(kernels, "__half2")
+                                    auto_hw = ((has_tma and (not high_sm_hbm or size <= 256)) or
+                                               (not has_tma and not big_l2_per_sm and not high_sm_hbm))
+                                    fp32_ws = x.shape[0] * x.shape[1] * size * pitch * 8
+                                    half = fits_half and (mode == "force" or (auto_hw and fp32_ws > budget))
+                                    self.assert_column_path(kernels, "__half2" if half else "float2")
                                 else:
                                     actual = call()
                                 self.assertEqual(actual.dtype, dtype)

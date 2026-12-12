@@ -41,7 +41,7 @@ class USRNetCUDAGraph:
 
     Use an eval-mode ConverseUSRNet with FP32 CUDA inputs inside no_grad
     or inference_mode. Each call copies inputs and returns an independent output.
-    A miss warms up and captures synchronously; only hits have replay latency.
+    A miss captures synchronously, with optional warmup forwards before capture.
     Parameter versions, addresses, module configuration and backend flags are
     checked on every call. Normal load_state_dict/optimizer edits invalidate the
     cache automatically. After edits through .data or custom Python behavior,
@@ -57,8 +57,8 @@ class USRNetCUDAGraph:
             raise TypeError("model must be a ConverseUSRNet")
         if type(max_graphs) is not int or max_graphs < 1:
             raise ValueError("max_graphs must be a positive integer")
-        if type(warmup) is not int or warmup < 1:
-            raise ValueError("warmup must be a positive integer")
+        if type(warmup) is not int or warmup < 0:
+            raise ValueError("warmup must be a non-negative integer")
         self.model = model
         self.max_graphs = max_graphs
         self.warmup = warmup
@@ -213,6 +213,17 @@ class USRNetCUDAGraph:
                 torch.ops.converse2d.begin_graph_cache()
             try:
                 with torch.cuda.stream(stream), torch.inference_mode():
+                    if use_scope and hasattr(torch.ops.converse2d, "prewarm_min_lambda"):
+                        for module in self.model.modules():
+                            eps = getattr(module, "eps", None)
+                            if eps is None:
+                                continue
+                            for name in ("bias", "alpha", "fixed_bias"):
+                                bias = getattr(module, name, None)
+                                if (isinstance(bias, torch.nn.Parameter) and bias.is_cuda
+                                        and bias.dtype == torch.float32 and bias.is_leaf
+                                        and bias.requires_grad and not bias.is_inference()):
+                                    torch.ops.converse2d.prewarm_min_lambda(bias, float(eps))
                     static_x = x.clone(memory_format=torch.contiguous_format)
                     static_kernel = kernel.clone(memory_format=torch.contiguous_format)
                     for _ in range(self.warmup):
