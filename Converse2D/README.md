@@ -1,7 +1,7 @@
 # Converse2D FP32
 
-Production inputs, weights, regularization parameters and outputs are `torch.float32`.
-FFT spectra are `complex64`. Other tensor dtypes and historical v2–v6 variants
+By default, production inputs, weights, regularization parameters and outputs are
+`torch.float32`, and FFT spectra are `complex64`. Other tensor dtypes and historical v2–v6 variants
 are rejected; `variant="v7"` remains for checkpoint/configuration compatibility.
 
 With gradients enabled and at least one differentiable input, CUDA defaults to
@@ -29,7 +29,54 @@ fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/
 - `CONVERSE2D_PERIPHERAL_RECOMPUTE=none|ffn|full` (default `none`, or per-module `block.recompute_peripheral`): selective peripheral activation recomputation;
 - `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on bandwidth-bound high-L2/SM GPUs (`L2/SM >= 512 KiB/SM`, with single-sample overflow guard);
 - `CONVERSE2D_FUSED_TC_BLOCK=auto|on|off` (default `auto`): fused inference Tensor Core pointwise 1×1 chains (`Pre`, `Post`, back-to-back `FlashFFN`, `PostFfn`) with exact `erff` GELU and FP32 accumulators (`mma.sync.aligned.m16n8k16` + `ldmatrix` + `cp.async` on `sm_80+`; `nvcuda::wmma` on `sm_75`). `auto` applies an analytical Roofline gate (`C == 64` and `2C/3 < 0.60 * R_TC`) and architecture-specific `FlashFFN` tile dispatch (`Persistent32` on `sm_75`/`sm_89`, `Preload32` on `sm_80`/`sm_90` HBM, row-gated `Persistent32`/`Mma` on `sm_120`);
-- `CONVERSE2D_SCALED_SPECTRUM=1|0` (default `1`): enables power-of-2 plane-scaled `__half2` SMEM spectrum staging (`LoopHalf`) for padded large mixed-IO `s = 1` planes across the SMEM cliff (`128×256`, `256×128`, `192²`, `196²`, `200²`, `256²`), keeping all cuFFTDx butterflies and deconvolution solves strictly in FP32, guarded by cached `min_lambda >= 1e-5` (computed outside CUDA Graph capture) and HBM occupancy/wave-fill limits (`<= 100 KiB` SMEM and `planes >= 2 * SM` when `L2/SM < 512 KiB/SM`). Larger padded square grids (`256²`, `384²`, `512²`, `1024²`) route to fused pad/crop 3-Pass FP32-spectrum `ColumnFloat`.
+
+### Scaled-spectrum inference
+
+`CONVERSE2D_SCALED_SPECTRUM=1|0|force` controls `__half2` spectrum staging for
+mixed FP16/BF16 spatial I/O. The default `1` applies hardware and working-set
+gates, `0` disables scaled storage, and `force` bypasses the L2 and wave-fill
+heuristics. Device capacity, cached `min_lambda >= 1e-5`, and the unpadded
+one-pass gain gate still apply. With `CONVERSE2D_AMP_MODE=off`, storage and
+compute use FP32. The minimum regularizer is cached outside CUDA Graph capture.
+A cold capture uses the FP32-spectrum fallback.
+
+- `LoopHalf` uses one CTA per plane for padded and unpadded `s = 1`. It scales
+  each row after R2C and each column after the inverse column FFT. An odd
+  shared-memory stride supports column access. The `128×256`, `256×128`,
+  `192²`, `196²`, and `200²` plans use 81.5–93.2 KiB per CTA. The `256²`
+  plan uses 138.5 KiB. In auto mode (`1`), unpadded routing enables `LoopHalf`
+  when no multi-CTA cuFFTDx column path exists (e.g. `196²`) or when the scaled
+  plan fits at least two CTAs per SM (`2 * loop_smem <= max_smem`), avoiding
+  1-CTA/SM occupancy regressions against L2-resident 3-pass TMA columns on 99 KiB
+  GPUs (`force` bypasses the multi-CTA guard).
+- `ColumnHalf` uses three passes for `s = 1, 2, 3`, storing row- and
+  column-scaled spectra while keeping the FFTs and deconvolution in FP32.
+  Supported `sm_90+` paths use 3D TMA, PDL, and occupancy-gated
+  `pipe2_postColF`. Portable column kernels cover other routes, including
+  write-only nearest-prior alias columns.
+
+The RTX 5060 Ti measurements below use cached taps, FP16 spatial I/O, and
+`s = 1`. Latency is the median CUDA-event time per eager solve. DRAM traffic is
+the median of three warm-cache Nsight Compute runs, summing
+`dram__bytes.sum` over one solve in each run.
+
+| Unpadded shape, B=2 C=32 | Scaled off → LoopHalf (`force` / `1` on `196²`) (ms) | Scaled off → LoopHalf (MiB DRAM) |
+| --- | ---: | ---: |
+| 192² (`force` only on 99 KiB) | 0.084 → 0.129 | 3.67 → 0 |
+| 196² (`auto` & `force`) | 0.227 → 0.148 (**1.53×**) | 47.07 → 0 |
+| 200² (`force` only on 99 KiB) | 0.123 → 0.187 | 26.17 → 0 |
+
+ColumnHalf retains `F=4` at both heights. The `F=8` / 32-byte swizzle
+candidate passed the five-architecture spill audit and increased latency in
+all four cases relative to `F=4`. With `pipe2_postColF` disabled, the
+`1024²` candidate took 1.316 ms tiled and 0.247 ms whole.
+
+| Shape, B=2 | C | ColumnFloat / F=4 / F=8 (ms) | ColumnFloat / F=4 / F=8 (MiB DRAM) |
+| --- | ---: | ---: | ---: |
+| 512² tiled | 64 | 0.966 / 0.991 / 1.036 | 145.15 / 140.92 / 142.45 |
+| 512² whole | 10 | 0.167 / 0.155 / 0.162 | 44.38 / 12.77 / 11.75 |
+| 1024² tiled | 16 | 1.214 / 1.174 / 1.272 | 160.68 / 122.94 / 160.23 |
+| 1024² whole | 3 | 0.241 / 0.225 / 0.240 | 64.86 / 26.35 / 25.21 |
 
 ### Opt-in Mixed Precision (`CONVERSE2D_AMP_MODE`, H4)
 
