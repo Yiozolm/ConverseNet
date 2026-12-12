@@ -121,7 +121,7 @@ torch::autograd::variable_list padded_s1_reference_vjp(
     torch::autograd::variable_list result(6);
     if (!req.empty()) {
         auto out = padded_s1_reference(proxy[0], proxy[1], proxy[2], pad, pad_mode, eps);
-        auto grads = torch::autograd::grad({out}, req, {incoming}, create_graph, create_graph);
+        auto grads = torch::autograd::grad({out}, req, {incoming}, create_graph, create_graph, true);
         int j = 0;
         for (int i = 0; i < 3; ++i)
             if (ctx->needs_input_grad(i))
@@ -637,7 +637,7 @@ torch::autograd::variable_list alias_backward(
             auto out = spatial_half_reference(proxy[0], proxy[Nearest ? 0 : 1],
                                               proxy[wi], proxy[bi], scale, eps, false, Nearest);
             auto grads = torch::autograd::grad({out}, requested, {incoming},
-                                               create_graph, create_graph);
+                                               create_graph, create_graph, true);
             size_t j = 0;
             for (size_t i = 0; i < a.size(); ++i)
                 if (ctx->needs_input_grad(i))
@@ -941,12 +941,7 @@ class MixedSpatialFallbackTrain
             at::NoGradGuard no_grad;
             auto xf = x.to(at::kFloat);
             if (mode == 3) {
-                auto xp = apply_aten_pad2d(xf, pad, pad_mode);
-                const int64_t H = xp.size(2), W = xp.size(3);
-                auto full_out = spatial(xp, xp, weight, bias, 1, eps, dx_train);
-                out32 = pad > 0
-                    ? full_out.slice(-2, pad, H - pad).slice(-1, pad, W - pad).contiguous()
-                    : full_out;
+                out32 = padded_s1(xf, weight, bias, pad, pad_mode, eps, dx_train);
             } else if (mode == 2) {
                 out32 = nearest_spatial(xf, weight, bias, scale, eps, dx_train);
             } else if (mode == 0) {

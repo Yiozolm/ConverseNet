@@ -295,9 +295,12 @@ bool reproduces_aten(Plan& plan, Kind kind, int device, int64_t batch, int64_t h
 }
 
 // Must hold `mutex`. Returns the cached plan, creating it on first use.
+// Keyed by current CUDA stream so concurrent streams / CUDA Graphs never
+// contend on the same cufftHandle via cufftSetStream/cufftSetWorkArea.
 PlanPtr plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
                  const std::vector<int64_t>& info) {
-    PlanKey key{kind, device, batch, h, w};
+    const int64_t stream_id = c10::cuda::getCurrentCUDAStream(device).id();
+    PlanKey key{kind, device, stream_id, batch, h, w};
     key.insert(key.end(), info.begin(), info.end());
     auto& pc = plan_cache();
     auto found = pc.index.find(key);

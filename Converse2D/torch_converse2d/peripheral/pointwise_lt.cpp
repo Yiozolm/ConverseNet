@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #ifdef CONVERSE2D_WITH_CUDA
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -22,6 +24,9 @@ namespace converse2d::peripheral {
 namespace {
 
 bool cublaslt_enabled() {
+    // Timing-based cuBLASLt autotuning is non-deterministic across runs; fall
+    // back to ATen's deterministic GEMM contract when deterministic mode is on.
+    if (at::globalContext().deterministicAlgorithms()) return false;
     const char* v = std::getenv("CONVERSE2D_CUBLASLT");
     if (!v || !*v) return true;
     return !(v[0] == '0' && v[1] == '\0') &&
@@ -125,9 +130,13 @@ struct CachedAlgo {
     bool use_aten = false;
 };
 
+constexpr size_t kMaxLtCacheEntries = 512;
+
 struct LtCache {
+    using Entry = std::pair<GemmKey, CachedAlgo>;
     std::mutex mu;
-    std::unordered_map<GemmKey, CachedAlgo, GemmKeyHash> map;
+    std::list<Entry> lru;
+    std::unordered_map<GemmKey, std::list<Entry>::iterator, GemmKeyHash> map;
 };
 
 LtCache& lt_cache() {
@@ -176,7 +185,10 @@ bool run_lt_gemm(
         auto& cache = lt_cache();
         std::lock_guard<std::mutex> lk(cache.mu);
         auto it = cache.map.find(key);
-        if (it != cache.map.end()) chosen = it->second;
+        if (it != cache.map.end()) {
+            cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
+            chosen = it->second->second;
+        }
     }
     if (chosen.use_aten) return false;
 
@@ -376,7 +388,18 @@ bool run_lt_gemm(
 
             auto& cache = lt_cache();
             std::lock_guard<std::mutex> lk(cache.mu);
-            chosen = cache.map.try_emplace(key, chosen).first->second;
+            auto it = cache.map.find(key);
+            if (it != cache.map.end()) {
+                cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
+                chosen = it->second->second;
+            } else {
+                cache.lru.emplace_front(key, chosen);
+                cache.map.emplace(key, cache.lru.begin());
+                while (cache.lru.size() > kMaxLtCacheEntries) {
+                    cache.map.erase(cache.lru.back().first);
+                    cache.lru.pop_back();
+                }
+            }
             if (chosen.use_aten) return false;
         }
     }
@@ -531,6 +554,15 @@ void pointwise_lt_wgrad_acc(const at::Tensor& dy, const at::Tensor& x, at::Tenso
     }
 #endif
     (void)fallback_wgrad(dy, x, &acc);
+}
+
+void clear_pointwise_lt_cache() {
+#ifdef CONVERSE2D_WITH_CUDA
+    auto& cache = lt_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    cache.map.clear();
+    cache.lru.clear();
+#endif
 }
 
 } // namespace converse2d::peripheral

@@ -24,4 +24,7 @@ at::Tensor pointwise_lt_wgrad(const at::Tensor& dy, const at::Tensor& x);
 // In-place accumulate: acc[N, K] += dy[M, N]^T @ x[M, K] (acc is FP32).
 void pointwise_lt_wgrad_acc(const at::Tensor& dy, const at::Tensor& x, at::Tensor acc);
 
+// Clear the bounded cuBLASLt autotuner cache (wired into converse2d::clear_cache).
+void clear_pointwise_lt_cache();
+
 } // namespace converse2d::peripheral
