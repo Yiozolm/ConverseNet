@@ -14,13 +14,27 @@
 #include "peripheral/pointwise_wgrad.h"
 #include "training/half/half_training.h"
 #include "training/legacy_full/full_training.h"
+#ifdef CONVERSE2D_WITH_CUDA
+#include "training/legacy_full/fft_callbacks.h"
+#endif
 #include <torch/extension.h>
 
 static void clear_all_caches() {
     clear_fb_cache();
 #ifdef CONVERSE2D_WITH_CUDA
     converse2d::runtime::reset_l2_persistence();
+    converse2d::runtime::clear_plan_cache();
     converse2d::half_training::clear_half_training_cache();
+    converse2d::full_training::fft_callbacks::clear_plan_cache();
+#endif
+}
+
+static std::vector<int64_t> plan_cache_sizes() {
+#ifdef CONVERSE2D_WITH_CUDA
+    return {converse2d::runtime::plan_cache_size(),
+            converse2d::full_training::fft_callbacks::plan_cache_size()};
+#else
+    return {0, 0};
 #endif
 }
 
@@ -169,6 +183,7 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("end_graph_cache() -> Tensor[]");
     m.def("prewarm_min_lambda(Tensor bias, float eps) -> float");
     m.def("_column_half_smem(int h, int w, int scale=1, bool nearest=False, bool padded=False) -> int");
+    m.def("_plan_cache_sizes() -> int[]");
 }
 TORCH_LIBRARY_IMPL(converse2d, CompositeImplicitAutograd, m) {
     m.impl("forward", TORCH_FN(converse2d_forward));
@@ -274,5 +289,6 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
         return prewarm_min_lambda(bias, eps);
     });
     m.impl("_column_half_smem", TORCH_FN(column_half_smem));
+    m.impl("_plan_cache_sizes", TORCH_FN(plan_cache_sizes));
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

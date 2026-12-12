@@ -83,6 +83,12 @@ L2TilePlan plan_l2_tiling(int dev, int64_t planes, int64_t plane_bytes,
 void reset_l2_persistence();
 void reset_l2_persistence_dev(int dev);
 
+// Bounded LRU cuFFT plan cache management (live CUDA Graphs retain plans via
+// graph_cache_active tokens so eviction/clear never invalidates active replays).
+constexpr size_t kMaxRuntimePlans = 256;
+void clear_plan_cache();
+int64_t plan_cache_size();
+
 struct L2PersistGuard {
     cudaStream_t stream = nullptr;
     bool active = false;

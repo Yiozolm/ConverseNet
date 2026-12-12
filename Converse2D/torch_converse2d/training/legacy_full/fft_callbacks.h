@@ -20,4 +20,7 @@ at::Tensor ifft2_scaled(const at::Tensor& z);
 bool ready_crop_embed(const at::Tensor& gradient, int64_t c, int64_t h, int64_t w, int64_t pad);
 at::Tensor crop_embed_fft2_scaled(const at::Tensor& gradient, int64_t c, int64_t h, int64_t w,
                                   int64_t pad);
+constexpr size_t kMaxCallbackPlans = 128;
+void clear_plan_cache();
+int64_t plan_cache_size();
 } // namespace converse2d::full_training::fft_callbacks

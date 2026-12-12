@@ -18,6 +18,17 @@ uint64_t transfer_clock = 0;
 thread_local bool graph_cache_active = false;
 thread_local std::list<CacheEntry> graph_cache;
 thread_local std::list<TransferEntry> graph_transfers;
+thread_local std::vector<at::Tensor> graph_resources;
+thread_local uint64_t graph_scope_counter = 0;
+
+uint64_t current_graph_cache_scope() {
+    return graph_cache_active ? graph_scope_counter : 0;
+}
+
+void retain_graph_resource(at::Tensor token) {
+    if (graph_cache_active && token.defined())
+        graph_resources.push_back(std::move(token));
+}
 
 } // namespace converse2d::cache
 using at::Tensor;
@@ -101,6 +112,8 @@ void begin_graph_cache() {
     graph_cache.clear();
     graph_transfers.clear();
     graph_min_lambdas.clear();
+    graph_resources.clear();
+    ++graph_scope_counter;
     graph_cache_active = true;
 }
 
@@ -127,9 +140,12 @@ std::vector<Tensor> end_graph_cache() {
         if (entry.uz.defined())
             owned.push_back(entry.uz);
     }
+    for (auto &token : graph_resources)
+        owned.push_back(std::move(token));
     graph_cache.clear();
     graph_transfers.clear();
     graph_min_lambdas.clear();
+    graph_resources.clear();
     graph_cache_active = false;
     return owned;
 }

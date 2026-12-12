@@ -133,3 +133,24 @@ class FFTCallbacksCUDA(CUDATestCase):
             out.mul_(2.0)
             results.append((out, *torch.autograd.grad(out, (x, weight, bias), upstream.cuda().to(dtype))))
         assert_budget(self, *results)
+
+    def test_callback_plan_cache_bounded_and_cleared(self):
+        ops = torch.ops.converse2d
+        ops.clear_cache()
+        self.assertEqual(ops._plan_cache_sizes(), [0, 0])
+        # Each distinct shape admits LoadReal + StoreScaled (+ VJP plans),
+        # crossing kMaxCallbackPlans (128) well within 70 shapes.
+        w = torch.full((1, 1, 3, 3), 1.0 / 9.0, device="cuda", requires_grad=True)
+        b = torch.zeros((1, 1, 1, 1), device="cuda", requires_grad=True)
+        peak = 0
+        for i in range(70):
+            h = 16 + i
+            x = torch.randn((1, 1, h, 18), device="cuda", requires_grad=True)
+            out = ops.forward(x, x, w, b, 1, 1e-5)
+            out.sum().backward()
+            cb_size = ops._plan_cache_sizes()[1]
+            peak = max(peak, cb_size)
+            self.assertLessEqual(cb_size, 128)
+        self.assertGreater(peak, 0)
+        ops.clear_cache()
+        self.assertEqual(ops._plan_cache_sizes(), [0, 0])

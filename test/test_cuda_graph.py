@@ -368,6 +368,39 @@ class CUDAGraphTests(CUDATestCase):
         self.compare()
         self.assertEqual(self.runner.captures, 1)
 
+    def test_runtime_plan_cache_bounded_and_graph_survives_clear_cache(self):
+        ops = torch.ops.converse2d
+        ops.clear_cache()
+        self.assertEqual(ops._plan_cache_sizes(), [0, 0])
+
+        # Capture a USRNetCUDAGraph on a shape that creates runtime cuFFT plans,
+        # clear the global plan cache, and verify the live graph still replays
+        # bit-for-bit identically (retained via graph-owned plan tokens).
+        with torch.inference_mode():
+            x = torch.rand((1, 3, 20, 22), device='cuda')
+            first = self.runner(x, self.k, 2)
+            self.assertGreater(ops._plan_cache_sizes()[0], 0)
+            ops.clear_cache()
+            self.assertEqual(ops._plan_cache_sizes(), [0, 0])
+            changed = x.mul(0.5)
+            replayed = self.runner(changed, self.k, 2)
+            self.assert_bytes_equal(first, self.model(x, self.k, 2), 'captured before clear')
+            self.assert_bytes_equal(replayed, self.model(changed, self.k, 2), 'replay after clear')
+
+        # Exercise > kMaxRuntimePlans (256) distinct shapes to trigger LRU eviction.
+        w = torch.full((1, 1, 3, 3), 1.0 / 9.0, device='cuda', requires_grad=True)
+        b = torch.zeros((1, 1, 1, 1), device='cuda', requires_grad=True)
+        with torch.no_grad():
+            for i in range(270):
+                h = 17 + i
+                inp = torch.randn((1, 1, h, 17), device='cuda')
+                out = ops.forward(inp, inp, w, b, 1, 1e-5)
+                self.assertEqual(out.shape, inp.shape)
+                self.assertLessEqual(ops._plan_cache_sizes()[0], 256)
+        self.assertEqual(ops._plan_cache_sizes()[0], 256)
+        ops.clear_cache()
+        self.assertEqual(ops._plan_cache_sizes(), [0, 0])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

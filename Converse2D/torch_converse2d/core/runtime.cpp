@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "cache.h"
 #include "cufftdx_row_tma.h"
 #include "fp32_math.cuh"
 #include "mixed_io.h"
@@ -19,8 +20,12 @@
 #include <algorithm>
 #include <array>
 #include <exception>
+#include <list>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 #endif
 
@@ -137,12 +142,79 @@ enum Kind : int64_t {
 
 struct Plan {
     bool ok = false;
+    int device = -1;
     cufftHandle handle = 0;
     size_t workspace = 0;
+
+    ~Plan() {
+        if (!handle)
+            return;
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
+            return; // CUDA runtime already unloading at process shutdown
+        c10::cuda::OptionalCUDAGuard guard;
+        if (device >= 0 && device < count)
+            guard.set_device(at::Device(at::kCUDA, device));
+        if (c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
+            c10::cuda::CaptureStatus::None) {
+            cudaDeviceSynchronize();
+            cudaGetLastError();
+        }
+        cufftDestroy(handle);
+        cudaGetLastError();
+    }
 };
 
+using PlanKey = std::vector<int64_t>;
+using PlanPtr = std::shared_ptr<Plan>;
+
+struct PlanCache {
+    using Entry = std::pair<PlanKey, PlanPtr>;
+    std::list<Entry> lru;
+    std::map<PlanKey, std::list<Entry>::iterator> index;
+    // Plans captured inside unmanaged raw torch.cuda.CUDAGraph() scopes
+    // (outside begin_graph_cache/end_graph_cache) have unknown caller lifetime
+    // and must never have cufftDestroy called while those graphs might replay.
+    std::unordered_set<const Plan *> raw_pinned_ptrs;
+    std::vector<PlanPtr> raw_pinned;
+};
+
+// Heap-allocated so process exit never calls CUDA APIs during static teardown.
+PlanCache &plan_cache() {
+    static auto *cache = new PlanCache();
+    return *cache;
+}
+
 std::mutex mutex;
-std::map<std::vector<int64_t>, Plan> plans;
+
+void retain_plan_for_graph(const PlanPtr &plan) {
+    if (!plan || !plan->ok || !plan->handle)
+        return;
+    const uint64_t scope = converse2d::cache::current_graph_cache_scope();
+    if (!scope) {
+        if (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+            c10::cuda::CaptureStatus::None) {
+            auto &pc = plan_cache();
+            if (pc.raw_pinned_ptrs.insert(plan.get()).second)
+                pc.raw_pinned.push_back(plan);
+        }
+        return;
+    }
+    thread_local uint64_t tls_scope = 0;
+    thread_local std::unordered_set<const Plan *> tls_retained;
+    if (tls_scope != scope) {
+        tls_retained.clear();
+        tls_scope = scope;
+    }
+    if (!tls_retained.insert(plan.get()).second)
+        return;
+    auto *holder = new PlanPtr(plan);
+    auto token = at::from_blob(
+        holder, {0},
+        [holder](void *) { delete holder; },
+        at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    converse2d::cache::retain_graph_resource(std::move(token));
+}
 
 void bind_plan(Plan &plan, cudaStream_t stream, void *ws_ptr) {
     TORCH_CHECK(cufftSetStream(plan.handle, stream) == CUFFT_SUCCESS &&
@@ -195,54 +267,69 @@ bool reproduces_irfft2(Plan &plan, int device, int64_t batch, int64_t h,
 // Must hold `mutex`. Returns the cached plan, creating it on first use.
 // Keyed by current CUDA stream so concurrent streams / CUDA Graphs never
 // contend on the same cufftHandle via cufftSetStream/cufftSetWorkArea.
-Plan &plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
-               int64_t pitch) {
+PlanPtr plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
+                 int64_t pitch) {
     const int64_t stream_id = c10::cuda::getCurrentCUDAStream(device).id();
-    const std::vector<int64_t> key{kind, device, stream_id, batch, h, w, pitch};
-    auto found = plans.find(key);
-    if (found != plans.end())
-        return found->second;
+    const PlanKey key{kind, device, stream_id, batch, h, w, pitch};
+    auto &pc = plan_cache();
+    auto found = pc.index.find(key);
+    if (found != pc.index.end()) {
+        pc.lru.splice(pc.lru.begin(), pc.lru, found->second);
+        const PlanPtr &hit = found->second->second;
+        retain_plan_for_graph(hit);
+        return hit;
+    }
     // No allocation is legal during stream capture; leave it to the caller's
     // fallback without caching, so the plan can still be created later.
-    static Plan unavailable;
+    static const PlanPtr unavailable = std::make_shared<Plan>();
     if (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
         c10::cuda::CaptureStatus::None)
         return unavailable;
-    Plan plan;
-    bool ok = cufftCreate(&plan.handle) == CUFFT_SUCCESS &&
-              cufftSetAutoAllocation(plan.handle, 0) == CUFFT_SUCCESS;
+    auto plan = std::make_shared<Plan>();
+    plan->device = device;
+    bool ok = cufftCreate(&plan->handle) == CUFFT_SUCCESS &&
+              cufftSetAutoAllocation(plan->handle, 0) == CUFFT_SUCCESS;
     if (ok && (kind == InverseHalf || kind == C2RPlain)) {
         // ATen's simple-layout plan: null embeds, unit stride, dense batch.
         long long n[2] = {h, w};
-        ok = cufftXtMakePlanMany(plan.handle, 2, n, nullptr, 1, h * (w / 2 + 1),
+        ok = cufftXtMakePlanMany(plan->handle, 2, n, nullptr, 1, h * (w / 2 + 1),
                                  CUDA_C_32F, nullptr, 1, h * w, CUDA_R_32F, batch,
-                                 &plan.workspace, CUDA_C_32F) == CUFFT_SUCCESS;
+                                 &plan->workspace, CUDA_C_32F) == CUFFT_SUCCESS;
         if (ok && kind == InverseHalf)
-            ok = reproduces_irfft2(plan, device, batch, h, w);
+            ok = reproduces_irfft2(*plan, device, batch, h, w);
     } else if (ok && kind == R2C) {
         long long n[2] = {h, w};
-        ok = cufftXtMakePlanMany(plan.handle, 2, n, nullptr, 1, h * w,
+        ok = cufftXtMakePlanMany(plan->handle, 2, n, nullptr, 1, h * w,
                                  CUDA_R_32F, nullptr, 1, h * (w / 2 + 1),
-                                 CUDA_C_32F, batch, &plan.workspace,
+                                 CUDA_C_32F, batch, &plan->workspace,
                                  CUDA_C_32F) == CUFFT_SUCCESS;
     } else if (ok) {
         long long n[1] = {w}, real[1] = {w}, complex[1] = {pitch};
         ok = kind == RowsForward
-                 ? cufftXtMakePlanMany(plan.handle, 1, n, real, 1, w, CUDA_R_32F,
+                 ? cufftXtMakePlanMany(plan->handle, 1, n, real, 1, w, CUDA_R_32F,
                                        complex, 1, pitch, CUDA_C_32F, batch,
-                                       &plan.workspace, CUDA_C_32F) == CUFFT_SUCCESS
-                 : cufftXtMakePlanMany(plan.handle, 1, n, complex, 1, pitch,
+                                       &plan->workspace, CUDA_C_32F) == CUFFT_SUCCESS
+                 : cufftXtMakePlanMany(plan->handle, 1, n, complex, 1, pitch,
                                        CUDA_C_32F, real, 1, w, CUDA_R_32F, batch,
-                                       &plan.workspace, CUDA_C_32F) == CUFFT_SUCCESS;
+                                       &plan->workspace, CUDA_C_32F) == CUFFT_SUCCESS;
     }
     if (!ok) {
         cudaGetLastError();
-        if (plan.handle)
-            cufftDestroy(plan.handle);
-        plan = Plan();
+        if (plan->handle) {
+            cufftDestroy(plan->handle);
+            plan->handle = 0;
+        }
+        plan->workspace = 0;
     }
-    plan.ok = ok;
-    return plans.emplace(key, plan).first->second;
+    plan->ok = ok;
+    pc.lru.emplace_front(key, plan);
+    pc.index.emplace(key, pc.lru.begin());
+    while (pc.lru.size() > kMaxRuntimePlans) {
+        pc.index.erase(pc.lru.back().first);
+        pc.lru.pop_back();
+    }
+    retain_plan_for_graph(plan);
+    return plan;
 }
 } // namespace
 
@@ -298,6 +385,30 @@ void reset_l2_persistence() {
         if (g_l2_set_aside[dev].load(std::memory_order_acquire) != 0)
             reset_l2_persistence_dev(dev);
     }
+}
+
+void clear_plan_cache() {
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+        c10::cuda::CaptureStatus::None)
+        return;
+    std::vector<PlanPtr> doomed;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto &pc = plan_cache();
+        doomed.reserve(pc.lru.size());
+        for (auto &entry : pc.lru)
+            doomed.push_back(std::move(entry.second));
+        pc.index.clear();
+        pc.lru.clear();
+    }
+    // Destroy evicted plans outside the mutex; any live CUDA Graph retains its
+    // own PlanPtr until graph reset.
+    doomed.clear();
+}
+
+int64_t plan_cache_size() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return static_cast<int64_t>(plan_cache().lru.size());
 }
 
 int64_t l2_whole_budget(const HardwareProfile &hw) {
@@ -418,11 +529,11 @@ at::Tensor own_rfft2(const at::Tensor &x) {
     auto out = at::empty({source.size(0), source.size(1), h, w / 2 + 1},
                          source.options().dtype(at::kComplexFloat));
     std::lock_guard<std::mutex> lock(mutex);
-    auto &plan = plan_for(R2C, source.get_device(),
-                          source.size(0) * source.size(1), h, w, 0);
-    if (!plan.ok)
+    auto plan = plan_for(R2C, source.get_device(),
+                         source.size(0) * source.size(1), h, w, 0);
+    if (!plan->ok)
         return at::fft_rfft2(x).contiguous();
-    execute(plan, source.data_ptr(), out.data_ptr(), CUFFT_FORWARD, source);
+    execute(*plan, source.data_ptr(), out.data_ptr(), CUFFT_FORWARD, source);
     return out;
 }
 
@@ -431,11 +542,11 @@ at::Tensor irfft2_unnormalized(at::Tensor z, int64_t h, int64_t w) {
         z.size(2) == h && z.size(3) == w / 2 + 1) {
         c10::cuda::CUDAGuard guard(z.device());
         std::lock_guard<std::mutex> lock(mutex);
-        auto &plan = plan_for(InverseHalf, z.get_device(), z.size(0) * z.size(1), h, w, 0);
-        if (plan.ok) {
+        auto plan = plan_for(InverseHalf, z.get_device(), z.size(0) * z.size(1), h, w, 0);
+        if (plan->ok) {
             RECORD_FUNCTION("converse2d::irfft2_unnormalized", std::vector<c10::IValue>());
             auto out = at::empty({z.size(0), z.size(1), h, w}, z.options().dtype(at::kFloat));
-            execute(plan, z.data_ptr(), out.data_ptr(), CUFFT_INVERSE, z);
+            execute(*plan, z.data_ptr(), out.data_ptr(), CUFFT_INVERSE, z);
             return out;
         }
     }
@@ -450,12 +561,12 @@ at::Tensor direct_irfft2_unscaled(at::Tensor z, int64_t w) {
     if (zc.scalar_type() == at::kComplexFloat && zc.dim() == 4 &&
         zc.size(3) == w / 2 + 1) {
         std::lock_guard<std::mutex> lock(mutex);
-        auto &plan = plan_for(C2RPlain, zc.get_device(),
-                              zc.size(0) * zc.size(1), h, w, 0);
-        if (plan.ok) {
+        auto plan = plan_for(C2RPlain, zc.get_device(),
+                             zc.size(0) * zc.size(1), h, w, 0);
+        if (plan->ok) {
             auto out = at::empty({zc.size(0), zc.size(1), h, w},
                                  zc.options().dtype(at::kFloat));
-            execute(plan, zc.data_ptr(), out.data_ptr(), CUFFT_INVERSE, zc);
+            execute(*plan, zc.data_ptr(), out.data_ptr(), CUFFT_INVERSE, zc);
             return out;
         }
     }
@@ -465,39 +576,39 @@ at::Tensor direct_irfft2_unscaled(at::Tensor z, int64_t w) {
 
 bool rows_ready(int device, int64_t rows, int64_t w, int64_t pitch) {
     std::lock_guard<std::mutex> lock(mutex);
-    return plan_for(RowsForward, device, rows, 1, w, pitch).ok &&
-           plan_for(RowsInverse, device, rows, 1, w, pitch).ok;
+    return plan_for(RowsForward, device, rows, 1, w, pitch)->ok &&
+           plan_for(RowsInverse, device, rows, 1, w, pitch)->ok;
 }
 
 void rows_forward(const at::Tensor &x, at::Tensor &z, int64_t w, int64_t pitch) {
     std::lock_guard<std::mutex> lock(mutex);
-    auto &plan = plan_for(RowsForward, x.get_device(), x.numel() / w, 1, w, pitch);
-    TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
-    execute(plan, x.const_data_ptr(), z.data_ptr(), CUFFT_FORWARD, x);
+    auto plan = plan_for(RowsForward, x.get_device(), x.numel() / w, 1, w, pitch);
+    TORCH_CHECK(plan->ok, "fixed filter row plan unavailable");
+    execute(*plan, x.const_data_ptr(), z.data_ptr(), CUFFT_FORWARD, x);
 }
 
 void rows_inverse(at::Tensor &z, at::Tensor &out, int64_t w, int64_t pitch) {
     std::lock_guard<std::mutex> lock(mutex);
-    auto &plan = plan_for(RowsInverse, out.get_device(), out.numel() / w, 1, w, pitch);
-    TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
+    auto plan = plan_for(RowsInverse, out.get_device(), out.numel() / w, 1, w, pitch);
+    TORCH_CHECK(plan->ok, "fixed filter row plan unavailable");
     // C2R overwrites z, the caller's own temporary.
-    execute(plan, z.data_ptr(), out.data_ptr(), CUFFT_INVERSE, z);
+    execute(*plan, z.data_ptr(), out.data_ptr(), CUFFT_INVERSE, z);
 }
 
 void rows_forward_ptr(const float *x, void *z, int device, int64_t rows,
                       int64_t w, int64_t pitch, const at::Tensor &like) {
     std::lock_guard<std::mutex> lock(mutex);
-    auto &plan = plan_for(RowsForward, device, rows, 1, w, pitch);
-    TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
-    execute(plan, x, z, CUFFT_FORWARD, like);
+    auto plan = plan_for(RowsForward, device, rows, 1, w, pitch);
+    TORCH_CHECK(plan->ok, "fixed filter row plan unavailable");
+    execute(*plan, x, z, CUFFT_FORWARD, like);
 }
 
 void rows_inverse_ptr(void *z, float *out, int device, int64_t rows, int64_t w,
                       int64_t pitch, const at::Tensor &like) {
     std::lock_guard<std::mutex> lock(mutex);
-    auto &plan = plan_for(RowsInverse, device, rows, 1, w, pitch);
-    TORCH_CHECK(plan.ok, "fixed filter row plan unavailable");
-    execute(plan, z, out, CUFFT_INVERSE, like);
+    auto plan = plan_for(RowsInverse, device, rows, 1, w, pitch);
+    TORCH_CHECK(plan->ok, "fixed filter row plan unavailable");
+    execute(*plan, z, out, CUFFT_INVERSE, like);
 }
 
 bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
@@ -544,15 +655,15 @@ bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
     const int64_t count_tail = (planes - 1) % chunk + 1;
 
     std::lock_guard<std::mutex> lock(mutex);
-    auto &fwd_main = plan_for(RowsForward, dev, count_main * H, 1, W, pitch);
-    auto &inv_main = plan_for(RowsInverse, dev, count_main * H, 1, W, pitch);
-    if (!fwd_main.ok || !inv_main.ok)
+    PlanPtr fwd_main = plan_for(RowsForward, dev, count_main * H, 1, W, pitch);
+    PlanPtr inv_main = plan_for(RowsInverse, dev, count_main * H, 1, W, pitch);
+    if (!fwd_main->ok || !inv_main->ok)
         return false;
-    Plan *fwd_tail = &fwd_main, *inv_tail = &inv_main;
-    size_t max_ws = std::max(fwd_main.workspace, inv_main.workspace);
+    PlanPtr fwd_tail = fwd_main, inv_tail = inv_main;
+    size_t max_ws = std::max(fwd_main->workspace, inv_main->workspace);
     if (count_tail != count_main) {
-        fwd_tail = &plan_for(RowsForward, dev, count_tail * H, 1, W, pitch);
-        inv_tail = &plan_for(RowsInverse, dev, count_tail * H, 1, W, pitch);
+        fwd_tail = plan_for(RowsForward, dev, count_tail * H, 1, W, pitch);
+        inv_tail = plan_for(RowsInverse, dev, count_tail * H, 1, W, pitch);
         if (!fwd_tail->ok || !inv_tail->ok)
             return false;
         max_ws = std::max(max_ws, std::max(fwd_tail->workspace, inv_tail->workspace));
@@ -561,8 +672,8 @@ bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
                                  x.options().dtype(at::kByte))
                      : at::Tensor();
     void *ws_ptr = max_ws ? ws.data_ptr() : nullptr;
-    bind_plan(fwd_main, stream, ws_ptr);
-    bind_plan(inv_main, stream, ws_ptr);
+    bind_plan(*fwd_main, stream, ws_ptr);
+    bind_plan(*inv_main, stream, ws_ptr);
     if (count_tail != count_main) {
         bind_plan(*fwd_tail, stream, ws_ptr);
         bind_plan(*inv_tail, stream, ws_ptr);
@@ -579,8 +690,8 @@ bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
         float *target = out.data_ptr<float>();
         for (int64_t first = 0; first < planes; first += chunk) {
             const int64_t count = std::min(chunk, planes - first);
-            Plan &forward = (count == count_main) ? fwd_main : *fwd_tail;
-            Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
+            Plan &forward = (count == count_main) ? *fwd_main : *fwd_tail;
+            Plan &inverse = (count == count_main) ? *inv_main : *inv_tail;
             execute_bound(forward, source + first * H * W, z.data_ptr(), CUFFT_FORWARD);
             col_cb(z.data_ptr(), count, first, false, stream);
             // C2R overwrites z, this call's own temporary.
@@ -595,8 +706,8 @@ bool run_fixed_s1_row_column(const at::Tensor &x, at::Tensor &out,
         for (int64_t first = 0; first < planes; first += chunk) {
             const int64_t count = std::min(chunk, planes - first);
             const int64_t elems = count * H * W;
-            Plan &forward = (count == count_main) ? fwd_main : *fwd_tail;
-            Plan &inverse = (count == count_main) ? inv_main : *inv_tail;
+            Plan &forward = (count == count_main) ? *fwd_main : *fwd_tail;
+            Plan &inverse = (count == count_main) ? *inv_main : *inv_tail;
             C10_CUDA_CHECK(launch_cast_to_fp32(
                 src_bytes + first * H * W * eb, io_ptr, elems, io_dt, stream));
             execute_bound(forward, io_ptr, z.data_ptr(), CUFFT_FORWARD);
@@ -691,25 +802,25 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
     }
 
     std::lock_guard<std::mutex> lock(mutex);
-    Plan *fwd_main = (nearest || use_hr_row_dx)
-                         ? nullptr
-                         : &plan_for(RowsForward, dev, count_main * Hs, 1, Ws, pitch);
-    Plan *inv_main = use_hr_row_dx
-                         ? nullptr
-                         : &plan_for(RowsInverse, dev, count_main * Hs, 1, Ws, pitch);
+    PlanPtr fwd_main = (nearest || use_hr_row_dx)
+                           ? PlanPtr()
+                           : plan_for(RowsForward, dev, count_main * Hs, 1, Ws, pitch);
+    PlanPtr inv_main = use_hr_row_dx
+                           ? PlanPtr()
+                           : plan_for(RowsInverse, dev, count_main * Hs, 1, Ws, pitch);
     if ((fwd_main && !fwd_main->ok) || (inv_main && !inv_main->ok))
         return false;
-    Plan *r2c_main = nullptr, *r2c_tail = nullptr;
+    PlanPtr r2c_main, r2c_tail;
     if (chunked_lr) {
-        r2c_main = &plan_for(R2C, dev, count_main, H, W, 0);
+        r2c_main = plan_for(R2C, dev, count_main, H, W, 0);
         if (!r2c_main->ok) {
             if (!capture_lr_fft)
                 return false;
-            r2c_main = nullptr;
+            r2c_main.reset();
         }
         r2c_tail = r2c_main;
     }
-    Plan *fwd_tail = fwd_main, *inv_tail = inv_main;
+    PlanPtr fwd_tail = fwd_main, inv_tail = inv_main;
     size_t max_ws = inv_main ? inv_main->workspace : 0;
     if (fwd_main)
         max_ws = std::max(max_ws, fwd_main->workspace);
@@ -717,9 +828,9 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
         max_ws = std::max(max_ws, r2c_main->workspace);
     if (count_tail != count_main) {
         if (!nearest && !use_hr_row_dx)
-            fwd_tail = &plan_for(RowsForward, dev, count_tail * Hs, 1, Ws, pitch);
+            fwd_tail = plan_for(RowsForward, dev, count_tail * Hs, 1, Ws, pitch);
         if (!use_hr_row_dx)
-            inv_tail = &plan_for(RowsInverse, dev, count_tail * Hs, 1, Ws, pitch);
+            inv_tail = plan_for(RowsInverse, dev, count_tail * Hs, 1, Ws, pitch);
         if ((fwd_tail && !fwd_tail->ok) || (inv_tail && !inv_tail->ok))
             return false;
         if (inv_tail)
@@ -727,13 +838,13 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
         if (fwd_tail)
             max_ws = std::max(max_ws, fwd_tail->workspace);
         if (chunked_lr) {
-            r2c_tail = &plan_for(R2C, dev, count_tail, H, W, 0);
+            r2c_tail = plan_for(R2C, dev, count_tail, H, W, 0);
             if (r2c_tail->ok) {
                 max_ws = std::max(max_ws, r2c_tail->workspace);
             } else {
                 if (!capture_lr_fft)
                     return false;
-                r2c_tail = nullptr;
+                r2c_tail.reset();
             }
         }
     }
@@ -820,7 +931,7 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
             const int64_t count = std::min(chunk, planes - first);
             C10_CUDA_CHECK(launch_cast_to_fp32(
                 x_bytes + first * H * W * eb, lr_ptr, count * H * W, io_dt, stream));
-            Plan *r2c = (count == count_main) ? r2c_main : r2c_tail;
+            Plan *r2c = (count == count_main) ? r2c_main.get() : r2c_tail.get();
             at::Tensor fy_capture;
             const void *fy_ptr = nullptr;
             if (r2c) {
@@ -920,7 +1031,7 @@ int64_t train_chunk_size(int64_t chunk, int64_t planes, int64_t H, int64_t W,
 }
 
 struct TrainRowPlans {
-    Plan *fwd[2]{}, *inv[2]{};
+    PlanPtr fwd[2]{}, inv[2]{};
     at::Tensor workspace;
 
     // The caller holds `mutex` until the last execution using these bindings.
@@ -929,12 +1040,12 @@ struct TrainRowPlans {
         const int64_t counts[] = {chunk, tail};
         size_t bytes = 0;
         for (int i = 0; i < (chunk == tail ? 1 : 2); ++i) {
-            fwd[i] = &plan_for(RowsForward, x.get_device(), counts[i] * H, 1, W, pitch);
+            fwd[i] = plan_for(RowsForward, x.get_device(), counts[i] * H, 1, W, pitch);
             if (!fwd[i]->ok)
                 return false;
             bytes = std::max(bytes, fwd[i]->workspace);
             if (need_inverse) {
-                inv[i] = &plan_for(RowsInverse, x.get_device(), counts[i] * H, 1, W, pitch);
+                inv[i] = plan_for(RowsInverse, x.get_device(), counts[i] * H, 1, W, pitch);
                 if (!inv[i]->ok)
                     return false;
                 bytes = std::max(bytes, inv[i]->workspace);
@@ -954,7 +1065,7 @@ struct TrainRowPlans {
 
 struct AliasTrainPlans {
     enum Pass { HrForward, HrInverse, LrForward, LrInverse, Count };
-    Plan *plans[2][Count]{};
+    PlanPtr plans[2][Count]{};
     at::Tensor workspace;
 
     bool bind(const at::Tensor &x, int64_t Hs, int64_t Ws, int64_t pitch,
@@ -971,20 +1082,20 @@ struct AliasTrainPlans {
                 if (!required[pass])
                     continue;
                 const bool rows = pass < LrForward;
-                auto &plan = plan_for(kinds[pass], dev,
-                                      rows ? counts[i] * Hs : counts[i],
-                                      rows ? 1 : H, rows ? Ws : W,
-                                      rows ? pitch : 0);
-                if (!plan.ok)
+                auto plan = plan_for(kinds[pass], dev,
+                                     rows ? counts[i] * Hs : counts[i],
+                                     rows ? 1 : H, rows ? Ws : W,
+                                     rows ? pitch : 0);
+                if (!plan->ok)
                     return false;
-                plans[i][pass] = &plan;
-                bytes = std::max(bytes, plan.workspace);
+                bytes = std::max(bytes, plan->workspace);
+                plans[i][pass] = std::move(plan);
             }
         }
         if (bytes)
             workspace = at::empty({static_cast<int64_t>(bytes)}, x.options().dtype(at::kByte));
         for (int i = 0; i < variants; ++i)
-            for (auto *plan : plans[i])
+            for (const auto &plan : plans[i])
                 if (plan)
                     bind_plan(*plan, stream, bytes ? workspace.data_ptr() : nullptr);
         return true;

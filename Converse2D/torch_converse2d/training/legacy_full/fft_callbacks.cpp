@@ -1,5 +1,6 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "fft_callbacks.h"
+#include "../../core/cache.h"
 
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/core/grad_mode.h>
@@ -11,9 +12,13 @@
 #include <nvrtc.h>
 
 #include <cstdlib>
+#include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace converse2d::full_training::fft_callbacks {
@@ -85,13 +90,89 @@ enum Kind : int64_t { LoadReal = 1, LoadCircular = 2, StoreScaled = 3, CropEmbed
 
 struct Plan {
     bool ok = false;
+    int device = -1;
     cufftHandle handle = 0;
     size_t workspace = 0;
+    std::vector<void*> info_ptrs;
+
+    void release_resources() {
+        if (!handle && info_ptrs.empty())
+            return;
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+            handle = 0;
+            info_ptrs.clear();
+            return;
+        }
+        c10::cuda::OptionalCUDAGuard guard;
+        if (device >= 0 && device < count)
+            guard.set_device(at::Device(at::kCUDA, device));
+        if (c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
+            c10::cuda::CaptureStatus::None) {
+            cudaDeviceSynchronize();
+            cudaGetLastError();
+        }
+        if (handle) {
+            cufftDestroy(handle);
+            handle = 0;
+        }
+        for (void* ptr : info_ptrs)
+            if (ptr)
+                cudaFree(ptr);
+        info_ptrs.clear();
+        cudaGetLastError();
+    }
+
+    ~Plan() { release_resources(); }
 };
 
+using PlanKey = std::vector<int64_t>;
+using PlanPtr = std::shared_ptr<Plan>;
+
+struct CallbackPlanCache {
+    using Entry = std::pair<PlanKey, PlanPtr>;
+    std::list<Entry> lru;
+    std::map<PlanKey, std::list<Entry>::iterator> index;
+    std::unordered_set<const Plan*> raw_pinned_ptrs;
+    std::vector<PlanPtr> raw_pinned;
+};
+
+// Heap-allocated so process exit never touches CUDA during static teardown.
+CallbackPlanCache& plan_cache() {
+    static auto* cache = new CallbackPlanCache();
+    return *cache;
+}
+
 std::mutex mutex;
-std::map<std::vector<int64_t>, Plan> plans;
 std::map<int, std::string> lto_ir;  // per device architecture; empty = unavailable
+
+void retain_plan_for_graph(const PlanPtr& plan) {
+    if (!plan || !plan->ok || !plan->handle)
+        return;
+    const uint64_t scope = converse2d::cache::current_graph_cache_scope();
+    if (!scope) {
+        if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
+            auto& pc = plan_cache();
+            if (pc.raw_pinned_ptrs.insert(plan.get()).second)
+                pc.raw_pinned.push_back(plan);
+        }
+        return;
+    }
+    thread_local uint64_t tls_scope = 0;
+    thread_local std::unordered_set<const Plan*> tls_retained;
+    if (tls_scope != scope) {
+        tls_retained.clear();
+        tls_scope = scope;
+    }
+    if (!tls_retained.insert(plan.get()).second)
+        return;
+    auto* holder = new PlanPtr(plan);
+    auto token = at::from_blob(
+        holder, {0},
+        [holder](void*) { delete holder; },
+        at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    converse2d::cache::retain_graph_resource(std::move(token));
+}
 
 // CONVERSE2D_FFT_CALLBACKS: unset or "1" enables every site, "0" none, and a
 // comma list of real,circular,inverse,crop_embed enables only those sites.
@@ -135,7 +216,7 @@ const std::string& compiled(int device) {
     return lto_ir.emplace(arch, std::move(ir)).first->second;
 }
 
-// Persistent device copy for callerInfo; plans live for the process.
+// Device copy for callerInfo, tracked in `Plan::info_ptrs` and freed with the plan.
 void* device_info(const void* host, size_t bytes) {
     void* ptr = nullptr;
     if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
@@ -150,13 +231,17 @@ void* device_info(const void* host, size_t bytes) {
     return ptr;
 }
 
-bool attach(cufftHandle handle, const std::string& ir, const char* symbol, cufftXtCallbackType type,
+bool attach(Plan& plan, const std::string& ir, const char* symbol, cufftXtCallbackType type,
             const void* info, size_t bytes) {
     void* device = nullptr;
-    if (info && !(device = device_info(info, bytes)))
-        return false;
+    if (info) {
+        device = device_info(info, bytes);
+        if (!device)
+            return false;
+        plan.info_ptrs.push_back(device);
+    }
     void* infos[1] = {device};
-    return cufftXtSetJITCallback(handle, symbol, ir.data(), ir.size(), type,
+    return cufftXtSetJITCallback(plan.handle, symbol, ir.data(), ir.size(), type,
                                  device ? infos : nullptr) == CUFFT_SUCCESS;
 }
 
@@ -210,49 +295,62 @@ bool reproduces_aten(Plan& plan, Kind kind, int device, int64_t batch, int64_t h
 }
 
 // Must hold `mutex`. Returns the cached plan, creating it on first use.
-Plan& plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
-               const std::vector<int64_t>& info) {
-    std::vector<int64_t> key{kind, device, batch, h, w};
+PlanPtr plan_for(Kind kind, int device, int64_t batch, int64_t h, int64_t w,
+                 const std::vector<int64_t>& info) {
+    PlanKey key{kind, device, batch, h, w};
     key.insert(key.end(), info.begin(), info.end());
-    auto found = plans.find(key);
-    if (found != plans.end())
-        return found->second;
+    auto& pc = plan_cache();
+    auto found = pc.index.find(key);
+    if (found != pc.index.end()) {
+        pc.lru.splice(pc.lru.begin(), pc.lru, found->second);
+        const PlanPtr& hit = found->second->second;
+        retain_plan_for_graph(hit);
+        return hit;
+    }
     // No allocation is legal during stream capture; leave capture to ATen
     // without caching, so the plan can still be created outside capture.
-    static Plan unavailable;
+    static const PlanPtr unavailable = std::make_shared<Plan>();
     if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None)
         return unavailable;
-    Plan plan;
-    if (batch * h * w > 0xffffffffLL)  // callback offsets are decomposed in 32 bits
-        return plans.emplace(key, plan).first->second;
-    const auto& ir = compiled(device);
-    if (!ir.empty() && cufftCreate(&plan.handle) == CUFFT_SUCCESS) {
-        // ATen: double scale = 1.0 / n, applied by mul_ as complex<float>(float(scale), 0).
-        const float scale[2] = {static_cast<float>(1.0 / static_cast<double>(h * w)), 0.0f};
-        bool ok = cufftSetAutoAllocation(plan.handle, 0) == CUFFT_SUCCESS;
-        if (ok && kind == LoadReal)
-            ok = attach(plan.handle, ir, "fwd_load_real", CUFFT_CB_LD_COMPLEX, nullptr, 0);
-        if (ok && kind == LoadCircular)
-            ok = attach(plan.handle, ir, "fwd_load_circular", CUFFT_CB_LD_COMPLEX, info.data(),
-                        info.size() * sizeof(int64_t));
-        if (ok && kind == CropEmbedScaled)
-            ok = attach(plan.handle, ir, "vjp_crop_embed", CUFFT_CB_LD_COMPLEX, info.data(),
-                        info.size() * sizeof(int64_t));
-        if (ok && (kind == StoreScaled || kind == CropEmbedScaled))
-            ok = attach(plan.handle, ir, "inv_store_scaled", CUFFT_CB_ST_COMPLEX, scale, sizeof(scale));
-        // ATen's simple-layout c2c plan: null embeds, unit stride, dense batch.
-        long long n[2] = {h, w};
-        ok = ok && cufftXtMakePlanMany(plan.handle, 2, n, nullptr, 1, h * w, CUDA_C_32F, nullptr, 1,
-                                       h * w, CUDA_C_32F, batch, &plan.workspace,
-                                       CUDA_C_32F) == CUFFT_SUCCESS;
-        ok = ok && reproduces_aten(plan, kind, device, batch, h, w, info);
-        if (!ok) {
-            cufftDestroy(plan.handle);
-            plan.handle = 0;
+    auto plan = std::make_shared<Plan>();
+    plan->device = device;
+    if (batch * h * w <= 0xffffffffLL) {  // callback offsets are decomposed in 32 bits
+        const auto& ir = compiled(device);
+        if (!ir.empty() && cufftCreate(&plan->handle) == CUFFT_SUCCESS) {
+            // ATen: double scale = 1.0 / n, applied by mul_ as complex<float>(float(scale), 0).
+            const float scale[2] = {static_cast<float>(1.0 / static_cast<double>(h * w)), 0.0f};
+            bool ok = cufftSetAutoAllocation(plan->handle, 0) == CUFFT_SUCCESS;
+            if (ok && kind == LoadReal)
+                ok = attach(*plan, ir, "fwd_load_real", CUFFT_CB_LD_COMPLEX, nullptr, 0);
+            if (ok && kind == LoadCircular)
+                ok = attach(*plan, ir, "fwd_load_circular", CUFFT_CB_LD_COMPLEX, info.data(),
+                            info.size() * sizeof(int64_t));
+            if (ok && kind == CropEmbedScaled)
+                ok = attach(*plan, ir, "vjp_crop_embed", CUFFT_CB_LD_COMPLEX, info.data(),
+                            info.size() * sizeof(int64_t));
+            if (ok && (kind == StoreScaled || kind == CropEmbedScaled))
+                ok = attach(*plan, ir, "inv_store_scaled", CUFFT_CB_ST_COMPLEX, scale, sizeof(scale));
+            // ATen's simple-layout c2c plan: null embeds, unit stride, dense batch.
+            long long n[2] = {h, w};
+            ok = ok && cufftXtMakePlanMany(plan->handle, 2, n, nullptr, 1, h * w, CUDA_C_32F, nullptr, 1,
+                                           h * w, CUDA_C_32F, batch, &plan->workspace,
+                                           CUDA_C_32F) == CUFFT_SUCCESS;
+            ok = ok && reproduces_aten(*plan, kind, device, batch, h, w, info);
+            if (!ok) {
+                plan->release_resources();
+                plan->workspace = 0;
+            }
+            plan->ok = ok;
         }
-        plan.ok = ok;
     }
-    return plans.emplace(key, plan).first->second;
+    pc.lru.emplace_front(key, plan);
+    pc.index.emplace(key, pc.lru.begin());
+    while (pc.lru.size() > kMaxCallbackPlans) {
+        pc.index.erase(pc.lru.back().first);
+        pc.lru.pop_back();
+    }
+    retain_plan_for_graph(plan);
+    return plan;
 }
 
 void execute(Plan& plan, const void* in, void* out, int direction, const at::Tensor& like) {
@@ -283,7 +381,7 @@ bool ready_real(const at::Tensor& x, int64_t pad) {
     std::lock_guard<std::mutex> lock(mutex);
     const std::vector<int64_t> info = pad ? std::vector<int64_t>{x.size(2), x.size(3), pad}
                                           : std::vector<int64_t>{};
-    return plan_for(pad ? LoadCircular : LoadReal, x.get_device(), x.size(0) * x.size(1), h, w, info).ok;
+    return plan_for(pad ? LoadCircular : LoadReal, x.get_device(), x.size(0) * x.size(1), h, w, info)->ok;
 }
 
 at::Tensor fft2_real(const at::Tensor& x, int64_t pad) {
@@ -293,9 +391,9 @@ at::Tensor fft2_real(const at::Tensor& x, int64_t pad) {
     std::lock_guard<std::mutex> lock(mutex);
     const std::vector<int64_t> info = pad ? std::vector<int64_t>{x.size(2), x.size(3), pad}
                                           : std::vector<int64_t>{};
-    auto& plan = plan_for(pad ? LoadCircular : LoadReal, x.get_device(), x.size(0) * x.size(1), h, w, info);
-    TORCH_CHECK(plan.ok, "fft2_real requires ready_real");
-    execute(plan, x.data_ptr(), out.data_ptr(), CUFFT_FORWARD, x);
+    auto plan = plan_for(pad ? LoadCircular : LoadReal, x.get_device(), x.size(0) * x.size(1), h, w, info);
+    TORCH_CHECK(plan->ok, "fft2_real requires ready_real");
+    execute(*plan, x.data_ptr(), out.data_ptr(), CUFFT_FORWARD, x);
     return out;
 }
 
@@ -305,16 +403,16 @@ bool ready_inverse(const at::Tensor& z) {
         return false;
     c10::cuda::CUDAGuard guard(z.device());
     std::lock_guard<std::mutex> lock(mutex);
-    return plan_for(StoreScaled, z.get_device(), z.size(0) * z.size(1), z.size(2), z.size(3), {}).ok;
+    return plan_for(StoreScaled, z.get_device(), z.size(0) * z.size(1), z.size(2), z.size(3), {})->ok;
 }
 
 at::Tensor ifft2_scaled(const at::Tensor& z) {
     c10::cuda::CUDAGuard guard(z.device());
     auto out = at::empty_like(z, at::MemoryFormat::Contiguous);
     std::lock_guard<std::mutex> lock(mutex);
-    auto& plan = plan_for(StoreScaled, z.get_device(), z.size(0) * z.size(1), z.size(2), z.size(3), {});
-    TORCH_CHECK(plan.ok, "ifft2_scaled requires ready_inverse");
-    execute(plan, z.data_ptr(), out.data_ptr(), CUFFT_INVERSE, z);
+    auto plan = plan_for(StoreScaled, z.get_device(), z.size(0) * z.size(1), z.size(2), z.size(3), {});
+    TORCH_CHECK(plan->ok, "ifft2_scaled requires ready_inverse");
+    execute(*plan, z.data_ptr(), out.data_ptr(), CUFFT_INVERSE, z);
     return out;
 }
 
@@ -336,17 +434,38 @@ bool ready_crop_embed(const at::Tensor& g, int64_t c, int64_t h, int64_t w, int6
             return false;
     c10::cuda::CUDAGuard guard(g.device());
     std::lock_guard<std::mutex> lock(mutex);
-    return plan_for(CropEmbedScaled, g.get_device(), g.size(0) * c, h, w, crop_info(g, c, h, w, pad)).ok;
+    return plan_for(CropEmbedScaled, g.get_device(), g.size(0) * c, h, w, crop_info(g, c, h, w, pad))->ok;
 }
 
 at::Tensor crop_embed_fft2_scaled(const at::Tensor& g, int64_t c, int64_t h, int64_t w, int64_t pad) {
     c10::cuda::CUDAGuard guard(g.device());
     auto out = at::empty({g.size(0), c, h, w}, g.options().dtype(at::kComplexFloat));
     std::lock_guard<std::mutex> lock(mutex);
-    auto& plan = plan_for(CropEmbedScaled, g.get_device(), g.size(0) * c, h, w, crop_info(g, c, h, w, pad));
-    TORCH_CHECK(plan.ok, "crop_embed_fft2_scaled requires ready_crop_embed");
-    execute(plan, g.data_ptr(), out.data_ptr(), CUFFT_FORWARD, g);
+    auto plan = plan_for(CropEmbedScaled, g.get_device(), g.size(0) * c, h, w, crop_info(g, c, h, w, pad));
+    TORCH_CHECK(plan->ok, "crop_embed_fft2_scaled requires ready_crop_embed");
+    execute(*plan, g.data_ptr(), out.data_ptr(), CUFFT_FORWARD, g);
     return out;
+}
+
+void clear_plan_cache() {
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None)
+        return;
+    std::vector<PlanPtr> doomed;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& pc = plan_cache();
+        doomed.reserve(pc.lru.size());
+        for (auto& entry : pc.lru)
+            doomed.push_back(std::move(entry.second));
+        pc.index.clear();
+        pc.lru.clear();
+    }
+    doomed.clear();
+}
+
+int64_t plan_cache_size() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return static_cast<int64_t>(plan_cache().lru.size());
 }
 } // namespace converse2d::full_training::fft_callbacks
 #endif

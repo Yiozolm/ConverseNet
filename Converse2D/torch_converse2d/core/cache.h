@@ -80,6 +80,8 @@ extern uint64_t transfer_clock; // eager fixed-filter lookups
 extern thread_local bool graph_cache_active;
 extern thread_local std::list<CacheEntry> graph_cache;
 extern thread_local std::list<TransferEntry> graph_transfers;
+uint64_t current_graph_cache_scope();
+void retain_graph_resource(at::Tensor token);
 constexpr size_t CACHE_BYTES_LIMIT = 256 * 1024 * 1024;
 constexpr size_t CACHE_ENTRIES_LIMIT = 64;
 constexpr size_t TRANSFER_BYTES_LIMIT = 256 * 1024 * 1024;
