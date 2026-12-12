@@ -60,7 +60,7 @@ cudaError_t launch_fused_gen_mixed(const void *x, void *out, int64_t planes,
                                    const TapTables *taps, int dev = -1);
 
 // Power-of-2 plane-scaled __half2 SMEM spectrum 1-Pass (LoopHalf) and
-// fused pad/crop 3-Pass FP32 spectrum (ColumnFloat) for large mixed-IO planes.
+// fused pad/crop 3-Pass spectra (ColumnFloat and ColumnHalf) for large mixed-IO planes.
 int64_t loop_half_smem(int64_t h, int64_t w);
 cudaError_t launch_padded_loop_half(const void *x, void *out, int64_t planes,
                                     int64_t channels, int64_t h0, int64_t w0,
@@ -68,12 +68,20 @@ cudaError_t launch_padded_loop_half(const void *x, void *out, int64_t planes,
                                     bool batch_kernels, cudaStream_t stream,
                                     const TapTables &taps, int dev = -1);
 bool padded_column_float_supported(int64_t h, int64_t w);
+bool padded_column_half_supported(int64_t h, int64_t w);
 cudaError_t launch_padded_column_float(const void *x, void *out, void *spectrum,
                                        int64_t planes, int64_t chunk,
                                        int64_t channels, int64_t h0, int64_t w0,
                                        int64_t pad, int pad_mode, MixedDtype dtype,
                                        bool batch_kernels, cudaStream_t stream,
                                        const TapTables &taps, int dev = -1);
+cudaError_t launch_padded_column_half(const void *x, void *out, void *spectrum_h2,
+                                      float *scale_row, float *scale_col,
+                                      int64_t planes, int64_t chunk,
+                                      int64_t channels, int64_t h0, int64_t w0,
+                                      int64_t pad, int pad_mode, MixedDtype dtype,
+                                      bool batch_kernels, cudaStream_t stream,
+                                      const TapTables &taps, int dev = -1);
 
 // Three-pass s=1 column filter (whole tensors and L2-tiled chunks via plane_offset).
 int64_t column_smem(int64_t h, bool use_taps = true);
@@ -82,6 +90,11 @@ cudaError_t launch_column(void *z, const void *gt, int64_t planes,
                           bool batch_kernels, int64_t plane_offset,
                           cudaStream_t stream, const TapTables *taps = nullptr,
                           int dev = -1, bool use_pdl = false);
+
+bool column_half_supported(int64_t h);
+cudaError_t launch_column_half(void *z_h2, const float *scale_row, float *scale_col,
+    int64_t planes, int64_t channels, int64_t h, int64_t w, bool batch_kernels,
+    int64_t plane_offset, cudaStream_t stream, const TapTables &taps, int dev, bool use_pdl);
 
 // Alias-coupled three-pass cuFFTDx column fusion for s in {2, 3}
 // (explicit prior x0 or implicit nearest prior when taps.uz != nullptr).
@@ -94,4 +107,10 @@ cudaError_t launch_alias_column(void *z, const void *fy, int64_t planes,
                                 int64_t plane_offset, cudaStream_t stream,
                                 const TapTables &taps, int dev = -1,
                                 bool use_pdl = false);
+int64_t alias_column_half_smem(int64_t hs, int64_t ws, int64_t scale, bool nearest);
+bool alias_column_half_supported(int64_t hs, int64_t ws, int64_t scale, bool nearest);
+cudaError_t launch_alias_column_half(void *z_h2, const float *scale_row, float *scale_col,
+    const void *fy, int64_t planes, int64_t channels, int64_t h, int64_t w, int64_t scale,
+    bool batch_kernels, int64_t plane_offset, cudaStream_t stream, const TapTables &taps,
+    int dev, bool use_pdl);
 } // namespace converse2d::fixed_filter

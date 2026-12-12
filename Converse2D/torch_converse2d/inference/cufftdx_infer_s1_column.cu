@@ -9,10 +9,12 @@
 #include "cufftdx_infer.h"
 
 #include <algorithm>
+#include <type_traits>
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
 #include "../core/cufftdx_s1.cuh"
 #include "../core/cufftdx_tma.cuh"
+#include "../core/spectrum_storage.cuh"
 
 #ifndef CONVERSE2D_FIXED_FILTER_SM
 #define CONVERSE2D_FIXED_FILTER_SM 800
@@ -271,6 +273,276 @@ using Col1024 = dx::Column<1024, 16, 4, ARCH>;
 using Col1536 = dx::Column<1536, 24, 2, ARCH>;
 using Col2048 = dx::Column<2048, 16, 2, ARCH>;
 
+struct ColumnHalfArgs {
+    dx::PipeArgs filter;
+    __half2 *z;
+    const float *scale_row;
+    float *scale_col;
+};
+
+template <class P, unsigned F>
+struct PortableColumnHalf : P {
+    static constexpr unsigned FF = F;
+    static constexpr unsigned buf_bytes = tma::round128(dx::umax(
+        P::work_bytes, P::height * (F + 1u) * sizeof(__half2)));
+    static constexpr unsigned tap_bytes = tma::round128(F * 7u * sizeof(float2));
+    static constexpr unsigned smem = buf_bytes + tap_bytes + P::height * sizeof(float);
+};
+
+template <class P, int KH>
+__device__ __forceinline__ void load_half_column_taps(const dx::PipeArgs &a, float2 *stab,
+    unsigned tid, unsigned v0, unsigned plane) {
+    const unsigned global_plane = plane + a.plane_offset;
+    const unsigned gplane = a.batch_kernels ? global_plane : global_plane % a.channels;
+    const auto *tab = a.tab + (size_t(gplane) * a.half + v0) * KH;
+    const unsigned valid = min(P::FF, a.half - v0);
+    for (unsigned e = tid; e < valid * KH; e += P::threads)
+        stab[e] = __ldg(tab + e);
+}
+
+template <class P, int KH, bool TMA>
+__device__ __forceinline__ void column_half_finish(
+    typename P::complex_type (&reg)[P::storage], __half2 *tile, const float2 *stab,
+    const ColumnHalfArgs &a, unsigned tx, unsigned lane, unsigned plane, unsigned v) {
+    using FFT = typename P::ColI;
+    using Storage = dx::SpectrumStorageTraits<__half2>;
+    const bool active = v < a.filter.half;
+    if (active) {
+        const float lam = __ldg(a.filter.lamv + (plane + a.filter.plane_offset) % a.filter.channels);
+        dx::apply_taps_column<P::height, FFT::elements_per_thread, P::TX, KH>(
+            reg, stab + lane * KH, a.filter.twid, lam, a.filter.inv_hw, tx);
+    }
+    FFT().execute(reg, tile);
+    __syncthreads();
+    const float inv = dx::spectrum_inv_scale<P::TX, P::FF, FFT::elements_per_thread>(
+        reg, P::height, tx, lane, reinterpret_cast<float *>(tile),
+        active ? a.scale_col + size_t(plane) * a.filter.half + v : nullptr);
+    // The reduction aliases the output tile.
+    if constexpr (dx::spectrum_peak_count<P::TX, P::FF> != 0u)
+        __syncthreads();
+    if (active) {
+#pragma unroll
+        for (unsigned i = 0; i < FFT::elements_per_thread; ++i) {
+            const unsigned row = tx + i * P::TX;
+            if constexpr (TMA)
+                tma::tma_h2_ref<P::SWIZZLE, P::FF>(tile, row, lane) = Storage::pack(reg[i], inv);
+            else
+                tile[row * (P::FF + 1u) + lane] = Storage::pack(reg[i], inv);
+        }
+    }
+}
+
+template <class P, int KH, bool TMA>
+__device__ __forceinline__ void column_half_forward(
+    typename P::complex_type (&reg)[P::storage], __half2 *tile, const float *scales,
+    unsigned tx, unsigned lane, bool active) {
+    using FFT = typename P::ColF;
+    using C = typename P::complex_type;
+    using Storage = dx::SpectrumStorageTraits<__half2>;
+#pragma unroll
+    for (unsigned i = 0; i < FFT::elements_per_thread; ++i) {
+        const unsigned row = tx + i * P::TX;
+        C value{0.f, 0.f};
+        if (active) {
+            __half2 packed;
+            if constexpr (TMA)
+                packed = tma::tma_h2_cref<P::SWIZZLE, P::FF>(tile, row, lane);
+            else
+                packed = tile[row * (P::FF + 1u) + lane];
+            value = Storage::template unpack<C>(packed, scales[row]);
+        }
+        reg[i] = value;
+    }
+    __syncthreads();
+    FFT().execute(reg, tile);
+}
+
+template <class P, int KH>
+__global__ void __launch_bounds__(P::threads, 1)
+column_half_taps_portable_kernel(const ColumnHalfArgs a) {
+    extern __shared__ __align__(128) unsigned char smem[];
+    auto *tile = reinterpret_cast<__half2 *>(smem);
+    auto *stab = reinterpret_cast<float2 *>(smem + P::buf_bytes);
+    auto *scales = reinterpret_cast<float *>(smem + P::buf_bytes + P::tap_bytes);
+    const unsigned tid = dx::column_tid<typename P::ColF>();
+    const unsigned tx = tid % P::TX, lane = tid / P::TX;
+    const unsigned plane = blockIdx.y, v0 = blockIdx.x * P::FF;
+    auto *z = a.z + size_t(plane) * P::height * a.filter.pitch;
+
+    load_half_column_taps<P, KH>(a.filter, stab, tid, v0, plane);
+    for (unsigned row = tid; row < P::height; row += P::threads)
+        scales[row] = a.scale_row[size_t(plane) * P::height + row];
+    dx::transfer_column_tile<false, P::height, P::FF, P::threads>(
+        tile, z, tid, a.filter.pitch, a.filter.half, v0);
+    __syncthreads();
+
+    typename P::complex_type reg[P::storage];
+    column_half_forward<P, KH, false>(reg, tile, scales, tx, lane, v0 + lane < a.filter.half);
+    column_half_finish<P, KH, false>(reg, tile, stab, a, tx, lane, plane, v0 + lane);
+    __syncthreads();
+    dx::transfer_column_tile<true, P::height, P::FF, P::threads>(
+        tile, z, tid, a.filter.pitch, a.filter.half, v0);
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+template <class P, int KH, bool PIPE2>
+__device__ __forceinline__ void column_half_tma_body(const CUtensorMap *map,
+    const ColumnHalfArgs &a, bool pdl, unsigned char *smem) {
+    constexpr unsigned buffers = PIPE2 ? 2u : 1u;
+    auto *stab = reinterpret_cast<float2 *>(smem + buffers * P::buf_bytes);
+    auto *bar = reinterpret_cast<uint64_t *>(smem + buffers * P::buf_bytes + P::tap_bytes);
+    auto *scales = reinterpret_cast<float *>(smem + buffers * P::buf_bytes + P::tap_bytes + P::bar_bytes);
+    const unsigned tid = dx::column_tid<typename P::ColF>();
+    const unsigned tx = tid % P::TX, lane = tid / P::TX;
+    if (tid == 0u) {
+        tma::tma_init_mbar(bar, 1u);
+        if constexpr (PIPE2)
+            tma::tma_init_mbar(bar + 1, 1u);
+        tma::tma_fence_mbar_init();
+    }
+    if (pdl)
+        cudaGridDependencySynchronize();
+
+    const unsigned first = PIPE2 ? blockIdx.x : blockIdx.y * a.filter.groups + blockIdx.x;
+    const unsigned end = PIPE2 ? a.filter.items : first + 1u;
+    const unsigned step = PIPE2 ? gridDim.x : 1u;
+    unsigned prev_plane = ~0u;
+    uint64_t token = 0;
+    if (tid == 0u)
+        tma::issue_s1_half_g2s<P>(reinterpret_cast<__half2 *>(smem), map,
+            (first % a.filter.groups) * P::FF, first / a.filter.groups, bar, token);
+
+    unsigned cur = 0u;
+#pragma unroll 1
+    for (unsigned item = first; item < end; item += step, cur ^= 1u) {
+        const unsigned plane = item / a.filter.groups;
+        const unsigned v0 = (item % a.filter.groups) * P::FF;
+        auto *tile = reinterpret_cast<__half2 *>(smem + cur * P::buf_bytes);
+        if (tid == 0u) {
+            tma::tma_wait_mbar(bar + cur, token);
+            if constexpr (PIPE2) {
+                const unsigned next = item + step;
+                if (next < end) {
+                    tma::tma_wait_s2g_read<0>();
+                    tma::issue_s1_half_g2s<P>(
+                        reinterpret_cast<__half2 *>(smem + (cur ^ 1u) * P::buf_bytes), map,
+                        (next % a.filter.groups) * P::FF, next / a.filter.groups, bar + (cur ^ 1u), token);
+                }
+            }
+        }
+        load_half_column_taps<P, KH>(a.filter, stab, tid, v0, plane);
+        if (plane != prev_plane) {
+            for (unsigned row = tid; row < P::height; row += P::threads)
+                scales[row] = a.scale_row[size_t(plane) * P::height + row];
+        }
+        prev_plane = plane;
+        __syncthreads();
+
+        typename P::complex_type reg[P::storage];
+        column_half_forward<P, KH, true>(reg, tile, scales, tx, lane, v0 + lane < a.filter.half);
+        column_half_finish<P, KH, true>(reg, tile, stab, a, tx, lane, plane, v0 + lane);
+        tma::tma_fence_proxy_shared();
+        __syncthreads();
+        if (tid == 0u)
+            tma::issue_s1_half_s2g<P>(tile, map, v0, plane);
+    }
+    if (tid == 0u)
+        tma::tma_wait_s2g_read<0>();
+    if (pdl)
+        cudaTriggerProgrammaticLaunchCompletion();
+}
+#endif
+
+template <class P, int KH>
+__global__ void __launch_bounds__(P::threads, 1)
+column_half_taps_tma_1buf_kernel(const __grid_constant__ CUtensorMap map, const ColumnHalfArgs a, bool pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    extern __shared__ __align__(512) unsigned char half_smem[];
+    column_half_tma_body<P, KH, false>(&map, a, pdl, half_smem);
+#endif
+}
+
+template <class P, int KH>
+__global__ void __launch_bounds__(P::threads, 1)
+column_half_taps_tma_pipe2_kernel(const __grid_constant__ CUtensorMap map, const ColumnHalfArgs a, bool pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    extern __shared__ __align__(512) unsigned char half_smem[];
+    column_half_tma_body<P, KH, true>(&map, a, pdl, half_smem);
+#endif
+}
+
+template <class P, int KH>
+cudaError_t launch_column_half_kh(void *z, const float *scale_row, float *scale_col, int64_t planes,
+    int64_t channels, int64_t w, bool batch_kernels, int64_t offset,
+    cudaStream_t stream, const TapTables &taps, int dev, bool pdl) {
+    constexpr unsigned H = P::height, F = P::ColF::ffts_per_block;
+    constexpr unsigned SWZ = F == 4u ? 0u : F * 4u;
+    using Portable = PortableColumnHalf<P, F>;
+    using Tma = tma::TmaColumnHalf<H, P::ColF::elements_per_thread, F, tma::kTmaDxArch, SWZ>;
+    constexpr auto one = column_half_taps_tma_1buf_kernel<Tma, KH>;
+    constexpr auto two = column_half_taps_tma_pipe2_kernel<Tma, KH>;
+    constexpr auto portable = column_half_taps_portable_kernel<Portable, KH>;
+    const bool use_tma = tma::tma_3d_ready<one>(dev) && (reinterpret_cast<uintptr_t>(z) & 15u) == 0u;
+    ColumnHalfArgs a{};
+    a.filter.tab = static_cast<const float2 *>(taps.tab);
+    a.filter.twid = static_cast<const float2 *>(taps.twid);
+    a.filter.lamv = taps.lamv;
+    a.filter.half = static_cast<unsigned>(w / 2 + 1);
+    a.filter.pitch = static_cast<unsigned>(pitch(w));
+    a.filter.channels = static_cast<unsigned>(channels);
+    a.filter.groups = (a.filter.half + F - 1u) / F;
+    a.filter.inv_hw = static_cast<float>(1.0 / (double(H) * w));
+    a.filter.batch_kernels = batch_kernels;
+
+    for (int64_t done = 0; done < planes; done += kMaxGridY) {
+        const unsigned step = static_cast<unsigned>(std::min(kMaxGridY, planes - done));
+        a.z = static_cast<__half2 *>(z) + done * H * a.filter.pitch;
+        a.scale_row = scale_row + done * H;
+        a.scale_col = scale_col + done * a.filter.half;
+        a.filter.items = a.filter.groups * step;
+        a.filter.plane_offset = static_cast<unsigned>(offset + done);
+        const dim3 grid(a.filter.groups, step);
+        CUtensorMap map{};
+        if (use_tma && tma::make_half2_3d_tmap(map, a.z, a.filter.half, a.filter.pitch, H, step,
+                F, Tma::CHUNK_H, tma::tma_swizzle_enum<SWZ>()) == CUDA_SUCCESS) {
+            if (const auto err = dx::configure_smem<one>(Tma::smem_1buf, stream, dev))
+                return err;
+            const unsigned persistent = tma::pipe2_grid<Tma, one>(dev, a.filter.items);
+            if (persistent) {
+                if (const auto err = dx::configure_smem<two>(Tma::smem_pipe2, stream, dev))
+                    return err;
+            }
+            const auto err = tma::launch_optional_pdl(persistent ? two : one,
+                persistent ? dim3(persistent) : grid, Tma::block_dim,
+                persistent ? Tma::smem_pipe2 : Tma::smem_1buf, stream, pdl, map, a, pdl);
+            if (err)
+                return err;
+        } else {
+            if (const auto err = dx::configure_smem<portable>(Portable::smem, stream, dev))
+                return err;
+            portable<<<grid, P::block_dim, Portable::smem, stream>>>(a);
+            if (const auto err = cudaGetLastError())
+                return err;
+        }
+    }
+    return cudaSuccess;
+}
+
+template <class Result, class Visitor>
+Result visit_column_half(int64_t H, Result fallback, Visitor visit) {
+    switch (H) {
+    case 128: return visit(Col128{});
+    case 192: return visit(Col192{});
+    case 200: return visit(Col200{});
+    case 256: return visit(Col256{});
+    case 384: return visit(Col384{});
+    case 512: return visit(Col512{});
+    case 768: return visit(Col768{});
+    case 1024: return visit(Col1024{});
+    default: return fallback;
+    }
+}
+
 template <class Result, class Visitor>
 Result visit_column(int64_t H, Result fallback, Visitor visit) {
     switch (H) {
@@ -451,6 +723,30 @@ cudaError_t dispatch_column(void *z, const void *gt, int64_t planes,
 }
 } // namespace
 
+bool column_half_supported(int64_t h) {
+    return visit_column_half(h, false, [](auto) { return true; });
+}
+
+cudaError_t launch_column_half(void *z_h2, const float *scale_row, float *scale_col,
+    int64_t planes, int64_t channels, int64_t h, int64_t w, bool batch_kernels,
+    int64_t plane_offset, cudaStream_t stream, const TapTables &taps, int dev, bool use_pdl) {
+    if (planes < 0)
+        return cudaErrorInvalidValue;
+    return visit_column_half(h, cudaErrorInvalidValue, [&](auto col) {
+        using P = decltype(col);
+        const auto launch = [&](auto kh) {
+            return launch_column_half_kh<P, decltype(kh)::value>(z_h2, scale_row, scale_col,
+                planes, channels, w, batch_kernels, plane_offset, stream, taps, dev, use_pdl);
+        };
+        switch (taps.kh) {
+        case 3: return launch(std::integral_constant<int, 3>{});
+        case 5: return launch(std::integral_constant<int, 5>{});
+        case 7: return launch(std::integral_constant<int, 7>{});
+        default: return cudaErrorInvalidValue;
+        }
+    });
+}
+
 Kind kind(int64_t h, int64_t w) {
     if (fused_smem(h, w, true) > 0)
         return FUSED;
@@ -491,6 +787,9 @@ cudaError_t launch_column(void *z, const void *gt, int64_t planes,
 } // namespace converse2d::fixed_filter
 #else
 namespace converse2d::fixed_filter {
+bool column_half_supported(int64_t) { return false; }
+cudaError_t launch_column_half(void *, const float *, float *, int64_t, int64_t, int64_t, int64_t,
+    bool, int64_t, cudaStream_t, const TapTables &, int, bool) { return cudaErrorNotSupported; }
 Kind kind(int64_t, int64_t) { return NONE; }
 int64_t column_groups(int64_t, int64_t) { return 0; }
 int64_t column_smem(int64_t, bool) { return 0; }

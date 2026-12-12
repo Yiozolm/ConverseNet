@@ -9,10 +9,12 @@
 #include "cufftdx_infer.h"
 
 #include <algorithm>
+#include <type_traits>
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
 #include "../core/cufftdx_alias.cuh"
 #include "../core/cufftdx_tma.cuh"
+#include "../core/spectrum_storage.cuh"
 
 #ifndef CONVERSE2D_FIXED_FILTER_SM
 #define CONVERSE2D_FIXED_FILTER_SM 800
@@ -586,6 +588,424 @@ using AliasS3H768 = dx::AliasColumn<768, 3, 4, ARCH, 24>;
 using AliasS3H1152 = dx::AliasColumn<1152, 3, 2, ARCH, 24>;
 using AliasS3H1536 = dx::AliasColumn<1536, 3, 2, ARCH, 24>;
 
+struct AliasHalfArgs {
+    dx::AliasColArgs filter;
+    __half2 *z;
+    const float *scale_row;
+    float *scale_col;
+    unsigned groups, items;
+};
+
+template <class P>
+struct PortableAliasHalf : P {
+    static constexpr unsigned SWIZZLE = 0u;
+    static constexpr unsigned G_PAD = P::G_;
+    static constexpr unsigned slab_elems = P::height * P::G_;
+    static constexpr unsigned buf_bytes = tma::round128(dx::umax(
+        dx::umax(P::work_bytes, P::stage2_bytes), P::height * P::F * sizeof(__half2)));
+    static constexpr unsigned metadata = P::tap_bytes + P::twid_bytes;
+    template <bool NEAREST>
+    static constexpr unsigned smem = buf_bytes + metadata +
+        (NEAREST ? P::uz_bytes : P::height * sizeof(float));
+};
+
+struct AliasHalfColumn {
+    unsigned stored;
+    bool mirrored;
+    bool owned;
+};
+
+template <class P>
+__device__ __forceinline__ AliasHalfColumn map_alias_half(unsigned w, unsigned b, unsigned W) {
+    const unsigned full = w + b * W, Ws = W * P::S;
+    const bool mirrored = full > Ws / 2u;
+    return {mirrored ? Ws - full : full, mirrored, !mirrored || (w > 0u && 2u * w < W)};
+}
+
+template <class P, bool STORE>
+__device__ __forceinline__ void alias_half_transfer(__half2 *tile, __half2 *z,
+    const dx::AliasColArgs &a, unsigned tid, unsigned w0) {
+    constexpr unsigned G = P::G_;
+#pragma unroll 1
+    for (unsigned e = tid; e < P::height * P::F; e += P::threads) {
+        const unsigned row = e / P::F, b = (e % P::F) / G, g = e % G;
+        const unsigned w = w0 + g;
+        if (w < a.lr_half) {
+            const auto col = map_alias_half<P>(w, b, a.W);
+            auto &shared = tma::tma_h2_ref<P::SWIZZLE, G>(tile + b * P::slab_elems, row, g);
+            auto &global = z[size_t(row) * a.pitch + col.stored];
+            if constexpr (STORE) {
+                if (col.owned)
+                    global = shared;
+            } else {
+                shared = global;
+            }
+        }
+    }
+}
+
+template <class P, bool TMA>
+__device__ __forceinline__ void alias_half_forward(
+    typename P::complex_type (&reg)[P::storage], __half2 *tile, const float *scales,
+    unsigned tx, unsigned b, unsigned g, bool active, bool mirrored, bool clean, unsigned pad) {
+    using C = typename P::complex_type;
+    using Storage = dx::SpectrumStorageTraits<__half2>;
+    constexpr unsigned G = P::G_;
+    const auto *slab = tile + b * P::slab_elems;
+    const unsigned lane = clean && mirrored ? G - 1u - g : g;
+#pragma unroll
+    for (unsigned i = 0; i < P::EPT_; ++i) {
+        const unsigned row = tx + i * P::TX;
+        C value{0.f, 0.f};
+        if (active) {
+            const __half2 packed = TMA && pad != 0u
+                ? slab[row * P::G_PAD + lane + pad]
+                : tma::tma_h2_cref<P::SWIZZLE, G>(slab, row, lane);
+            value = Storage::template unpack<C>(packed, scales[row]);
+            if (mirrored)
+                value.y = -value.y;
+        }
+        reg[i] = value;
+    }
+    __syncthreads();
+    typename P::ColF().execute(reg, tile);
+    __syncthreads();
+}
+
+template <class P, int KH, bool NEAREST>
+__device__ __forceinline__ void alias_half_solve(typename P::complex_type (&reg)[P::storage],
+    unsigned char *work, const float2 *stab, const float2 *stwid, const float2 *suz,
+    const AliasHalfArgs &a, unsigned plane, unsigned w0, unsigned tid, bool active) {
+    constexpr unsigned G = P::G_;
+    const auto *fy = a.filter.fy + size_t(plane) * P::H_LR * a.filter.lr_half;
+    auto *fy_smem = reinterpret_cast<float2 *>(work + P::part_bytes);
+    for (unsigned e = tid; e < P::H_LR * G; e += P::threads) {
+        const unsigned row = e / G, g = e % G;
+        if (w0 + g < a.filter.lr_half)
+            fy_smem[row * P::PADG + g] = __ldg(fy + size_t(row) * a.filter.lr_half + w0 + g);
+    }
+    __syncthreads();
+    const unsigned lane = tid / P::TX;
+    alias_spectral_solve<P, KH, NEAREST>(reg, stab, stwid, suz, fy_smem,
+        reinterpret_cast<dx::Part3 *>(work), a.filter, tid % P::TX, lane, lane % G,
+        (plane + a.filter.plane_offset) % a.filter.channels, active);
+    typename P::ColI().execute(reg, work);
+    __syncthreads();
+}
+
+template <class P, bool TMA>
+__device__ __forceinline__ void alias_half_pack(const typename P::complex_type (&reg)[P::storage],
+    __half2 *tile, const AliasHalfArgs &a, unsigned plane, unsigned w0, unsigned tid,
+    bool active, bool clean, unsigned last_pad) {
+    using Storage = dx::SpectrumStorageTraits<__half2>;
+    constexpr unsigned G = P::G_;
+    const unsigned tx = tid % P::TX, lane = tid / P::TX, b = lane / G, g = lane % G;
+    const auto col = map_alias_half<P>(w0 + g, b, a.filter.W);
+    // The same owner writes both the packed column and its single scale.
+    const float inv = dx::spectrum_inv_scale<P::TX, P::F, P::EPT_>(
+        reg, P::height, tx, lane, reinterpret_cast<float *>(tile),
+        active && col.owned ? a.scale_col + size_t(plane) * a.filter.hr_half + col.stored : nullptr);
+    if constexpr (dx::spectrum_peak_count<P::TX, P::F> != 0u)
+        __syncthreads();
+    if (active && col.owned) {
+        auto *slab = tile + b * P::slab_elems;
+        const unsigned g_smem = clean && col.mirrored ? G - 1u - g : g;
+#pragma unroll
+        for (unsigned i = 0; i < P::EPT_; ++i) {
+            const unsigned row = tx + i * P::TX;
+            auto value = reg[i];
+            if (col.mirrored)
+                value.y = -value.y;
+            const __half2 packed = Storage::pack(value, inv);
+            if (TMA && b == P::S - 1u && last_pad != 0u)
+                slab[row * G + g_smem] = packed;
+            else
+                tma::tma_h2_ref<P::SWIZZLE, G>(slab, row, g_smem) = packed;
+        }
+    }
+}
+
+template <class P, int KH, bool NEAREST>
+__global__ void __launch_bounds__(P::threads, 1)
+alias_column_half_portable_kernel(const AliasHalfArgs a, bool pdl) {
+    extern __shared__ __align__(128) unsigned char smem[];
+    constexpr unsigned G = P::G_;
+    auto *tile = reinterpret_cast<__half2 *>(smem);
+    auto *stab = reinterpret_cast<float2 *>(smem + P::buf_bytes);
+    auto *stwid = reinterpret_cast<float2 *>(smem + P::buf_bytes + P::tap_bytes);
+    auto *aux = smem + P::buf_bytes + P::metadata;
+    auto *suz = NEAREST ? reinterpret_cast<float2 *>(aux) : nullptr;
+    const unsigned tid = dx::column_tid<typename P::ColF>();
+    const unsigned lane = tid / P::TX, plane = blockIdx.y, w0 = blockIdx.x * G;
+    const unsigned global_plane = plane + a.filter.plane_offset;
+    const unsigned gplane = a.filter.batch_kernels ? global_plane : global_plane % a.filter.channels;
+    const bool active = w0 + lane % G < a.filter.lr_half;
+    auto *z = a.z + size_t(plane) * P::height * a.filter.pitch;
+
+    alias_load_taps_smem<P, KH, NEAREST>(a.filter, stab, suz, tid, gplane, w0);
+    for (unsigned e = tid; e < P::TW_N; e += P::threads)
+        stwid[e] = __ldg(a.filter.twid + e);
+
+    typename P::complex_type reg[P::storage]{};
+    if constexpr (!NEAREST) {
+        auto *scales = reinterpret_cast<float *>(aux);
+        for (unsigned row = tid; row < P::height; row += P::threads)
+            scales[row] = a.scale_row[size_t(plane) * P::height + row];
+        alias_half_transfer<P, false>(tile, z, a.filter, tid, w0);
+        __syncthreads();
+        const bool mirrored = map_alias_half<P>(w0 + lane % G, lane / G, a.filter.W).mirrored;
+        alias_half_forward<P, false>(reg, tile, scales, tid % P::TX, lane / G, lane % G,
+            active, mirrored, false, 0u);
+    }
+    alias_half_solve<P, KH, NEAREST>(reg, smem, stab, stwid, suz, a, plane, w0, tid, active);
+    alias_half_pack<P, false>(reg, tile, a, plane, w0, tid, active, false, 0u);
+    __syncthreads();
+    alias_half_transfer<P, true>(tile, z, a.filter, tid, w0);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (pdl)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+template <class P, int KH, bool PIPE2>
+__device__ __forceinline__ void alias_half_tma_body(const CUtensorMap *map, const CUtensorMap *map_pad,
+    const AliasHalfArgs &a, bool pdl, unsigned char *smem) {
+    constexpr unsigned S = P::S, G = P::G_, buffers = PIPE2 ? 2u : 1u;
+    auto *stab = reinterpret_cast<float2 *>(smem + buffers * P::buf_bytes);
+    auto *stwid = reinterpret_cast<float2 *>(smem + buffers * P::buf_bytes + P::tap_bytes);
+    auto *bar = reinterpret_cast<uint64_t *>(smem + buffers * P::buf_bytes + P::tap_bytes + P::twid_bytes);
+    auto *scales = reinterpret_cast<float *>(reinterpret_cast<unsigned char *>(bar) + P::bar_bytes);
+    const unsigned tid = dx::column_tid<typename P::ColF>();
+    const unsigned lane = tid / P::TX, b = lane / G, g = lane % G;
+    for (unsigned e = tid; e < P::TW_N; e += P::threads)
+        stwid[e] = __ldg(a.filter.twid + e);
+    if (tid == 0u) {
+        tma::tma_init_mbar(bar, 1u);
+        if constexpr (PIPE2)
+            tma::tma_init_mbar(bar + 1, 1u);
+        tma::tma_fence_mbar_init();
+    }
+    if (pdl)
+        cudaGridDependencySynchronize();
+
+    const unsigned first = PIPE2 ? blockIdx.x : blockIdx.y * a.groups + blockIdx.x;
+    const unsigned end = PIPE2 ? a.items : first + 1u;
+    const unsigned step = PIPE2 ? gridDim.x : 1u;
+    unsigned prev_plane = ~0u;
+    uint64_t token = 0;
+    if (tid == 0u) {
+        const unsigned w0 = (first % a.groups) * G;
+        const bool clean = tma::alias_half_group_is_tma_clean<S, G>(w0, a.filter.W, a.filter.lr_half);
+        tma::issue_alias_half_g2s<P>(reinterpret_cast<__half2 *>(smem), map, map_pad, w0,
+            first / a.groups, a.filter.W, clean, bar, token);
+    }
+
+    unsigned cur = 0u;
+#pragma unroll 1
+    for (unsigned item = first; item < end; item += step, cur ^= 1u) {
+        const unsigned plane = item / a.groups, w0 = (item % a.groups) * G;
+        auto *tile = reinterpret_cast<__half2 *>(smem + cur * P::buf_bytes);
+        const bool clean = tma::alias_half_group_is_tma_clean<S, G>(w0, a.filter.W, a.filter.lr_half);
+        if (tid == 0u) {
+            tma::tma_wait_mbar(bar + cur, token);
+            if constexpr (PIPE2) {
+                const unsigned next = item + step;
+                if (next < end) {
+                    const unsigned next_w0 = (next % a.groups) * G;
+                    const bool next_clean = tma::alias_half_group_is_tma_clean<S, G>(
+                        next_w0, a.filter.W, a.filter.lr_half);
+                    tma::tma_wait_s2g_read<0>();
+                    tma::issue_alias_half_g2s<P>(
+                        reinterpret_cast<__half2 *>(smem + (cur ^ 1u) * P::buf_bytes), map, map_pad,
+                        next_w0, next / a.groups, a.filter.W, next_clean, bar + (cur ^ 1u), token);
+                }
+            }
+        }
+
+        const unsigned global_plane = plane + a.filter.plane_offset;
+        const unsigned gplane = a.filter.batch_kernels ? global_plane : global_plane % a.filter.channels;
+        const bool active = w0 + g < a.filter.lr_half;
+        auto *z = a.z + size_t(plane) * P::height * a.filter.pitch;
+        if (!clean)
+            alias_half_transfer<P, false>(tile, z, a.filter, tid, w0);
+        alias_load_taps_smem<P, KH, false>(a.filter, stab, nullptr, tid, gplane, w0);
+        if (plane != prev_plane) {
+            for (unsigned row = tid; row < P::height; row += P::threads)
+                scales[row] = a.scale_row[size_t(plane) * P::height + row];
+        }
+        prev_plane = plane;
+        __syncthreads();
+
+        const unsigned last_x = tma::alias_half_x_start<S, G>(w0, a.filter.W, S - 1u);
+        const unsigned last_pad = clean ? last_x & 3u : 0u;
+        const bool mirrored = map_alias_half<P>(w0 + g, b, a.filter.W).mirrored;
+        typename P::complex_type reg[P::storage];
+        alias_half_forward<P, true>(reg, tile, scales, tid % P::TX, b, g,
+            active, mirrored, clean, b == S - 1u ? last_pad : 0u);
+        alias_half_solve<P, KH, false>(reg, reinterpret_cast<unsigned char *>(tile),
+            stab, stwid, nullptr, a, plane, w0, tid, active);
+        alias_half_pack<P, true>(reg, tile, a, plane, w0, tid, active, clean, last_pad);
+
+        if (clean)
+            tma::tma_fence_proxy_shared();
+        __syncthreads();
+        if (clean) {
+            if (tid == 0u)
+                tma::issue_alias_half_s2g<P>(tile, map, w0, plane, a.filter.W);
+            if (last_pad)
+                tma::alias_half_store_unaligned_branch<P>(
+                    tile + (S - 1u) * P::slab_elems, z, tid, last_x, a.filter.pitch);
+        } else {
+            alias_half_transfer<P, true>(tile, z, a.filter, tid, w0);
+        }
+        if constexpr (PIPE2)
+            __syncthreads();
+    }
+    if (tid == 0u)
+        tma::tma_wait_s2g_read<0>();
+    if (pdl)
+        cudaTriggerProgrammaticLaunchCompletion();
+}
+#endif
+
+template <class P, int KH>
+__global__ void __launch_bounds__(P::threads, 1)
+alias_column_half_tma_1buf_kernel(const __grid_constant__ CUtensorMap map,
+    const __grid_constant__ CUtensorMap map_pad, const AliasHalfArgs a, bool pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    extern __shared__ __align__(256) unsigned char half_smem[];
+    alias_half_tma_body<P, KH, false>(&map, &map_pad, a, pdl, half_smem);
+#endif
+}
+
+template <class P, int KH>
+__global__ void __launch_bounds__(P::threads, 1)
+alias_column_half_tma_pipe2_kernel(const __grid_constant__ CUtensorMap map,
+    const __grid_constant__ CUtensorMap map_pad, const AliasHalfArgs a, bool pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    extern __shared__ __align__(256) unsigned char half_smem[];
+    alias_half_tma_body<P, KH, true>(&map, &map_pad, a, pdl, half_smem);
+#endif
+}
+
+template <class P, int KH, bool NEAREST>
+cudaError_t launch_alias_half_kh(void *z, const float *scale_row, float *scale_col,
+    const void *fy, int64_t planes, int64_t channels, int64_t h, int64_t w,
+    bool batch_kernels, int64_t offset, cudaStream_t stream, const TapTables &taps, int dev, bool pdl) {
+    constexpr unsigned H = P::height, G = P::G_;
+    constexpr unsigned SWZ = G == 4u ? 0u : 32u;
+    using Portable = PortableAliasHalf<P>;
+    constexpr auto portable = alias_column_half_portable_kernel<Portable, KH, NEAREST>;
+    AliasHalfArgs a{};
+    const int64_t ws = w * P::S;
+    a.filter.tab = static_cast<const float2 *>(taps.tab);
+    a.filter.twid = static_cast<const float2 *>(taps.twid);
+    a.filter.uz = static_cast<const float2 *>(taps.uz);
+    a.filter.lamv = taps.lamv;
+    a.filter.pitch = static_cast<unsigned>(pitch(ws));
+    a.filter.H = static_cast<unsigned>(h);
+    a.filter.W = static_cast<unsigned>(w);
+    a.filter.lr_half = static_cast<unsigned>(w / 2 + 1);
+    a.filter.hr_half = static_cast<unsigned>(ws / 2 + 1);
+    a.filter.channels = static_cast<unsigned>(channels);
+    a.filter.inv_hw = static_cast<float>(1.0 / (double(H) * ws));
+    a.filter.batch_kernels = batch_kernels;
+    a.groups = (a.filter.lr_half + G - 1u) / G;
+
+    for (int64_t done = 0; done < planes; done += kMaxGridY) {
+        const unsigned step = static_cast<unsigned>(std::min(kMaxGridY, planes - done));
+        a.z = static_cast<__half2 *>(z) + done * H * a.filter.pitch;
+        a.scale_row = NEAREST ? nullptr : scale_row + done * H;
+        a.scale_col = scale_col + done * a.filter.hr_half;
+        a.filter.fy = static_cast<const float2 *>(fy) + done * h * a.filter.lr_half;
+        a.filter.plane_offset = static_cast<unsigned>(offset + done);
+        a.items = a.groups * step;
+        const dim3 grid(a.groups, step);
+        if constexpr (!NEAREST) {
+            using Tma = tma::TmaAliasColumnHalf<H, P::S, G, tma::kTmaDxArch, P::EPT_, SWZ>;
+            constexpr auto one = alias_column_half_tma_1buf_kernel<Tma, KH>;
+            CUtensorMap map{}, pad{};
+            if (w >= 2u * G &&
+                Tma::smem_1buf <= tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev) &&
+                tma::tma_3d_ready<one>(dev) &&
+                tma::make_half2_3d_tmap(map, a.z, a.filter.hr_half, a.filter.pitch, H, step,
+                    G, Tma::CHUNK_H, tma::tma_swizzle_enum<SWZ>()) == CUDA_SUCCESS &&
+                tma::make_half2_3d_tmap(pad, a.z, a.filter.hr_half, a.filter.pitch, H, step,
+                    Tma::G_PAD, Tma::CHUNK_H, CU_TENSOR_MAP_SWIZZLE_NONE) == CUDA_SUCCESS) {
+                if (const auto err = dx::configure_smem<one>(Tma::smem_1buf, stream, dev))
+                    return err;
+                unsigned persistent = 0u;
+                auto kernel = one;
+                // At s=3, the large 24-element FFT plans exhaust the register
+                // budget with two buffers. Use the single-buffer TMA path.
+                if constexpr (Tma::S != 3u || Tma::EPT_ < 24u) {
+                    constexpr auto two = alias_column_half_tma_pipe2_kernel<Tma, KH>;
+                    persistent = tma::pipe2_grid<Tma, one>(dev, a.items);
+                    if (persistent) {
+                        if (const auto err = dx::configure_smem<two>(Tma::smem_pipe2, stream, dev))
+                            return err;
+                        kernel = two;
+                    }
+                }
+                if (const auto err = tma::launch_optional_pdl(kernel,
+                        persistent ? dim3(persistent) : grid, Tma::block_dim,
+                        persistent ? Tma::smem_pipe2 : Tma::smem_1buf, stream, pdl, map, pad, a, pdl))
+                    return err;
+                continue;
+            }
+        }
+        constexpr unsigned smem = Portable::template smem<NEAREST>;
+        if (const auto err = dx::configure_smem<portable>(smem, stream, dev))
+            return err;
+        portable<<<grid, P::block_dim, smem, stream>>>(a, pdl);
+        if (const auto err = cudaGetLastError())
+            return err;
+    }
+    return cudaSuccess;
+}
+
+template <class R, class Visitor>
+R visit_alias_column_half(int64_t hs, int64_t scale, R fallback, Visitor visit) {
+    if (scale == 2) {
+        switch (hs) {
+        case 128: return visit(AliasS2H128{});
+        case 192: return visit(AliasS2H192{});
+        case 256: return visit(AliasS2H256{});
+        case 384: return visit(AliasS2H384{});
+        case 512: return visit(AliasS2H512{});
+        case 768: return visit(AliasS2H768{});
+        case 1024: return visit(AliasS2H1024{});
+        }
+    } else if (scale == 3) {
+        switch (hs) {
+        case 192: return visit(AliasS3H192{});
+        case 288: return visit(AliasS3H288{});
+        case 384: return visit(AliasS3H384{});
+        case 576: return visit(AliasS3H576{});
+        case 768: return visit(AliasS3H768{});
+        }
+    }
+    return fallback;
+}
+
+template <class P, bool NEAREST>
+cudaError_t dispatch_alias_half(void *z, const float *scale_row, float *scale_col, const void *fy,
+    int64_t planes, int64_t channels, int64_t h, int64_t w, bool batch_kernels,
+    int64_t offset, cudaStream_t stream, const TapTables &taps, int dev, bool pdl) {
+    const auto launch = [&](auto kh) {
+        return launch_alias_half_kh<P, decltype(kh)::value, NEAREST>(
+            z, scale_row, scale_col, fy, planes, channels, h, w, batch_kernels, offset,
+            stream, taps, dev, pdl);
+    };
+    switch (taps.kh) {
+    case 3: return launch(std::integral_constant<int, 3>{});
+    case 5: return launch(std::integral_constant<int, 5>{});
+    case 7: return launch(std::integral_constant<int, 7>{});
+    default: return cudaErrorInvalidValue;
+    }
+}
+
 template <class P, int KH, bool NEAREST>
 cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
                                 int64_t channels, int64_t h, int64_t w,
@@ -771,6 +1191,33 @@ Result visit_alias_column(int64_t Hs, int64_t scale, Result fallback, Visitor vi
 }
 } // namespace
 
+int64_t alias_column_half_smem(int64_t hs, int64_t ws, int64_t scale, bool nearest) {
+    if ((scale != 2 && scale != 3) || ws < 2 * scale || hs % scale != 0 || ws % scale != 0)
+        return 0;
+    return visit_alias_column_half(hs, scale, int64_t{0}, [nearest](auto shape) {
+        using P = PortableAliasHalf<decltype(shape)>;
+        return static_cast<int64_t>(nearest ? P::template smem<true> : P::template smem<false>);
+    });
+}
+
+bool alias_column_half_supported(int64_t hs, int64_t ws, int64_t scale, bool nearest) {
+    return alias_column_half_smem(hs, ws, scale, nearest) > 0;
+}
+
+cudaError_t launch_alias_column_half(void *z_h2, const float *scale_row, float *scale_col,
+    const void *fy, int64_t planes, int64_t channels, int64_t h, int64_t w, int64_t scale,
+    bool batch_kernels, int64_t plane_offset, cudaStream_t stream, const TapTables &taps,
+    int dev, bool use_pdl) {
+    if (planes < 0 || (scale_row == nullptr) != (taps.uz != nullptr))
+        return cudaErrorInvalidValue;
+    return visit_alias_column_half(h * scale, scale, cudaErrorInvalidValue, [&](auto shape) {
+        using P = decltype(shape);
+        const auto launch = taps.uz ? dispatch_alias_half<P, true> : dispatch_alias_half<P, false>;
+        return launch(z_h2, scale_row, scale_col, fy, planes, channels, h, w, batch_kernels,
+            plane_offset, stream, taps, dev, use_pdl);
+    });
+}
+
 bool alias_supported(int64_t hs, int64_t ws, int64_t scale, bool nearest) {
     return alias_smem(hs, ws, scale, nearest) > 0;
 }
@@ -817,6 +1264,11 @@ cudaError_t launch_alias_column(void *z, const void *fy, int64_t planes,
 } // namespace converse2d::fixed_filter
 #else
 namespace converse2d::fixed_filter {
+int64_t alias_column_half_smem(int64_t, int64_t, int64_t, bool) { return 0; }
+bool alias_column_half_supported(int64_t, int64_t, int64_t, bool) { return false; }
+cudaError_t launch_alias_column_half(void *, const float *, float *, const void *, int64_t,
+    int64_t, int64_t, int64_t, int64_t, bool, int64_t, cudaStream_t,
+    const TapTables &, int, bool) { return cudaErrorNotSupported; }
 bool alias_supported(int64_t, int64_t, int64_t, bool) { return false; }
 int64_t alias_smem(int64_t, int64_t, int64_t, bool) { return 0; }
 int64_t alias_groups(int64_t, int64_t, int64_t, bool) { return 0; }
