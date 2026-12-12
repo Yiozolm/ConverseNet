@@ -933,26 +933,29 @@ cudaError_t launch_alias_half_kh(void *z, const float *scale_row, float *scale_c
                     G, Tma::CHUNK_H, tma::tma_swizzle_enum<SWZ>()) == CUDA_SUCCESS &&
                 tma::make_half2_3d_tmap(pad, a.z, a.filter.hr_half, a.filter.pitch, H, step,
                     Tma::G_PAD, Tma::CHUNK_H, CU_TENSOR_MAP_SWIZZLE_NONE) == CUDA_SUCCESS) {
-                if (const auto err = dx::configure_smem<one>(Tma::smem_1buf, stream, dev))
-                    return err;
-                unsigned persistent = 0u;
-                auto kernel = one;
-                // At s=3, the large 24-element FFT plans exhaust the register
-                // budget with two buffers. Use the single-buffer TMA path.
-                if constexpr (Tma::S != 3u || Tma::EPT_ < 24u) {
-                    constexpr auto two = alias_column_half_tma_pipe2_kernel<Tma, KH>;
-                    persistent = tma::pipe2_grid<Tma, one>(dev, a.items);
-                    if (persistent) {
-                        if (const auto err = dx::configure_smem<two>(Tma::smem_pipe2, stream, dev))
+                auto cfg = dx::configure_smem<one>(Tma::smem_1buf, stream, dev);
+                if (cfg == cudaSuccess) {
+                    unsigned persistent = 0u;
+                    auto kernel = one;
+                    // At s=3, the large 24-element FFT plans exhaust the register
+                    // budget with two buffers. Use the single-buffer TMA path.
+                    if constexpr (Tma::S != 3u || Tma::EPT_ < 24u) {
+                        constexpr auto two = alias_column_half_tma_pipe2_kernel<Tma, KH>;
+                        persistent = tma::pipe2_grid<Tma, one>(dev, a.items);
+                        if (persistent) {
+                            cfg = dx::configure_smem<two>(Tma::smem_pipe2, stream, dev);
+                            kernel = two;
+                        }
+                    }
+                    if (cfg == cudaSuccess) {
+                        if (const auto err = tma::launch_optional_pdl(kernel,
+                                persistent ? dim3(persistent) : grid, Tma::block_dim,
+                                persistent ? Tma::smem_pipe2 : Tma::smem_1buf, stream, pdl, map, pad, a, pdl))
                             return err;
-                        kernel = two;
+                        continue;
                     }
                 }
-                if (const auto err = tma::launch_optional_pdl(kernel,
-                        persistent ? dim3(persistent) : grid, Tma::block_dim,
-                        persistent ? Tma::smem_pipe2 : Tma::smem_1buf, stream, pdl, map, pad, a, pdl))
-                    return err;
-                continue;
+                cudaGetLastError();
             }
         }
         constexpr unsigned smem = Portable::template smem<NEAREST>;

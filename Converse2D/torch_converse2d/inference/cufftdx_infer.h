@@ -69,6 +69,7 @@ cudaError_t launch_padded_loop_half(const void *x, void *out, int64_t planes,
                                     const TapTables &taps, int dev = -1);
 bool padded_column_float_supported(int64_t h, int64_t w);
 bool padded_column_half_supported(int64_t h, int64_t w);
+int64_t padded_column_half_smem(int64_t h, int64_t w);
 cudaError_t launch_padded_column_float(const void *x, void *out, void *spectrum,
                                        int64_t planes, int64_t chunk,
                                        int64_t channels, int64_t h0, int64_t w0,
@@ -92,6 +93,7 @@ cudaError_t launch_column(void *z, const void *gt, int64_t planes,
                           int dev = -1, bool use_pdl = false);
 
 bool column_half_supported(int64_t h);
+int64_t column_half_smem(int64_t h);
 cudaError_t launch_column_half(void *z_h2, const float *scale_row, float *scale_col,
     int64_t planes, int64_t channels, int64_t h, int64_t w, bool batch_kernels,
     int64_t plane_offset, cudaStream_t stream, const TapTables &taps, int dev, bool use_pdl);

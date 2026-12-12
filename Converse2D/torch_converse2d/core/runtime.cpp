@@ -18,11 +18,9 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <exception>
 #include <map>
 #include <mutex>
-#include <tuple>
 #include <vector>
 #endif
 
@@ -256,6 +254,10 @@ HardwareProfile query_hardware(int dev) {
     if (cacheable && g_hw_ready[dev].load(std::memory_order_relaxed))
         return g_hw_cache[dev];
     HardwareProfile hw;
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    hw.cc = major * 10 + minor;
     cudaDeviceGetAttribute(&hw.max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&hw.l2_bytes, cudaDevAttrL2CacheSize, dev);
     cudaDeviceGetAttribute(&hw.sm_count, cudaDevAttrMultiProcessorCount, dev);
@@ -298,29 +300,31 @@ void reset_l2_persistence() {
     }
 }
 
+int64_t l2_whole_budget(const HardwareProfile &hw) {
+    return static_cast<int64_t>(0.80 * hw.l2_bytes);
+}
+
+int64_t l2_chunk_budget(const HardwareProfile &hw) {
+    int64_t budget = static_cast<int64_t>(0.55 * hw.l2_bytes);
+    if (hw.persist_max > 0)
+        budget = std::min<int64_t>(budget, hw.persist_max);
+    if (hw.win_max > 0)
+        budget = std::min<int64_t>(budget, hw.win_max);
+    return budget;
+}
+
 L2TilePlan plan_l2_tiling(int dev, int64_t planes, int64_t plane_bytes,
                           int64_t persist_plane_bytes, int64_t groups_per_plane) {
     L2TilePlan p{planes, false, 0};
     if (persist_plane_bytes <= 0)
         persist_plane_bytes = plane_bytes;
     const HardwareProfile hw = query_hardware(dev);
-    const int l2_bytes = hw.l2_bytes, win_max = hw.win_max,
-              persist_max = hw.persist_max;
-    if (l2_bytes <= 0 || plane_bytes <= 0)
-        return p;
     // The whole intermediate fits in normal L2 without extra chunk launches or
     // a persistence window.
-    const auto whole_budget = static_cast<int64_t>(0.80 * static_cast<double>(l2_bytes));
-    if (planes <= whole_budget / plane_bytes)
+    if (hw.l2_bytes <= 0 || plane_bytes <= 0 || planes <= l2_whole_budget(hw) / plane_bytes)
         return p;
-
-    int64_t budget = static_cast<int64_t>(0.55 * static_cast<double>(l2_bytes));
-    if (persist_max > 0 && budget > persist_max)
-        budget = persist_max;
-    if (win_max > 0 && budget > win_max)
-        budget = win_max;
     const int64_t max_chunk =
-        std::min(converse2d::kMaxGridY, budget / plane_bytes);
+        std::min(converse2d::kMaxGridY, l2_chunk_budget(hw) / plane_bytes);
     if (max_chunk < 1)
         return p;
     const int64_t nchunks = (planes + max_chunk - 1) / max_chunk;
@@ -330,17 +334,14 @@ L2TilePlan plan_l2_tiling(int dev, int64_t planes, int64_t plane_bytes,
         const auto waves = [&](int64_t count) {
             return (count * groups_per_plane + hw.sm_count - 1) / hw.sm_count;
         };
-        // Account for both full chunks and the tail launch; break ties with
-        // fewer launches and proximity to the balanced chunk size.
+        // Compare wave counts only among chunks that keep the minimum
+        // launch count. A small wave saving cannot justify an extra tail.
         const auto score = [&](int64_t chunk) {
             const int64_t full = planes / chunk, tail = planes % chunk;
-            const int64_t total_waves = full * waves(chunk) + waves(tail);
-            return std::make_tuple(total_waves, full + (tail != 0),
-                                   std::abs(chunk - balanced));
+            return full * waves(chunk) + waves(tail);
         };
         auto best = score(balanced);
-        const int64_t low = std::max<int64_t>(1, (planes + nchunks) / (nchunks + 1));
-        for (int64_t chunk = low; chunk <= max_chunk; ++chunk) {
+        for (int64_t chunk = balanced + 1; chunk <= max_chunk; ++chunk) {
             const auto candidate = score(chunk);
             if (candidate < best) {
                 p.chunk = chunk;
@@ -350,9 +351,9 @@ L2TilePlan plan_l2_tiling(int dev, int64_t planes, int64_t plane_bytes,
     }
     const size_t z_bytes =
         static_cast<size_t>(p.chunk) * static_cast<size_t>(persist_plane_bytes);
-    if (persist_max > 0 && win_max > 0 && z_bytes > 0) {
+    if (hw.persist_max > 0 && hw.win_max > 0 && z_bytes > 0) {
         p.use_persist = true;
-        p.window_bytes = std::min(z_bytes, static_cast<size_t>(win_max));
+        p.window_bytes = std::min(z_bytes, static_cast<size_t>(hw.win_max));
     }
     return p;
 }
@@ -675,6 +676,11 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
         return false;
     const bool use_pdl = (scaled || !nearest) && use_hr_row_dx && row_tma::pdl_enabled(dev);
     const bool chunked_lr = (chunk < planes) || (io_dt != MixedDtype::Float32);
+    // A graph with no warmup forwards has no stream-local low-resolution
+    // plan yet. ATen can record the dense R2C in that graph while the column
+    // and high-resolution row passes keep their selected spectrum format.
+    const bool capture_lr_fft = io_dt != MixedDtype::Float32 && use_hr_row_dx &&
+        c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None;
 
     at::Tensor fy_whole;
     at::Tensor fy_chunk;
@@ -696,8 +702,11 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
     Plan *r2c_main = nullptr, *r2c_tail = nullptr;
     if (chunked_lr) {
         r2c_main = &plan_for(R2C, dev, count_main, H, W, 0);
-        if (!r2c_main->ok)
-            return false;
+        if (!r2c_main->ok) {
+            if (!capture_lr_fft)
+                return false;
+            r2c_main = nullptr;
+        }
         r2c_tail = r2c_main;
     }
     Plan *fwd_tail = fwd_main, *inv_tail = inv_main;
@@ -719,9 +728,13 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
             max_ws = std::max(max_ws, fwd_tail->workspace);
         if (chunked_lr) {
             r2c_tail = &plan_for(R2C, dev, count_tail, H, W, 0);
-            if (!r2c_tail->ok)
-                return false;
-            max_ws = std::max(max_ws, r2c_tail->workspace);
+            if (r2c_tail->ok) {
+                max_ws = std::max(max_ws, r2c_tail->workspace);
+            } else {
+                if (!capture_lr_fft)
+                    return false;
+                r2c_tail = nullptr;
+            }
         }
     }
 
@@ -744,7 +757,7 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
             bind_plan(*r2c_tail, stream, ws_ptr);
     }
 
-    if (chunked_lr)
+    if (r2c_main || r2c_tail)
         fy_chunk = at::empty({chunk, H, lr_half}, x.options().dtype(at::kComplexFloat));
     auto z = at::empty({chunk, Hs, pitch}, x.options().dtype(scaled ? at::kInt : at::kComplexFloat));
     auto scale_row = scaled && !nearest
@@ -805,10 +818,18 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
         const int64_t eb = mixed_elem_bytes(io_dt);
         for (int64_t first = 0; first < planes; first += chunk) {
             const int64_t count = std::min(chunk, planes - first);
-            Plan &r2c = (count == count_main) ? *r2c_main : *r2c_tail;
             C10_CUDA_CHECK(launch_cast_to_fp32(
                 x_bytes + first * H * W * eb, lr_ptr, count * H * W, io_dt, stream));
-            execute_bound(r2c, lr_ptr, fy_chunk.data_ptr(), CUFFT_FORWARD);
+            Plan *r2c = (count == count_main) ? r2c_main : r2c_tail;
+            at::Tensor fy_capture;
+            const void *fy_ptr = nullptr;
+            if (r2c) {
+                execute_bound(*r2c, lr_ptr, fy_chunk.data_ptr(), CUFFT_FORWARD);
+                fy_ptr = fy_chunk.const_data_ptr();
+            } else {
+                fy_capture = at::fft_rfft2(io_lr.narrow(0, 0, count)).contiguous();
+                fy_ptr = fy_capture.const_data_ptr();
+            }
             if (scaled) {
                 float *sr = nearest ? nullptr : scale_row.data_ptr<float>();
                 float *sc = scale_col.data_ptr<float>();
@@ -816,7 +837,7 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
                     C10_CUDA_CHECK(row_tma::launch_r2c_half(
                         x0_bytes + first * Hs * Ws * eb, z.data_ptr(), sr, count, Hs, Ws,
                         pitch, io_dt, use_pdl, stream, dev));
-                (*half_cb)(z.data_ptr(), sr, sc, fy_chunk.const_data_ptr(), count, first, use_pdl, stream);
+                (*half_cb)(z.data_ptr(), sr, sc, fy_ptr, count, first, use_pdl, stream);
                 C10_CUDA_CHECK(row_tma::launch_c2r_half(
                     z.data_ptr(), sc, out_bytes + first * Hs * Ws * eb, count, Hs, Ws,
                     pitch, io_dt, use_pdl, stream, dev));
@@ -834,7 +855,7 @@ static bool run_fixed_alias_row_column_impl(const at::Tensor &x, const at::Tenso
                     execute_bound(forward, hr_ptr, z.data_ptr(), CUFFT_FORWARD);
                 }
             }
-            (*col_cb)(z.data_ptr(), fy_chunk.const_data_ptr(), count, first, use_pdl, stream);
+            (*col_cb)(z.data_ptr(), fy_ptr, count, first, use_pdl, stream);
             if (use_hr_row_dx) {
                 C10_CUDA_CHECK(row_tma::launch_c2r(
                     z.data_ptr(), out_bytes + first * Hs * Ws * eb, count, Hs, Ws, pitch,

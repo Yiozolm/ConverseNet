@@ -403,6 +403,31 @@ cudaError_t launch_loop_half_impl(const void* x, void* out, int64_t planes,
 }
 
 template <class Row, class Col, unsigned F, class SpecT>
+struct PaddedPassMemory {
+    using RowF = typename Row::Forward;
+    using RowI = typename Row::Inverse;
+    static constexpr bool scaled = SpectrumStorageTraits<SpecT>::scaled;
+    static constexpr unsigned fwd_bytes = scaled && RowF::stride == 64
+        ? dx::round16(RowF::shared_memory_size) + Row::rows * 2 * sizeof(float)
+        : RowF::shared_memory_size;
+    static constexpr unsigned inv_bytes = scaled
+        ? dx::umax(RowI::shared_memory_size, dx::round16(Row::half * sizeof(float)))
+        : RowI::shared_memory_size;
+    static constexpr unsigned col_bytes = PaddedColumnMemory<Col, F, SpecT>::bytes;
+};
+
+template <class R, class Visitor>
+R visit_padded_column(int64_t h, R fallback, Visitor visit) {
+    switch (h) {
+    case 256:  return visit(PaddedRowPlan<256, 8, 8>{}, dx::Column<256, 8, 8, ARCH>{});
+    case 384:  return visit(PaddedRowPlan<384, 12, 8>{}, dx::Column<384, 12, 8, ARCH>{});
+    case 512:  return visit(PaddedRowPlan<512, 8, 4>{}, dx::Column<512, 8, 8, ARCH>{});
+    case 1024: return visit(PaddedRowPlan<1024, 16, 4>{}, dx::Column<1024, 16, 4, ARCH>{});
+    default:   return fallback;
+    }
+}
+
+template <class Row, class Col, unsigned F, class SpecT>
 cudaError_t launch_padded_col_impl(const void* x, void* out, SpecT* z,
                                   float* scale_row, float* scale_col,
                                   int64_t planes, int64_t chunk_size,
@@ -411,14 +436,10 @@ cudaError_t launch_padded_col_impl(const void* x, void* out, SpecT* z,
     using RowF = typename Row::Forward;
     using RowI = typename Row::Inverse;
     constexpr unsigned H = Col::height;
-    constexpr bool scaled = SpectrumStorageTraits<SpecT>::scaled;
-    constexpr unsigned fwd_bytes = scaled && RowF::stride == 64
-        ? dx::round16(RowF::shared_memory_size) + Row::rows * 2 * sizeof(float)
-        : RowF::shared_memory_size;
-    constexpr unsigned inv_bytes = scaled
-        ? dx::umax(RowI::shared_memory_size, dx::round16(Row::half * sizeof(float)))
-        : RowI::shared_memory_size;
-    constexpr unsigned col_bytes = PaddedColumnMemory<Col, F, SpecT>::bytes;
+    using Memory = PaddedPassMemory<Row, Col, F, SpecT>;
+    constexpr unsigned fwd_bytes = Memory::fwd_bytes;
+    constexpr unsigned inv_bytes = Memory::inv_bytes;
+    constexpr unsigned col_bytes = Memory::col_bytes;
     if (auto err = dx::configure_smem<padded_columns<Col, F, SpecT>>(col_bytes, stream, dev))
         return err;
     for (int64_t start = 0; start < planes; start += chunk_size) {
@@ -452,18 +473,11 @@ cudaError_t launch_padded_column(const void* x, void* out, SpecT* z,
         taps.lamv, taps.kh, static_cast<int>(channels), batch_kernels,
         1.f / (static_cast<float>(h) * static_cast<float>(h)),
     };
-    auto launch = [&](auto row, auto col) {
+    return visit_padded_column(h, cudaErrorInvalidValue, [&](auto row, auto col) {
         using Col = decltype(col);
         return launch_padded_col_impl<decltype(row), Col, Col::ColF::ffts_per_block>(
             x, out, z, scale_row, scale_col, planes, chunk, im, tp, dtype, stream, dev);
-    };
-    switch (h) {
-    case 256:  return launch(PaddedRowPlan<256, 8, 8>{}, dx::Column<256, 8, 8, ARCH>{});
-    case 384:  return launch(PaddedRowPlan<384, 12, 8>{}, dx::Column<384, 12, 8, ARCH>{});
-    case 512:  return launch(PaddedRowPlan<512, 8, 4>{}, dx::Column<512, 8, 8, ARCH>{});
-    case 1024: return launch(PaddedRowPlan<1024, 16, 4>{}, dx::Column<1024, 16, 4, ARCH>{});
-    default:   return cudaErrorInvalidValue;
-    }
+    });
 }
 
 } // namespace
@@ -503,7 +517,17 @@ bool padded_column_float_supported(int64_t h, int64_t w) {
 }
 
 bool padded_column_half_supported(int64_t h, int64_t w) {
-    return padded_column_float_supported(h, w);
+    return padded_column_half_smem(h, w) > 0;
+}
+
+int64_t padded_column_half_smem(int64_t h, int64_t w) {
+    if (h != w)
+        return 0;
+    return visit_padded_column(h, int64_t{0}, [](auto row, auto col) {
+        using Col = decltype(col);
+        using Memory = PaddedPassMemory<decltype(row), Col, Col::ColF::ffts_per_block, __half2>;
+        return static_cast<int64_t>(std::max({Memory::fwd_bytes, Memory::inv_bytes, Memory::col_bytes}));
+    });
 }
 
 cudaError_t launch_padded_column_float(const void* x, void* out, void* spectrum,
@@ -543,6 +567,7 @@ cudaError_t launch_padded_loop_half(const void*, void*, int64_t, int64_t, int64_
 }
 bool padded_column_float_supported(int64_t, int64_t) { return false; }
 bool padded_column_half_supported(int64_t, int64_t) { return false; }
+int64_t padded_column_half_smem(int64_t, int64_t) { return 0; }
 cudaError_t launch_padded_column_float(const void*, void*, void*, int64_t, int64_t, int64_t,
                                        int64_t, int64_t, int64_t, int, MixedDtype, bool,
                                        cudaStream_t, const TapTables&, int) {

@@ -482,7 +482,9 @@ cudaError_t launch_column_half_kh(void *z, const float *scale_row, float *scale_
     constexpr auto one = column_half_taps_tma_1buf_kernel<Tma, KH>;
     constexpr auto two = column_half_taps_tma_pipe2_kernel<Tma, KH>;
     constexpr auto portable = column_half_taps_portable_kernel<Portable, KH>;
-    const bool use_tma = tma::tma_3d_ready<one>(dev) && (reinterpret_cast<uintptr_t>(z) & 15u) == 0u;
+    const bool use_tma = tma::tma_3d_ready<one>(dev) &&
+        Tma::smem_1buf <= tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev) &&
+        (reinterpret_cast<uintptr_t>(z) & 15u) == 0u;
     ColumnHalfArgs a{};
     a.filter.tab = static_cast<const float2 *>(taps.tab);
     a.filter.twid = static_cast<const float2 *>(taps.twid);
@@ -505,25 +507,23 @@ cudaError_t launch_column_half_kh(void *z, const float *scale_row, float *scale_
         CUtensorMap map{};
         if (use_tma && tma::make_half2_3d_tmap(map, a.z, a.filter.half, a.filter.pitch, H, step,
                 F, Tma::CHUNK_H, tma::tma_swizzle_enum<SWZ>()) == CUDA_SUCCESS) {
-            if (const auto err = dx::configure_smem<one>(Tma::smem_1buf, stream, dev))
-                return err;
-            const unsigned persistent = tma::pipe2_grid<Tma, one>(dev, a.filter.items);
-            if (persistent) {
-                if (const auto err = dx::configure_smem<two>(Tma::smem_pipe2, stream, dev))
-                    return err;
+            if (dx::configure_smem<one>(Tma::smem_1buf, stream, dev) == cudaSuccess) {
+                const unsigned persistent = tma::pipe2_grid<Tma, one>(dev, a.filter.items);
+                if (!persistent || dx::configure_smem<two>(Tma::smem_pipe2, stream, dev) == cudaSuccess) {
+                    if (const auto err = tma::launch_optional_pdl(persistent ? two : one,
+                            persistent ? dim3(persistent) : grid, Tma::block_dim,
+                            persistent ? Tma::smem_pipe2 : Tma::smem_1buf, stream, pdl, map, a, pdl))
+                        return err;
+                    continue;
+                }
             }
-            const auto err = tma::launch_optional_pdl(persistent ? two : one,
-                persistent ? dim3(persistent) : grid, Tma::block_dim,
-                persistent ? Tma::smem_pipe2 : Tma::smem_1buf, stream, pdl, map, a, pdl);
-            if (err)
-                return err;
-        } else {
-            if (const auto err = dx::configure_smem<portable>(Portable::smem, stream, dev))
-                return err;
-            portable<<<grid, P::block_dim, Portable::smem, stream>>>(a);
-            if (const auto err = cudaGetLastError())
-                return err;
+            cudaGetLastError();
         }
+        if (const auto err = dx::configure_smem<portable>(Portable::smem, stream, dev))
+            return err;
+        portable<<<grid, P::block_dim, Portable::smem, stream>>>(a);
+        if (const auto err = cudaGetLastError())
+            return err;
     }
     return cudaSuccess;
 }
@@ -724,7 +724,14 @@ cudaError_t dispatch_column(void *z, const void *gt, int64_t planes,
 } // namespace
 
 bool column_half_supported(int64_t h) {
-    return visit_column_half(h, false, [](auto) { return true; });
+    return column_half_smem(h) > 0;
+}
+
+int64_t column_half_smem(int64_t h) {
+    return visit_column_half(h, int64_t{0}, [](auto col) {
+        using P = decltype(col);
+        return static_cast<int64_t>(PortableColumnHalf<P, P::ColF::ffts_per_block>::smem);
+    });
 }
 
 cudaError_t launch_column_half(void *z_h2, const float *scale_row, float *scale_col,
@@ -788,6 +795,7 @@ cudaError_t launch_column(void *z, const void *gt, int64_t planes,
 #else
 namespace converse2d::fixed_filter {
 bool column_half_supported(int64_t) { return false; }
+int64_t column_half_smem(int64_t) { return 0; }
 cudaError_t launch_column_half(void *, const float *, float *, int64_t, int64_t, int64_t, int64_t,
     bool, int64_t, cudaStream_t, const TapTables &, int, bool) { return cudaErrorNotSupported; }
 Kind kind(int64_t, int64_t) { return NONE; }

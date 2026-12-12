@@ -52,6 +52,7 @@ bool set_mixed_io(c10::optional<bool> enabled); // nullopt restores env-driven m
 constexpr int64_t kHighL2PerSmThreshold = 512ll << 10;
 
 struct HardwareProfile {
+    int cc = 0;
     int max_smem = 0;
     int l2_bytes = 0;
     int sm_count = 1;
@@ -68,10 +69,12 @@ struct L2TilePlan {
 };
 
 HardwareProfile query_hardware(int dev);
+int64_t l2_whole_budget(const HardwareProfile &hw);
+int64_t l2_chunk_budget(const HardwareProfile &hw);
 
 // Wave-aware L2-resident chunking: bypasses chunking if the whole working set
 // fits in 0.80 * M_L2; otherwise searches chunk sizes <= 0.55 * M_L2 to minimize
-// total SM waves across full + tail chunks.
+// total SM waves across full + tail chunks without adding launches.
 L2TilePlan plan_l2_tiling(int dev, int64_t planes, int64_t plane_bytes,
                           int64_t persist_plane_bytes = 0,
                           int64_t groups_per_plane = 0);
