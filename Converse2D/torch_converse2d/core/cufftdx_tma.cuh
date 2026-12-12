@@ -5,6 +5,7 @@
 // runtime + PTX-version gating so lower-arch PTX binaries never invoke empty TMA stubs.
 #include "cufftdx_s1.cuh"
 #include <cuda.h>
+#include "spectrum_storage.cuh"
 #include <cuda_runtime.h>
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
 #include <cuda/ptx>
@@ -261,6 +262,24 @@ inline CUresult make_complex_3d_tmap(
               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
 }
 
+inline CUresult make_half2_3d_tmap(
+    CUtensorMap &tmap, void *z_ptr, unsigned valid_cols, unsigned pitch,
+    unsigned H, unsigned planes, unsigned box_cols, unsigned box_h,
+    CUtensorMapSwizzle swizzle,
+    CUtensorMapL2promotion l2_promo = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
+    const auto fn = resolve_tensor_map_encode_tiled();
+    if (!fn)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    const cuuint64_t global_dim[3] = {valid_cols, H, planes};
+    const cuuint64_t global_strides[2] = {pitch * 4ULL, H * pitch * 4ULL};
+    const cuuint32_t box_dim[3] = {box_cols, box_h, 1u};
+    const cuuint32_t elem_strides[3] = {1u, 1u, 1u};
+    return fn(&tmap, CU_TENSOR_MAP_DATA_TYPE_UINT32, 3u, z_ptr,
+              global_dim, global_strides, box_dim, elem_strides,
+              CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, l2_promo,
+              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+}
+
 template <class KernelT, class... Args>
 inline cudaError_t launch_optional_pdl(
     KernelT kernel, dim3 grid, dim3 block, unsigned smem,
@@ -284,35 +303,38 @@ inline cudaError_t launch_optional_pdl(
     return cudaGetLastError();
 }
 
-// Compute the swizzled complex-element reference matching Hopper/Blackwell TMA hardware.
+// The XOR acts on byte offsets for either element size.
+template <unsigned SWIZZLE_BYTES>
+__device__ __forceinline__ unsigned tma_swizzle_offset(unsigned byte_off) {
+    if constexpr (SWIZZLE_BYTES == 32u)
+        return byte_off ^ ((byte_off & 0x80u) >> 3);
+    if constexpr (SWIZZLE_BYTES == 64u)
+        return byte_off ^ ((byte_off & 0x180u) >> 3);
+    if constexpr (SWIZZLE_BYTES == 128u)
+        return byte_off ^ ((byte_off & 0x380u) >> 3);
+    return byte_off;
+}
+
 template <unsigned SWIZZLE_BYTES, unsigned ROW_COLS, class C>
 __device__ __forceinline__ C &tma_c_ref(C *base, unsigned row, unsigned col) {
-    static_assert(sizeof(C) == 8u, "complex type must be 8 bytes");
-    const unsigned byte_off = (row * ROW_COLS + col) * 8u;
-    unsigned swizzled = byte_off;
-    if constexpr (SWIZZLE_BYTES == 32u) {
-        swizzled = byte_off ^ ((byte_off & 0x80u) >> 3);
-    } else if constexpr (SWIZZLE_BYTES == 64u) {
-        swizzled = byte_off ^ ((byte_off & 0x180u) >> 3);
-    } else if constexpr (SWIZZLE_BYTES == 128u) {
-        swizzled = byte_off ^ ((byte_off & 0x380u) >> 3);
-    }
-    return *reinterpret_cast<C *>(reinterpret_cast<unsigned char *>(base) + swizzled);
+    static_assert(sizeof(C) == 8u);
+    return base[tma_swizzle_offset<SWIZZLE_BYTES>((row * ROW_COLS + col) * 8u) / 8u];
 }
 
 template <unsigned SWIZZLE_BYTES, unsigned ROW_COLS, class C>
 __device__ __forceinline__ const C &tma_c_cref(const C *base, unsigned row, unsigned col) {
-    static_assert(sizeof(C) == 8u, "complex type must be 8 bytes");
-    const unsigned byte_off = (row * ROW_COLS + col) * 8u;
-    unsigned swizzled = byte_off;
-    if constexpr (SWIZZLE_BYTES == 32u) {
-        swizzled = byte_off ^ ((byte_off & 0x80u) >> 3);
-    } else if constexpr (SWIZZLE_BYTES == 64u) {
-        swizzled = byte_off ^ ((byte_off & 0x180u) >> 3);
-    } else if constexpr (SWIZZLE_BYTES == 128u) {
-        swizzled = byte_off ^ ((byte_off & 0x380u) >> 3);
-    }
-    return *reinterpret_cast<const C *>(reinterpret_cast<const unsigned char *>(base) + swizzled);
+    return tma_c_ref<SWIZZLE_BYTES, ROW_COLS>(base, row, col);
+}
+
+template <unsigned SWIZZLE_BYTES, unsigned ROW_COLS, class T>
+__device__ __forceinline__ T &tma_h2_ref(T *base, unsigned row, unsigned col) {
+    static_assert(sizeof(T) == 4u);
+    return base[tma_swizzle_offset<SWIZZLE_BYTES>((row * ROW_COLS + col) * 4u) / 4u];
+}
+
+template <unsigned SWIZZLE_BYTES, unsigned ROW_COLS>
+__device__ __forceinline__ const __half2 &tma_h2_cref(const __half2 *base, unsigned row, unsigned col) {
+    return tma_h2_ref<SWIZZLE_BYTES, ROW_COLS>(base, row, col);
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
@@ -647,6 +669,150 @@ __device__ __forceinline__ void alias_store_odd_mirrored_branch(
         }
         dst[G - 1u] = src[G - 1u];
     }
+}
+
+constexpr bool tma_half_swizzle_compatible(unsigned height, unsigned lanes, unsigned bytes) {
+    const unsigned chunk = tma_chunk_h(height);
+    return lanes % 4u == 0u && height % chunk == 0u &&
+        (bytes == 0u || (lanes * 4u == bytes &&
+         (chunk == height || (chunk * lanes * 4u) % (bytes * 8u) == 0u)));
+}
+
+template <unsigned Alignment>
+constexpr unsigned round_up(unsigned bytes) {
+    return (bytes + Alignment - 1u) / Alignment * Alignment;
+}
+
+template <unsigned H, unsigned EPT, unsigned F, unsigned ARCH, unsigned SWIZZLE_BYTES>
+struct TmaColumnHalf : TmaColumn<H, EPT, F, ARCH, 0u> {
+    using Base = TmaColumn<H, EPT, F, ARCH, 0u>;
+    static constexpr unsigned SWIZZLE = SWIZZLE_BYTES;
+    static_assert(tma_half_swizzle_compatible(H, F, SWIZZLE));
+    static constexpr unsigned tile_bytes = round128(H * F * 4u);
+    static constexpr unsigned buf_bytes = round_up<dx::umax(128u, SWIZZLE * 8u)>(
+        dx::umax(tile_bytes, Base::work_bytes));
+    static constexpr unsigned scale_row_bytes = round128(H * 4u);
+    static constexpr unsigned other_bytes = Base::tap_bytes + Base::bar_bytes + scale_row_bytes;
+    static constexpr unsigned smem_1buf = buf_bytes + other_bytes;
+    static constexpr unsigned smem_pipe2 = 2u * buf_bytes + other_bytes;
+};
+
+template <class P>
+__device__ __forceinline__ void issue_s1_half_g2s(__half2 *buf, const CUtensorMap *map,
+    unsigned v0, unsigned plane, uint64_t *bar, uint64_t &token) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    token = tma_arrive_expect_tx(bar, P::height * P::FF * 4u);
+#pragma unroll
+    for (unsigned row = 0; row < P::height; row += P::CHUNK_H)
+        tma_g2s_3d(buf + row * P::FF, map, v0, row, plane, bar);
+#endif
+}
+
+template <class P>
+__device__ __forceinline__ void issue_s1_half_s2g(const __half2 *buf, const CUtensorMap *map,
+    unsigned v0, unsigned plane) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+#pragma unroll
+    for (unsigned row = 0; row < P::height; row += P::CHUNK_H)
+        tma_s2g_3d(map, v0, row, plane, buf + row * P::FF);
+    tma_commit_s2g();
+#endif
+}
+
+template <unsigned HS, unsigned SCALE, unsigned G, unsigned ARCH, unsigned EPT,
+          unsigned SWIZZLE_BYTES>
+struct TmaAliasColumnHalf : TmaAliasColumn<HS, SCALE, G, ARCH, EPT, 0u> {
+    using Base = TmaAliasColumn<HS, SCALE, G, ARCH, EPT, 0u>;
+    static constexpr unsigned SWIZZLE = SWIZZLE_BYTES;
+    static_assert(tma_half_swizzle_compatible(HS, G, SWIZZLE));
+    static constexpr unsigned G_PAD = G + 4u;
+    static constexpr unsigned tile_bytes =
+        round128(HS * ((SCALE - 1u) * G + G_PAD) * 4u);
+    static constexpr unsigned buf_bytes = round_up<dx::umax(128u, SWIZZLE * 8u)>(
+        dx::umax(dx::umax(tile_bytes, Base::work_bytes), Base::stage2_bytes));
+    static constexpr unsigned scale_row_bytes = round128(HS * 4u);
+    static constexpr unsigned other_bytes =
+        Base::tap_bytes + Base::twid_bytes + Base::bar_bytes + scale_row_bytes;
+    static constexpr unsigned smem_1buf = buf_bytes + other_bytes;
+    static constexpr unsigned smem_pipe2 = 2u * buf_bytes + other_bytes;
+};
+
+template <unsigned S, unsigned G>
+__device__ __forceinline__ unsigned alias_half_x_start(unsigned w0, unsigned W, unsigned branch) {
+    const unsigned lo = w0 + branch * W;
+    return lo > W * S / 2u ? W * S - (lo + G - 1u) : lo;
+}
+
+template <unsigned S, unsigned G>
+__device__ __forceinline__ bool alias_half_group_is_tma_clean(unsigned w0, unsigned W,
+                                                              unsigned lr_half) {
+    if (w0 + G > lr_half)
+        return false;
+#pragma unroll
+    for (unsigned b = 0; b < S; ++b) {
+        const unsigned lo = w0 + b * W, hi = lo + G - 1u;
+        const unsigned nyquist = W * S / 2u;
+        const bool all_owned = hi <= nyquist ||
+            (lo > nyquist && w0 > 0u && 2u * (w0 + G - 1u) < W);
+        if (!all_owned)
+            return false;
+        const unsigned x_start = alias_half_x_start<S, G>(w0, W, b);
+        if (b < S - 1u && (x_start & 3u) != 0u)
+            return false;
+    }
+    return true;
+}
+
+template <class P>
+__device__ __forceinline__ void issue_alias_half_g2s(__half2 *buf, const CUtensorMap *map,
+    const CUtensorMap *map_pad, unsigned w0, unsigned plane, unsigned W,
+    bool clean, uint64_t *bar, uint64_t &token) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    constexpr unsigned S = P::S, G = P::G_;
+    const unsigned last_x = alias_half_x_start<S, G>(w0, W, S - 1u);
+    const bool last_unaligned = (last_x & 3u) != 0u;
+    token = tma_arrive_expect_tx(bar, clean ? (S * G + (last_unaligned ? 4u : 0u)) * P::height * 4u : 0u);
+    if (!clean)
+        return;
+#pragma unroll
+    for (unsigned b = 0; b < S; ++b) {
+        const unsigned x = alias_half_x_start<S, G>(w0, W, b);
+        auto *slab = buf + b * P::slab_elems;
+        const bool padded = b == S - 1u && last_unaligned;
+#pragma unroll
+        for (unsigned row = 0; row < P::height; row += P::CHUNK_H)
+            tma_g2s_3d(slab + row * (padded ? P::G_PAD : G), padded ? map_pad : map,
+                       x & ~3u, row, plane, bar);
+    }
+#endif
+}
+
+template <class P>
+__device__ __forceinline__ void issue_alias_half_s2g(const __half2 *buf, const CUtensorMap *map,
+    unsigned w0, unsigned plane, unsigned W) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    constexpr unsigned G = P::G_;
+#pragma unroll
+    for (unsigned b = 0; b < P::S; ++b) {
+        const unsigned x = alias_half_x_start<P::S, G>(w0, W, b);
+        if ((x & 3u) == 0u) {
+#pragma unroll
+            for (unsigned row = 0; row < P::height; row += P::CHUNK_H)
+                tma_s2g_3d(map, x, row, plane, buf + b * P::slab_elems + row * G);
+        }
+    }
+    tma_commit_s2g();
+#endif
+}
+
+template <class P>
+__device__ __forceinline__ void alias_half_store_unaligned_branch(
+    const __half2 *slab, __half2 *z, unsigned tid, unsigned x, unsigned pitch) {
+    constexpr unsigned G = P::G_;
+    // Adjacent threads store consecutive elements within each row, including
+    // the unaligned ends. A vector write could cross into another CTA's columns.
+    for (unsigned e = tid; e < P::height * G; e += P::threads)
+        z[(e / G) * pitch + x + e % G] = slab[e];
 }
 
 } // namespace converse2d::tma

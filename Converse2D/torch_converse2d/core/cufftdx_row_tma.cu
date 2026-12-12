@@ -8,6 +8,7 @@
 #ifdef CONVERSE2D_WITH_CUFFTDX
 #include "cufftdx_tma.cuh"
 #include "mixed_io.cuh"
+#include "spectrum_storage.cuh"
 
 #include <algorithm>
 #include <type_traits>
@@ -284,6 +285,186 @@ __global__ void __launch_bounds__(P::THREADS, 1)
 #endif
 }
 
+template <class P>
+struct HalfRowMemory {
+    static constexpr unsigned reduction = dx::spectrum_peak_count<P::TX, P::ROWS_PER_BLK> * 4u;
+    static constexpr unsigned work = dx::umax(P::work_bytes, reduction);
+    static constexpr unsigned c2r_buf = dx::umax(P::work_bytes,
+        tma::round128(P::ROWS_PER_BLK * P::PITCH * sizeof(__half2)));
+    static constexpr unsigned scales = tma::round128(P::WH * sizeof(float));
+};
+
+template <class P, class IoT, bool TMA>
+__device__ __forceinline__ void row_r2c_half(const IoT *input, __half2 *z, float *scale_row,
+    unsigned H, unsigned pitch, unsigned char *smem) {
+    using FFT = typename P::RowF;
+    using Tr = IoTraits<IoT>;
+    const unsigned tx = threadIdx.x, lane = threadIdx.y, r0 = blockIdx.x * P::ROWS_PER_BLK;
+    const size_t first = size_t(blockIdx.y) * H + r0;
+    const size_t row = first + lane;
+    const IoT *src = input + row * P::WW;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (TMA) {
+        auto *bar = reinterpret_cast<uint64_t *>(smem + P::template r2c_buf_bytes<IoT>);
+        if (tx == 0u && lane == 0u) {
+            tma::tma_init_mbar(bar, 1u);
+            tma::tma_fence_mbar_init();
+            constexpr unsigned bytes = P::ROWS_PER_BLK * P::WW * sizeof(IoT);
+            const auto token = tma::tma_arrive_expect_tx(bar, bytes);
+            tma::bulk_g2s_cta(smem, input + first * P::WW, bytes, bar);
+            tma::tma_wait_mbar(bar, token);
+        }
+        __syncthreads();
+        src = reinterpret_cast<const IoT *>(smem) + lane * P::WW;
+    }
+#endif
+    typename P::C reg[P::storage];
+    auto *in = reinterpret_cast<typename FFT::input_type *>(reg);
+#pragma unroll
+    for (unsigned i = 0; i < FFT::input_ept; ++i) {
+        const unsigned w = tx + i * P::TX;
+        if (w < FFT::input_length)
+            in[i] = Tr::load(src, w);
+    }
+    if constexpr (TMA)
+        __syncthreads();
+    FFT().execute(reg, smem);
+    if constexpr (HalfRowMemory<P>::reduction != 0u)
+        __syncthreads();
+    const auto *res = reinterpret_cast<const typename FFT::output_type *>(reg);
+    const float inv = dx::spectrum_inv_scale<P::TX, P::ROWS_PER_BLK, FFT::output_ept>(
+        res, FFT::output_length, tx, lane, reinterpret_cast<float *>(smem), scale_row + row);
+#pragma unroll
+    for (unsigned i = 0; i < FFT::output_ept; ++i) {
+        const unsigned k = tx + i * P::TX;
+        if (k < FFT::output_length)
+            z[row * pitch + k] = dx::SpectrumStorageTraits<__half2>::pack(res[i], inv);
+    }
+}
+
+template <class P, class IoT, bool TMA>
+__device__ __forceinline__ void row_c2r_half(const __half2 *z, const float *scale_col, IoT *out,
+    unsigned H, unsigned pitch, bool pdl, unsigned char *smem) {
+    using FFT = typename P::RowI;
+    using Tr = IoTraits<IoT>;
+    using C = typename P::C;
+    const unsigned tx = threadIdx.x, lane = threadIdx.y, tid = tx + lane * P::TX;
+    const size_t first = size_t(blockIdx.y) * H + blockIdx.x * P::ROWS_PER_BLK;
+    const size_t row = first + lane;
+    const __half2 *src = z + row * pitch;
+    constexpr unsigned buf = TMA ? HalfRowMemory<P>::c2r_buf : P::work_bytes;
+    auto *scales = reinterpret_cast<float *>(smem + buf);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (TMA) {
+        auto *bar = reinterpret_cast<uint64_t *>(smem + buf + HalfRowMemory<P>::scales);
+        if (tid == 0u) {
+            tma::tma_init_mbar(bar, 1u);
+            tma::tma_fence_mbar_init();
+        }
+        if (pdl)
+            cudaGridDependencySynchronize();
+        if (tid == 0u) {
+            const unsigned bytes = P::ROWS_PER_BLK * pitch * sizeof(__half2);
+            const auto token = tma::tma_arrive_expect_tx(bar, bytes);
+            tma::bulk_g2s_cta(smem, z + first * pitch, bytes, bar);
+            tma::tma_wait_mbar(bar, token);
+        }
+        src = reinterpret_cast<const __half2 *>(smem) + lane * pitch;
+    }
+#endif
+    for (unsigned k = tid; k < P::WH; k += P::THREADS)
+        scales[k] = scale_col[size_t(blockIdx.y) * P::WH + k];
+    __syncthreads();
+
+    C reg[P::storage];
+#pragma unroll
+    for (unsigned i = 0; i < FFT::input_ept; ++i) {
+        const unsigned k = tx + i * P::TX;
+        if (k < FFT::input_length) {
+            C v = dx::SpectrumStorageTraits<__half2>::unpack<C>(src[k], scales[k]);
+            if (k == 0u || k == P::WW / 2u)
+                v.y = 0.f;
+            reg[i] = v;
+        }
+    }
+    if constexpr (TMA)
+        __syncthreads();
+    FFT().execute(reg, smem);
+
+    auto *dst = out + row * P::WW;
+    if constexpr (TMA) {
+        __syncthreads();
+        dst = reinterpret_cast<IoT *>(smem) + lane * P::WW;
+    }
+    const auto *res = reinterpret_cast<const typename FFT::output_type *>(reg);
+#pragma unroll
+    for (unsigned i = 0; i < FFT::output_ept; ++i) {
+        const unsigned w = tx + i * P::TX;
+        if (w < FFT::output_length)
+            Tr::store(dst, w, res[i]);
+    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if constexpr (TMA) {
+        tma::tma_fence_proxy_shared();
+        __syncthreads();
+        if (tid == 0u) {
+            tma::bulk_s2g_cta(out + first * P::WW, smem, P::ROWS_PER_BLK * P::WW * sizeof(IoT));
+            tma::tma_commit_s2g();
+            tma::tma_wait_s2g_read<0>();
+        }
+    }
+#endif
+}
+
+template <class P, class IoT>
+__global__ void __launch_bounds__(P::THREADS, 1)
+row_r2c_half_portable_kernel(const IoT *x, __half2 *z, float *scales, unsigned H, unsigned pitch, bool) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+    constexpr bool supported = true;
+#else
+    constexpr bool supported = !std::is_same_v<IoT, __nv_bfloat16>;
+#endif
+    if constexpr (supported) {
+        extern __shared__ __align__(128) unsigned char smem[];
+        row_r2c_half<P, IoT, false>(x, z, scales, H, pitch, smem);
+    }
+}
+
+template <class P, class IoT>
+__global__ void __launch_bounds__(P::THREADS, 1)
+row_c2r_half_portable_kernel(const __half2 *z, const float *scales, IoT *out, unsigned H, unsigned pitch, bool) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+    constexpr bool supported = true;
+#else
+    constexpr bool supported = !std::is_same_v<IoT, __nv_bfloat16>;
+#endif
+    if constexpr (supported) {
+        extern __shared__ __align__(128) unsigned char smem[];
+        row_c2r_half<P, IoT, false>(z, scales, out, H, pitch, false, smem);
+    }
+}
+
+template <class P, class IoT>
+__global__ void __launch_bounds__(P::THREADS, 1)
+row_r2c_half_tma_kernel(const IoT *x, __half2 *z, float *scales, unsigned H, unsigned pitch, bool pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    extern __shared__ __align__(128) unsigned char smem[];
+    row_r2c_half<P, IoT, true>(x, z, scales, H, pitch, smem);
+    if (pdl)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+template <class P, class IoT>
+__global__ void __launch_bounds__(P::THREADS, 1)
+row_c2r_half_tma_kernel(const __half2 *z, const float *scales, IoT *out, unsigned H, unsigned pitch, bool pdl) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    extern __shared__ __align__(128) unsigned char smem[];
+    row_c2r_half<P, IoT, true>(z, scales, out, H, pitch, pdl, smem);
+#endif
+}
+
 template <unsigned ARCH, class Result, class Visitor>
 Result visit_row_width(int64_t W, Result fallback, Visitor visit) {
     switch (W) {
@@ -400,6 +581,60 @@ cudaError_t dispatch_c2r_dtype(const void *z, void *out, int64_t planes,
     }
 }
 
+template <class P, class IoT, bool TMA, bool INVERSE, class ScalePtr>
+cudaError_t launch_half_typed(const void *src, void *dst, ScalePtr scales, int64_t planes,
+    int64_t H, int64_t pitch, bool pdl, cudaStream_t stream, int dev) {
+    constexpr auto kernel = [] {
+        if constexpr (INVERSE)
+            return TMA ? row_c2r_half_tma_kernel<P, IoT> : row_c2r_half_portable_kernel<P, IoT>;
+        else
+            return TMA ? row_r2c_half_tma_kernel<P, IoT> : row_r2c_half_portable_kernel<P, IoT>;
+    }();
+    constexpr unsigned smem = INVERSE
+        ? (TMA ? HalfRowMemory<P>::c2r_buf + 128u : P::work_bytes) + HalfRowMemory<P>::scales
+        : (TMA ? P::template r2c_buf_bytes<IoT> + 128u : HalfRowMemory<P>::work);
+    if (const auto err = dx::configure_smem<kernel>(smem, stream, dev))
+        return err;
+    for (int64_t done = 0; done < planes; done += kMaxGridY) {
+        const dim3 grid(static_cast<unsigned>(H / P::ROWS_PER_BLK),
+                        static_cast<unsigned>(std::min(kMaxGridY, planes - done)));
+        cudaError_t err;
+        if constexpr (INVERSE) {
+            err = tma::launch_optional_pdl(kernel, grid, P::block_dim, smem, stream, TMA && pdl,
+                static_cast<const __half2 *>(src) + done * H * pitch, scales + done * P::WH,
+                static_cast<IoT *>(dst) + done * H * P::WW,
+                static_cast<unsigned>(H), static_cast<unsigned>(pitch), pdl);
+        } else {
+            // Scratch can still be in use by the previous chunk's inverse pass.
+            kernel<<<grid, P::block_dim, smem, stream>>>(
+                static_cast<const IoT *>(src) + done * H * P::WW,
+                static_cast<__half2 *>(dst) + done * H * pitch, scales + done * H,
+                static_cast<unsigned>(H), static_cast<unsigned>(pitch), TMA && pdl);
+            err = cudaGetLastError();
+        }
+        if (err)
+            return err;
+    }
+    return cudaSuccess;
+}
+
+template <unsigned Arch, bool TMA, bool INVERSE, class ScalePtr>
+cudaError_t visit_half_row(const void *src, void *dst, ScalePtr scales, int64_t planes,
+    int64_t H, int64_t W, int64_t pitch, MixedDtype dtype, bool pdl, cudaStream_t stream, int dev) {
+    return visit_row_width<Arch>(W, cudaErrorInvalidValue, [&](auto plan) {
+        using P = decltype(plan);
+        if (H <= 0 || H % P::ROWS_PER_BLK != 0 || pitch != P::PITCH || planes < 0)
+            return cudaErrorInvalidValue;
+        if (planes == 0)
+            return cudaSuccess;
+        if (dtype == MixedDtype::Float16)
+            return launch_half_typed<P, __half, TMA, INVERSE>(src, dst, scales, planes, H, pitch, pdl, stream, dev);
+        if (dtype == MixedDtype::BFloat16 && tma::device_cc(dev) >= 800)
+            return launch_half_typed<P, __nv_bfloat16, TMA, INVERSE>(src, dst, scales, planes, H, pitch, pdl, stream, dev);
+        return cudaErrorInvalidValue;
+    });
+}
+
 using TmaProbe = RowPlan<256, 8, 8, tma::kTmaDxArch>;
 
 bool use_tma(int dev) {
@@ -433,6 +668,26 @@ bool supported(int dev, int64_t H, int64_t W, MixedDtype dtype,
 bool pdl_enabled(int dev) {
     constexpr auto probe = row_r2c_tma_kernel<TmaProbe, float, true>;
     return use_tma(dev) && tma::pdl_ready<probe>(dev);
+}
+
+cudaError_t launch_r2c_half(const void *x, void *z_h2, float *scale_row,
+    int64_t planes, int64_t H, int64_t W, int64_t pitch, MixedDtype dtype,
+    bool use_pdl, cudaStream_t stream, int dev) {
+    if (use_tma(dev))
+        return visit_half_row<tma::kTmaDxArch, true, false>(x, z_h2, scale_row,
+            planes, H, W, pitch, dtype, use_pdl, stream, dev);
+    return visit_half_row<CONVERSE2D_DX_ARCH, false, false>(x, z_h2, scale_row,
+        planes, H, W, pitch, dtype, false, stream, dev);
+}
+
+cudaError_t launch_c2r_half(const void *z_h2, const float *scale_col, void *out,
+    int64_t planes, int64_t H, int64_t W, int64_t pitch, MixedDtype dtype,
+    bool use_pdl, cudaStream_t stream, int dev) {
+    if (use_tma(dev))
+        return visit_half_row<tma::kTmaDxArch, true, true>(z_h2, out, scale_col,
+            planes, H, W, pitch, dtype, use_pdl, stream, dev);
+    return visit_half_row<CONVERSE2D_DX_ARCH, false, true>(z_h2, out, scale_col,
+        planes, H, W, pitch, dtype, false, stream, dev);
 }
 
 cudaError_t launch_r2c(const void *x, void *z, int64_t planes, int64_t H,
@@ -490,5 +745,9 @@ cudaError_t launch_c2r(const void *, void *, int64_t, int64_t, int64_t,
                        int64_t, MixedDtype, bool, cudaStream_t, int) {
     return cudaErrorNotSupported;
 }
+cudaError_t launch_r2c_half(const void *, void *, float *, int64_t, int64_t,
+    int64_t, int64_t, MixedDtype, bool, cudaStream_t, int) { return cudaErrorNotSupported; }
+cudaError_t launch_c2r_half(const void *, const float *, void *, int64_t, int64_t,
+    int64_t, int64_t, MixedDtype, bool, cudaStream_t, int) { return cudaErrorNotSupported; }
 } // namespace converse2d::row_tma
 #endif

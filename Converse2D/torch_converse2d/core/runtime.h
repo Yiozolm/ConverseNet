@@ -129,6 +129,16 @@ bool run_fixed_alias_row_column(const at::Tensor &x, const at::Tensor &x0,
                                 const L2TilePlan &l2plan,
                                 const FixedAliasColumnPass &col_cb);
 
+using FixedColumnHalfPass = std::function<void(void *z, const float *scale_row, float *scale_col,
+    int64_t count, int64_t first, bool use_pdl, cudaStream_t stream)>;
+using FixedAliasColumnHalfPass = std::function<void(void *z, const float *scale_row, float *scale_col,
+    const void *fy, int64_t count, int64_t first, bool use_pdl, cudaStream_t stream)>;
+
+bool run_fixed_s1_row_column_half(const at::Tensor &x, at::Tensor &out,
+    int64_t chunk, const L2TilePlan &l2plan, const FixedColumnHalfPass &col_cb);
+bool run_fixed_alias_row_column_half(const at::Tensor &x, const at::Tensor &x0, at::Tensor &out,
+    int64_t chunk, const L2TilePlan &l2plan, const FixedAliasColumnHalfPass &col_cb);
+
 // Tier H2 row-column chunked training runners (shared with half_training.cpp).
 using TrainSpatialPass =
     std::function<void(const float *, float *, int64_t, cudaStream_t)>;

@@ -17,5 +17,11 @@ cudaError_t launch_r2c(const void *x, void *z, int64_t planes, int64_t H,
 cudaError_t launch_c2r(const void *z, void *out, int64_t planes, int64_t H,
                        int64_t W, int64_t pitch, MixedDtype dtype,
                        bool use_pdl, cudaStream_t stream, int dev);
+cudaError_t launch_r2c_half(const void *x, void *z_h2, float *scale_row,
+    int64_t planes, int64_t H, int64_t W, int64_t pitch, MixedDtype dtype,
+    bool use_pdl, cudaStream_t stream, int dev);
+cudaError_t launch_c2r_half(const void *z_h2, const float *scale_col, void *out,
+    int64_t planes, int64_t H, int64_t W, int64_t pitch, MixedDtype dtype,
+    bool use_pdl, cudaStream_t stream, int dev);
 #endif
 } // namespace converse2d::row_tma
