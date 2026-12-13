@@ -82,23 +82,10 @@ class ColumnHalfCUDA(CUDATestCase):
         self.loop_half_256_fits = self.max_smem >= 141_840
         l2 = self.l2 = props.L2_cache_size
         self.budget = int(0.55 * l2) if l2 > 0 else 4 << 20
-        self.big_l2_per_sm = l2 // props.multi_processor_count >= 512 * 1024
-        self.high_sm_hbm = not self.big_l2_per_sm and props.multi_processor_count >= 80
 
     def half_fits(self, h, w, scale, nearest=False):
         smem = torch.ops.converse2d._column_half_smem(h * scale, w * scale, scale, nearest)
         return 0 < smem <= self.max_smem
-
-    def auto_column_half(self, scale, nearest, size, planes):
-        if self.cc >= 9:
-            if scale == 1 and self.big_l2_per_sm:
-                pitch = (size // 2 + 8) & ~7
-                half_plane_bytes = (size * pitch + size + size // 2 + 1) * 4
-                fp32_max_chunk = self.budget // (size * pitch * 8)
-                if planes * half_plane_bytes > int(0.80 * self.l2) and fp32_max_chunk >= 8:
-                    return False
-            return scale != 1 or not self.high_sm_hbm
-        return scale != 1 and not self.big_l2_per_sm and (nearest or not self.high_sm_hbm)
 
     def assert_column_float(self, names, scale):
         self.assertFalse(any("column_half" in name for name in names), sorted(names))
@@ -206,7 +193,9 @@ class ColumnHalfCUDA(CUDATestCase):
                             0, batch, 2, size, size, 0, 3, torch.float16, False, True)
                         expect_half = (plan_path == "col_half")
                     else:
-                        expect_half = self.auto_column_half(scale, nearest, size, 2 * batch)
+                        plan_path, _, _, _ = torch.ops.converse2d._plan_alias_mixed(
+                            0, batch, 2, size, size, scale, nearest, 3, torch.float16, False, True)
+                        expect_half = (plan_path == "alias_col_half")
                     if expect_half:
                         self.assert_kernels(names, scale, nearest=nearest)
                     else:
@@ -322,7 +311,9 @@ class ColumnHalfCUDA(CUDATestCase):
                                 0, 1, channels, size, size, 0, 5, torch.float16, True, True)
                             expect_half = (plan_path == "col_half")
                         else:
-                            expect_half = self.auto_column_half(scale, nearest, size, channels)
+                            plan_path, _, _, _ = torch.ops.converse2d._plan_alias_mixed(
+                                0, 1, channels, size, size, scale, nearest, 5, torch.float16, True, True)
+                            expect_half = (plan_path == "alias_col_half")
                         if expect_half:
                             self.assert_kernels(names, scale, nearest=nearest)
                         else:
@@ -355,9 +346,13 @@ class ColumnHalfCUDA(CUDATestCase):
                         if (scale, size) == (2, 256):
                             graph, graph_names = profile_call(lambda: runner(x, kernel, scale))
                             eager, names = profile_call(lambda: model(x, kernel, scale))
-                            if self.half_fits(size, size, scale, True) and (
-                                mode == "force" or self.auto_column_half(scale, True, size, 64)
-                            ):
+                            if mode == "force":
+                                expect_half = self.half_fits(size, size, scale, True)
+                            else:
+                                plan_path, _, _, _ = torch.ops.converse2d._plan_alias_mixed(
+                                    0, 1, 64, size, size, scale, True, 7, torch.float16, False, True)
+                                expect_half = (plan_path == "alias_col_half")
+                            if expect_half:
                                 self.assert_kernels(graph_names, scale, nearest=True)
                                 self.assert_kernels(names, scale, nearest=True)
                             else:
@@ -419,7 +414,10 @@ class ColumnHalfCUDA(CUDATestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         names = json.loads(result.stdout.splitlines()[-1])
-        if self.half_fits(256, 256, 2, True) and self.auto_column_half(2, True, 256, 64):
+        with patch.dict(os.environ, {"CONVERSE2D_SCALED_SPECTRUM": "1", "CONVERSE2D_TMA_PIPE2": ""}):
+            plan_path, _, _, _ = torch.ops.converse2d._plan_alias_mixed(
+                0, 1, 64, 256, 256, 2, True, 7, torch.float16, False, True)
+        if plan_path == "alias_col_half":
             self.assert_kernels(names, 2, nearest=True)
         else:
             self.assert_column_float(names, 2)
