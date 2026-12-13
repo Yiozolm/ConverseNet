@@ -4,6 +4,7 @@
 #include "dispatch.h"
 #include "inference/cufftdx_inference.h"
 #include "inference/cost_model.h"
+#include "inference/polyphase_inference.h"
 #ifdef CONVERSE2D_WITH_CUDA
 #include "core/cufftdx_row_tma.h"
 #include "inference/cufftdx_infer.h"
@@ -27,6 +28,7 @@ static void clear_all_caches() {
     converse2d::runtime::reset_l2_persistence();
     converse2d::runtime::clear_plan_cache();
     converse2d::inference::clear_plan_cache();
+    converse2d::inference::clear_polyphase_cache();
     converse2d::half_training::clear_half_training_cache();
     converse2d::full_training::fft_callbacks::clear_plan_cache();
     converse2d::peripheral::clear_pointwise_lt_cache();

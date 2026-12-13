@@ -73,11 +73,15 @@ class ConvReverseDataNet(nn.Module):
         if backend == "cuda" and not available:
             raise RuntimeError("ConvReverseDataNet backend='cuda' but CUDA extension is unavailable")
         if available:
-            if (allow_mixed and type(sf) is int and sf in (2, 3)
+            if (type(sf) is int
                     and hasattr(torch.ops.converse2d, "_nearest_forward")
-                    and (not differentiable
-                         or (hasattr(torch.ops.converse2d, "_training_path")
-                             and torch.ops.converse2d._training_path() != "full"))):
+                    and ((not differentiable and not torch.is_grad_enabled()
+                          and sf in (2, 3, 4)
+                          and (x.dtype == torch.float32 or (allow_mixed and sf in (2, 3))))
+                         or (allow_mixed and sf in (2, 3)
+                             and (not differentiable
+                                  or (hasattr(torch.ops.converse2d, "_training_path")
+                                      and torch.ops.converse2d._training_path() != "full"))))):
                 out = torch.ops.converse2d._nearest_forward(
                     x, k, alpha, sf, float(self.eps), self.variant)
             else:

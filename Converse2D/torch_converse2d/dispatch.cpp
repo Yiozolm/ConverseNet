@@ -2,6 +2,7 @@
 #include "core/mixed_io.h"
 #include "core/runtime.h"
 #include "inference/cufftdx_inference.h"
+#include "inference/polyphase_inference.h"
 #include "inference/spectral_inference.h"
 #include "inference/nearest_k2_s2.h"
 #include "reference/cpu_reference.h"
@@ -208,6 +209,12 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
                 x, weight, bias, scale, eps,
                 tp == converse2d::runtime::TrainingPath::Half);
         }
+    }
+    if (x.is_cuda() && !differentiable && !at::GradMode::is_enabled() &&
+        x.scalar_type() == at::kFloat && (scale == 2 || scale == 3 || scale == 4)) {
+        auto out = converse2d::inference::polyphase_nearest(x, weight, bias, scale, eps);
+        if (out.defined())
+            return out;
     }
     const auto kh = weight.size(2);
     if (x.is_cuda() && !differentiable && !at::GradMode::is_enabled() &&
