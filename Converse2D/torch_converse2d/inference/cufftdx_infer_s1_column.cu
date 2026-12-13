@@ -780,6 +780,80 @@ int64_t column_smem(int64_t h, bool use_taps) {
     });
 }
 
+KernelStageAttrs column_stage_attrs(int dev, int64_t h, bool use_taps, int kh,
+                                    bool batch_kernels, bool use_pdl) {
+    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
+    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
+    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
+    return visit_column(h, KernelStageAttrs{}, [&](auto col) -> KernelStageAttrs {
+        using P = decltype(col);
+        constexpr int F = static_cast<int>(P::ColF::ffts_per_block);
+        const int p_threads = static_cast<int>(P::block_dim.x * P::block_dim.y * P::block_dim.z);
+        if (!use_taps) {
+            return batch_kernels
+                ? dx::query_stage_attrs<dx::column_filter<P, true>>(p_threads, P::smem_bytes, F, false)
+                : dx::query_stage_attrs<dx::column_filter<P, false>>(p_threads, P::smem_bytes, F, false);
+        }
+        auto q_kh = [&](auto kh_tag) -> KernelStageAttrs {
+            constexpr int KH = decltype(kh_tag)::value;
+            if constexpr (TmaColTraits<P>::supported) {
+                using TmaP = typename TmaColTraits<P>::TmaP;
+                constexpr auto k_nopdl = column_taps_tma_1buf_kernel<TmaP, KH, false>;
+                constexpr auto k_pdl = column_taps_tma_1buf_kernel<TmaP, KH, true>;
+                if (tma::tma_3d_ready<k_nopdl>(dev) &&
+                    static_cast<int>(TmaP::smem_1buf) <= optin) {
+                    const bool run_pdl = use_pdl && tma::pdl_ready<k_pdl>(dev);
+                    const bool can_p2 = !p2_off && static_cast<int>(TmaP::smem_pipe2) <= optin;
+                    const int t_threads = static_cast<int>(TmaP::block_dim.x * TmaP::block_dim.y * TmaP::block_dim.z);
+                    return run_pdl
+                        ? dx::query_stage_attrs<k_pdl>(t_threads, TmaP::smem_1buf, F, true, can_p2, p2_force)
+                        : dx::query_stage_attrs<k_nopdl>(t_threads, TmaP::smem_1buf, F, true, can_p2, p2_force);
+                }
+            }
+            return dx::query_stage_attrs<dx::column_taps<P, KH>>(p_threads, P::taps_smem_bytes, F, false);
+        };
+        switch (kh) {
+        case 3: return q_kh(std::integral_constant<int, 3>{});
+        case 5: return q_kh(std::integral_constant<int, 5>{});
+        case 7: return q_kh(std::integral_constant<int, 7>{});
+        default: return {};
+        }
+    });
+}
+
+KernelStageAttrs column_half_stage_attrs(int dev, int64_t h, int kh) {
+    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
+    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
+    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
+    return visit_column_half(h, KernelStageAttrs{}, [&](auto col) -> KernelStageAttrs {
+        using P = decltype(col);
+        constexpr unsigned H = P::height, F = P::ColF::ffts_per_block;
+        constexpr unsigned SWZ = F == 4u ? 0u : F * 4u;
+        using Portable = PortableColumnHalf<P, F>;
+        using Tma = tma::TmaColumnHalf<H, P::ColF::elements_per_thread, F, tma::kTmaDxArch, SWZ>;
+        auto q_kh = [&](auto kh_tag) -> KernelStageAttrs {
+            constexpr int KH = decltype(kh_tag)::value;
+            constexpr auto one = column_half_taps_tma_1buf_kernel<Tma, KH>;
+            constexpr auto portable = column_half_taps_portable_kernel<Portable, KH>;
+            if (tma::tma_3d_ready<one>(dev) && static_cast<int>(Tma::smem_1buf) <= optin) {
+                const bool can_p2 = !p2_off && static_cast<int>(Tma::smem_pipe2) <= optin;
+                const int t_threads = static_cast<int>(Tma::block_dim.x * Tma::block_dim.y * Tma::block_dim.z);
+                return dx::query_stage_attrs<one>(t_threads, Tma::smem_1buf, static_cast<int>(F), true, can_p2, p2_force);
+            }
+            const int p_threads = static_cast<int>(P::block_dim.x * P::block_dim.y * P::block_dim.z);
+            return dx::query_stage_attrs<portable>(p_threads, Portable::smem, static_cast<int>(F), false);
+        };
+        switch (kh) {
+        case 3: return q_kh(std::integral_constant<int, 3>{});
+        case 5: return q_kh(std::integral_constant<int, 5>{});
+        case 7: return q_kh(std::integral_constant<int, 7>{});
+        default: return {};
+        }
+    });
+}
+
 cudaError_t launch_column(void *z, const void *gt, int64_t planes,
                           int64_t channels, int64_t h, int64_t w,
                           bool batch_kernels, int64_t plane_offset,
@@ -801,6 +875,8 @@ cudaError_t launch_column_half(void *, const float *, float *, int64_t, int64_t,
 Kind kind(int64_t, int64_t) { return NONE; }
 int64_t column_groups(int64_t, int64_t) { return 0; }
 int64_t column_smem(int64_t, bool) { return 0; }
+KernelStageAttrs column_stage_attrs(int, int64_t, bool, int, bool, bool) { return {}; }
+KernelStageAttrs column_half_stage_attrs(int, int64_t, int) { return {}; }
 cudaError_t launch_column(void *, const void *, int64_t, int64_t, int64_t, int64_t,
                           bool, int64_t, cudaStream_t, const TapTables *, int, bool) {
     return cudaErrorNotSupported;

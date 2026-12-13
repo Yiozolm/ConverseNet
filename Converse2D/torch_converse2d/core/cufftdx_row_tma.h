@@ -11,6 +11,8 @@ namespace converse2d::row_tma {
 bool supported(int dev, int64_t H, int64_t W, MixedDtype dtype,
                const void *spatial_ptr = nullptr);
 bool pdl_enabled(int dev);
+KernelStageAttrs stage_attrs(int dev, int64_t H, int64_t W, MixedDtype dtype,
+                             bool scaled, bool inverse);
 cudaError_t launch_r2c(const void *x, void *z, int64_t planes, int64_t H,
                        int64_t W, int64_t pitch, MixedDtype dtype,
                        bool use_pdl, cudaStream_t stream, int dev);

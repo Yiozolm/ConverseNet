@@ -670,6 +670,79 @@ bool pdl_enabled(int dev) {
     return use_tma(dev) && tma::pdl_ready<probe>(dev);
 }
 
+namespace {
+template <class P, typename IoT, bool USE_TMA>
+KernelStageAttrs query_row_float_attrs(bool inverse, bool use_pdl) {
+    if (inverse) {
+        const unsigned smem = USE_TMA ? P::smem_bytes : P::work_bytes;
+        if constexpr (USE_TMA) {
+            return use_pdl
+                ? dx::query_stage_attrs<row_c2r_tma_kernel<P, IoT, true>>(P::THREADS, smem, P::ROWS_PER_BLK, true)
+                : dx::query_stage_attrs<row_c2r_tma_kernel<P, IoT, false>>(P::THREADS, smem, P::ROWS_PER_BLK, true);
+        } else {
+            return dx::query_stage_attrs<row_c2r_portable_kernel<P, IoT>>(P::THREADS, smem, P::ROWS_PER_BLK, false);
+        }
+    }
+    const unsigned smem = USE_TMA ? P::template r2c_buf_bytes<IoT> + 128u : P::work_bytes;
+    if constexpr (USE_TMA) {
+        return use_pdl
+            ? dx::query_stage_attrs<row_r2c_tma_kernel<P, IoT, true>>(P::THREADS, smem, P::ROWS_PER_BLK, true)
+            : dx::query_stage_attrs<row_r2c_tma_kernel<P, IoT, false>>(P::THREADS, smem, P::ROWS_PER_BLK, true);
+    } else {
+        return dx::query_stage_attrs<row_r2c_portable_kernel<P, IoT>>(P::THREADS, smem, P::ROWS_PER_BLK, false);
+    }
+}
+
+template <class P, typename IoT, bool USE_TMA>
+KernelStageAttrs query_row_half_attrs(bool inverse) {
+    if (inverse) {
+        constexpr unsigned smem = (USE_TMA ? HalfRowMemory<P>::c2r_buf + 128u : P::work_bytes) + HalfRowMemory<P>::scales;
+        if constexpr (USE_TMA)
+            return dx::query_stage_attrs<row_c2r_half_tma_kernel<P, IoT>>(P::THREADS, smem, P::ROWS_PER_BLK, true);
+        else
+            return dx::query_stage_attrs<row_c2r_half_portable_kernel<P, IoT>>(P::THREADS, smem, P::ROWS_PER_BLK, false);
+    }
+    constexpr unsigned smem = USE_TMA ? P::template r2c_buf_bytes<IoT> + 128u : HalfRowMemory<P>::work;
+    if constexpr (USE_TMA)
+        return dx::query_stage_attrs<row_r2c_half_tma_kernel<P, IoT>>(P::THREADS, smem, P::ROWS_PER_BLK, true);
+    else
+        return dx::query_stage_attrs<row_r2c_half_portable_kernel<P, IoT>>(P::THREADS, smem, P::ROWS_PER_BLK, false);
+}
+} // namespace
+
+KernelStageAttrs stage_attrs(int dev, int64_t H, int64_t W, MixedDtype dtype,
+                             bool scaled, bool inverse) {
+    const bool tma_on = use_tma(dev);
+    const bool pdl_on = tma_on && pdl_enabled(dev);
+    auto run = [&](auto plan, auto tma_tag) -> KernelStageAttrs {
+        using P = decltype(plan);
+        constexpr bool T = decltype(tma_tag)::value;
+        if (H <= 0 || H % P::ROWS_PER_BLK != 0)
+            return {};
+        if (scaled) {
+            if (dtype == MixedDtype::Float16)
+                return query_row_half_attrs<P, __half, T>(inverse);
+            if (dtype == MixedDtype::BFloat16 && tma::device_cc(dev) >= 800)
+                return query_row_half_attrs<P, __nv_bfloat16, T>(inverse);
+            return {};
+        }
+        switch (dtype) {
+        case MixedDtype::Float32:  return query_row_float_attrs<P, float, T>(inverse, pdl_on);
+        case MixedDtype::Float16:  return query_row_float_attrs<P, __half, T>(inverse, pdl_on);
+        case MixedDtype::BFloat16: return query_row_float_attrs<P, __nv_bfloat16, T>(inverse, pdl_on);
+        default: return {};
+        }
+    };
+    if (tma_on) {
+        return visit_row_width<tma::kTmaDxArch>(W, KernelStageAttrs{}, [&](auto plan) {
+            return run(plan, std::true_type{});
+        });
+    }
+    return visit_row_width<CONVERSE2D_DX_ARCH>(W, KernelStageAttrs{}, [&](auto plan) {
+        return run(plan, std::false_type{});
+    });
+}
+
 cudaError_t launch_r2c_half(const void *x, void *z_h2, float *scale_row,
     int64_t planes, int64_t H, int64_t W, int64_t pitch, MixedDtype dtype,
     bool use_pdl, cudaStream_t stream, int dev) {
@@ -737,6 +810,7 @@ cudaError_t launch_c2r(const void *z, void *out, int64_t planes, int64_t H,
 namespace converse2d::row_tma {
 bool supported(int, int64_t, int64_t, MixedDtype, const void *) { return false; }
 bool pdl_enabled(int) { return false; }
+KernelStageAttrs stage_attrs(int, int64_t, int64_t, MixedDtype, bool, bool) { return {}; }
 cudaError_t launch_r2c(const void *, void *, int64_t, int64_t, int64_t,
                        int64_t, MixedDtype, bool, cudaStream_t, int) {
     return cudaErrorNotSupported;

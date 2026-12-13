@@ -115,4 +115,22 @@ cudaError_t launch_alias_column_half(void *z_h2, const float *scale_row, float *
     const void *fy, int64_t planes, int64_t channels, int64_t h, int64_t w, int64_t scale,
     bool batch_kernels, int64_t plane_offset, cudaStream_t stream, const TapTables &taps,
     int dev, bool use_pdl);
+
+// Read-only compiled kernel resource queries for the s=1 analytical cost model.
+struct PaddedColStageAttrs {
+    KernelStageAttrs row_r2c;
+    KernelStageAttrs col;
+    KernelStageAttrs row_c2r;
+    int64_t col_groups = 0;
+};
+
+KernelStageAttrs fused_mixed_stage_attrs(int64_t h, int64_t w, MixedDtype dtype,
+                                         bool use_taps, int kh, bool batch_kernels);
+KernelStageAttrs fused_gen_mixed_stage_attrs(int64_t h, int64_t w, MixedDtype dtype,
+                                             int kh, bool batch_kernels);
+KernelStageAttrs loop_half_stage_attrs(int64_t h, int64_t w);
+PaddedColStageAttrs padded_column_stage_attrs(int64_t h, int64_t w, bool scaled);
+KernelStageAttrs column_stage_attrs(int dev, int64_t h, bool use_taps, int kh,
+                                    bool batch_kernels, bool use_pdl);
+KernelStageAttrs column_half_stage_attrs(int dev, int64_t h, int kh);
 } // namespace converse2d::fixed_filter

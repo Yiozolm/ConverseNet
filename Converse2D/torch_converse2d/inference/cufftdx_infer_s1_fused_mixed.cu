@@ -431,6 +431,69 @@ int64_t fused_mixed_smem(int64_t h, int64_t w, bool use_taps) {
     });
 }
 
+KernelStageAttrs fused_mixed_stage_attrs(int64_t h, int64_t w, MixedDtype dtype,
+                                         bool use_taps, int kh, bool batch_kernels) {
+    return visit_zsplit_all(h, w, KernelStageAttrs{}, [&](auto shape) -> KernelStageAttrs {
+        using P = decltype(shape);
+        const int threads = static_cast<int>(P::TX * P::ColF::ffts_per_block);
+        const unsigned smem = use_taps ? P::total_bytes : P::buf_bytes;
+        auto q_io = [&](auto tag) -> KernelStageAttrs {
+            using IoT = decltype(tag);
+            if (!use_taps) {
+                return batch_kernels
+                    ? dx::query_stage_attrs<fused_zsplit_mixed_kernel<P, IoT, true, false, 3>>(threads, smem)
+                    : dx::query_stage_attrs<fused_zsplit_mixed_kernel<P, IoT, false, false, 3>>(threads, smem);
+            }
+            auto q_kh = [&](auto kh_tag) -> KernelStageAttrs {
+                constexpr int KH = decltype(kh_tag)::value;
+                return batch_kernels
+                    ? dx::query_stage_attrs<fused_zsplit_mixed_kernel<P, IoT, true, true, KH>>(threads, smem)
+                    : dx::query_stage_attrs<fused_zsplit_mixed_kernel<P, IoT, false, true, KH>>(threads, smem);
+            };
+            switch (kh) {
+            case 3: return q_kh(std::integral_constant<int, 3>{});
+            case 5: return q_kh(std::integral_constant<int, 5>{});
+            case 7: return q_kh(std::integral_constant<int, 7>{});
+            default: return {};
+            }
+        };
+        switch (dtype) {
+        case MixedDtype::Float32:  return q_io(float{});
+        case MixedDtype::Float16:  return q_io(__half{});
+        case MixedDtype::BFloat16: return q_io(__nv_bfloat16{});
+        default: return {};
+        }
+    });
+}
+
+KernelStageAttrs fused_gen_mixed_stage_attrs(int64_t h, int64_t w, MixedDtype dtype,
+                                             int kh, bool batch_kernels) {
+    return dx::visit_fused_gen<ARCH>(h, w, KernelStageAttrs{}, [&](auto shape) -> KernelStageAttrs {
+        using P = decltype(shape);
+        const int threads = static_cast<int>(P::TX * P::ColF::ffts_per_block);
+        auto q_io = [&](auto tag) -> KernelStageAttrs {
+            using IoT = decltype(tag);
+            auto q_kh = [&](auto kh_tag) -> KernelStageAttrs {
+                constexpr int KH = decltype(kh_tag)::value;
+                return batch_kernels
+                    ? dx::query_stage_attrs<fused_gen_mixed_kernel<P, IoT, true, KH>>(threads, P::smem_bytes)
+                    : dx::query_stage_attrs<fused_gen_mixed_kernel<P, IoT, false, KH>>(threads, P::smem_bytes);
+            };
+            switch (kh) {
+            case 3: return q_kh(std::integral_constant<int, 3>{});
+            case 5: return q_kh(std::integral_constant<int, 5>{});
+            case 7: return q_kh(std::integral_constant<int, 7>{});
+            default: return {};
+            }
+        };
+        switch (dtype) {
+        case MixedDtype::Float16:  return q_io(__half{});
+        case MixedDtype::BFloat16: return q_io(__nv_bfloat16{});
+        default: return {};
+        }
+    });
+}
+
 cudaError_t launch_fused_mixed(const void *x, const void *gt, void *out,
                                int64_t planes, int64_t channels,
                                int64_t h0, int64_t w0, int64_t pad, int pad_mode,
@@ -494,6 +557,8 @@ cudaError_t launch_fused_gen_mixed(const void *x, void *out, int64_t planes,
 #else
 namespace converse2d::fixed_filter {
 int64_t fused_mixed_smem(int64_t, int64_t, bool) { return 0; }
+KernelStageAttrs fused_mixed_stage_attrs(int64_t, int64_t, MixedDtype, bool, int, bool) { return {}; }
+KernelStageAttrs fused_gen_mixed_stage_attrs(int64_t, int64_t, MixedDtype, int, bool) { return {}; }
 cudaError_t launch_fused_mixed(const void *, const void *, void *, int64_t,
                                int64_t, int64_t, int64_t, int64_t, int,
                                MixedDtype, bool, cudaStream_t,

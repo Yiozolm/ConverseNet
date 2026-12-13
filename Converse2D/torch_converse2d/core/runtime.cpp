@@ -346,9 +346,24 @@ HardwareProfile query_hardware(int dev) {
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     hw.cc = major * 10 + minor;
     cudaDeviceGetAttribute(&hw.max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    cudaDeviceGetAttribute(&hw.max_smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
+    if (cudaDeviceGetAttribute(&hw.reserved_smem_per_block,
+                               cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess) {
+        cudaGetLastError();
+        hw.reserved_smem_per_block = 0;
+    }
     cudaDeviceGetAttribute(&hw.l2_bytes, cudaDevAttrL2CacheSize, dev);
     cudaDeviceGetAttribute(&hw.sm_count, cudaDevAttrMultiProcessorCount, dev);
     cudaDeviceGetAttribute(&hw.max_threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, dev);
+    cudaDeviceGetAttribute(&hw.max_blocks_per_sm, cudaDevAttrMaxBlocksPerMultiprocessor, dev);
+    cudaDeviceGetAttribute(&hw.max_threads_per_block, cudaDevAttrMaxThreadsPerBlock, dev);
+    cudaDeviceGetAttribute(&hw.regs_per_sm, cudaDevAttrMaxRegistersPerMultiprocessor, dev);
+    cudaDeviceGetAttribute(&hw.regs_per_block, cudaDevAttrMaxRegistersPerBlock, dev);
+    cudaDeviceGetAttribute(&hw.warp_size, cudaDevAttrWarpSize, dev);
+    cudaDeviceGetAttribute(&hw.core_clock_khz, cudaDevAttrClockRate, dev);
+    cudaDeviceGetAttribute(&hw.mem_clock_khz, cudaDevAttrMemoryClockRate, dev);
+    cudaDeviceGetAttribute(&hw.mem_bus_width, cudaDevAttrGlobalMemoryBusWidth, dev);
+    hw.cores_per_sm = (major == 7 || (major == 8 && minor == 0)) ? 64 : 128;
     cudaDeviceGetAttribute(&hw.win_max, cudaDevAttrMaxAccessPolicyWindowSize, dev);
     cudaDeviceGetAttribute(&hw.persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev);
     hw.l2_per_sm = hw.sm_count > 0 ? static_cast<int64_t>(hw.l2_bytes) / hw.sm_count : 0;

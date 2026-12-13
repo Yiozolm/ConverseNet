@@ -488,6 +488,38 @@ int64_t loop_half_smem(int64_t h, int64_t w) {
     });
 }
 
+KernelStageAttrs loop_half_stage_attrs(int64_t h, int64_t w) {
+    return visit_loop_half(h, w, KernelStageAttrs{}, [](auto plan) -> KernelStageAttrs {
+        using P = decltype(plan);
+        const int threads = static_cast<int>(P::ColF::block_dim.x * P::ColF::block_dim.y * P::ColF::block_dim.z);
+        return dx::query_stage_attrs<fused_loop_half_spectrum<P>>(threads, LoopHalfMemory<P>::bytes);
+    });
+}
+
+PaddedColStageAttrs padded_column_stage_attrs(int64_t h, int64_t w, bool scaled) {
+    if (h != w)
+        return {};
+    return visit_padded_column(h, PaddedColStageAttrs{}, [scaled](auto row, auto col) -> PaddedColStageAttrs {
+        using Row = decltype(row);
+        using Col = decltype(col);
+        auto q_spec = [](auto tag) -> PaddedColStageAttrs {
+            using SpecT = decltype(tag);
+            constexpr unsigned F = Col::ColF::ffts_per_block;
+            using Memory = PaddedPassMemory<Row, Col, F, SpecT>;
+            const int r_f_thr = static_cast<int>(Row::Forward::block_dim.x * Row::Forward::block_dim.y * Row::Forward::block_dim.z);
+            const int r_i_thr = static_cast<int>(Row::Inverse::block_dim.x * Row::Inverse::block_dim.y * Row::Inverse::block_dim.z);
+            const int c_thr = static_cast<int>(Col::block_dim.x * Col::block_dim.y * Col::block_dim.z);
+            PaddedColStageAttrs out{};
+            out.row_r2c = dx::query_stage_attrs<padded_rows<Row, false, SpecT>>(r_f_thr, Memory::fwd_bytes, static_cast<int>(Row::rows));
+            out.col = dx::query_stage_attrs<padded_columns<Col, F, SpecT>>(c_thr, Memory::col_bytes, static_cast<int>(F));
+            out.row_c2r = dx::query_stage_attrs<padded_rows<Row, true, SpecT>>(r_i_thr, Memory::inv_bytes, static_cast<int>(Row::rows));
+            out.col_groups = static_cast<int64_t>((Row::half + F - 1u) / F);
+            return out;
+        };
+        return scaled ? q_spec(__half2{}) : q_spec(float2{});
+    });
+}
+
 cudaError_t launch_padded_loop_half(const void* x, void* out, int64_t planes,
                                     int64_t channels, int64_t h0, int64_t w0,
                                     int64_t pad, int pad_mode, MixedDtype dtype,
@@ -560,6 +592,8 @@ cudaError_t launch_padded_column_half(const void* x, void* out, void* spectrum_h
 #else
 namespace converse2d::fixed_filter {
 int64_t loop_half_smem(int64_t, int64_t) { return 0; }
+KernelStageAttrs loop_half_stage_attrs(int64_t, int64_t) { return {}; }
+PaddedColStageAttrs padded_column_stage_attrs(int64_t, int64_t, bool) { return {}; }
 cudaError_t launch_padded_loop_half(const void*, void*, int64_t, int64_t, int64_t, int64_t,
                                     int64_t, int, MixedDtype, bool, cudaStream_t,
                                     const TapTables&, int) {

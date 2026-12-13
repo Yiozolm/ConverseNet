@@ -3,6 +3,7 @@
 // s in {2, 3} alias-coupled column fusion) and half-spectrum training.
 // Standard C++ CUDA + official cuFFTDx Block API only.
 #include "fp32_math.cuh"
+#include "mixed_io.h"
 #ifdef _MSC_VER
 #include <iso646.h>
 #endif
@@ -61,6 +62,29 @@ template <auto Kernel>
 inline auto configure_kernel(cudaError_t &error, unsigned smem, cudaStream_t stream, int dev) {
     error = configure_smem<Kernel>(smem, stream, dev);
     return Kernel;
+}
+
+template <auto Kernel>
+inline KernelStageAttrs query_stage_attrs(int threads, unsigned dynamic_smem,
+                                          int rows_or_cols = 0,
+                                          bool uses_tma = false,
+                                          bool can_pipe2 = false,
+                                          bool force_pipe2 = false) {
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, Kernel) != cudaSuccess) {
+        cudaGetLastError();
+        return {};
+    }
+    return KernelStageAttrs{
+        threads,
+        attr.numRegs,
+        static_cast<int>(attr.sharedSizeBytes),
+        static_cast<int>(dynamic_smem),
+        rows_or_cols,
+        uses_tma,
+        can_pipe2,
+        force_pipe2,
+    };
 }
 
 __host__ __device__ constexpr unsigned round16(unsigned n) { return (n + 15u) & ~15u; }
