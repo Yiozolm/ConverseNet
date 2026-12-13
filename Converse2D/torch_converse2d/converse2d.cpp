@@ -3,7 +3,9 @@
 #include "core/runtime.h"
 #include "dispatch.h"
 #include "inference/cufftdx_inference.h"
+#include "inference/s1_cost_model.h"
 #ifdef CONVERSE2D_WITH_CUDA
+#include "core/cufftdx_row_tma.h"
 #include "inference/cufftdx_infer.h"
 #endif
 #include "peripheral/alpha_residual.h"
@@ -24,10 +26,21 @@ static void clear_all_caches() {
 #ifdef CONVERSE2D_WITH_CUDA
     converse2d::runtime::reset_l2_persistence();
     converse2d::runtime::clear_plan_cache();
+    converse2d::inference::clear_s1_plan_cache();
     converse2d::half_training::clear_half_training_cache();
     converse2d::full_training::fft_callbacks::clear_plan_cache();
     converse2d::peripheral::clear_pointwise_lt_cache();
 #endif
+}
+
+static std::vector<at::Tensor> end_graph_cache_op() {
+    auto owned = end_graph_cache();
+#ifdef CONVERSE2D_WITH_CUDA
+    // Release any persisting L2 set-aside left over from eager warmup so
+    // non-persisting CUDA Graph replays retain full normal L2 capacity.
+    converse2d::runtime::reset_l2_persistence();
+#endif
+    return owned;
 }
 
 static std::vector<int64_t> plan_cache_sizes() {
@@ -76,6 +89,35 @@ static double device_fp32_ridge_point(int64_t device_index) {
     const double fp32_gflops = double(sm) * double(cores_per_sm) * 2.0 * (double(core_khz) * 1e-6);
     const double bw_gbps = 2.0 * (double(mem_khz) * 1e-6) * (double(bus_bits) / 8.0);
     return fp32_gflops / bw_gbps;
+}
+
+static std::tuple<std::string, int64_t, bool, double> plan_s1_mixed_op(
+    int64_t device_index, int64_t B, int64_t C, int64_t H0, int64_t W0,
+    int64_t pad, int64_t kh, at::ScalarType dtype, bool capturing, bool safe_lambda) {
+    const int dev = static_cast<int>(device_index);
+    const auto mdt = dtype == at::kBFloat16 ? converse2d::MixedDtype::BFloat16
+                                            : converse2d::MixedDtype::Float16;
+    const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
+    converse2d::inference::S1Problem prob{};
+    prob.dev = dev;
+    prob.B = B;
+    prob.C = C;
+    prob.H0 = H0;
+    prob.W0 = W0;
+    prob.pad = pad;
+    prob.kh = static_cast<int>(kh);
+    prob.dtype = mdt;
+    prob.use_taps = (kh == 3 || kh == 5 || kh == 7);
+    prob.batch_kernels = false;
+    prob.aligned_x8 = true;
+    prob.aligned_out8 = true;
+    prob.row_dx_ready = pad > 0 ? true : converse2d::row_tma::supported(dev, H, W, mdt, nullptr);
+    prob.capturing = capturing;
+    prob.scaled_mode = converse2d::inference::scaled_spectrum_mode();
+    prob.safe_lambda = safe_lambda;
+    prob.allow_fallback = true;
+    const auto plan = converse2d::inference::plan_s1_mixed(prob);
+    return {converse2d::inference::s1_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
 }
 #endif
 TORCH_LIBRARY(converse2d, m) {
@@ -151,6 +193,8 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_training_product_pattern() -> Tensor");
     m.def("_fixed_filter_kind(int height, int width) -> int");
     m.def("_device_fp32_ridge_point(int device) -> float");
+    m.def("_plan_s1_mixed(int device, int B, int C, int H0, int W0, int pad, int kh, "
+          "ScalarType dtype, bool capturing=False, bool safe_lambda=True) -> (str, int, bool, float)");
 #endif
     m.def("_set_inference_path(str path) -> str");
     m.def("_set_training_path(str path) -> str");
@@ -239,6 +283,7 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("_training_product_pattern", TORCH_FN(converse2d::full_training::product_pattern_report));
     m.impl("_fixed_filter_kind", TORCH_FN(converse2d::inference::fixed_filter_kind));
     m.impl("_device_fp32_ridge_point", TORCH_FN(device_fp32_ridge_point));
+    m.impl("_plan_s1_mixed", TORCH_FN(plan_s1_mixed_op));
 #endif
     m.impl("_set_inference_path", TORCH_FN(converse2d::runtime::set_path));
     m.impl("_set_training_path", TORCH_FN(converse2d::runtime::set_training_path));
@@ -249,7 +294,7 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("clear_cache", TORCH_FN(clear_all_caches));
     m.impl("supports_cuda_graphs", TORCH_FN(supports_cuda_graphs));
     m.impl("begin_graph_cache", TORCH_FN(begin_graph_cache));
-    m.impl("end_graph_cache", TORCH_FN(end_graph_cache));
+    m.impl("end_graph_cache", TORCH_FN(end_graph_cache_op));
     m.impl("prewarm_min_lambda", [](const at::Tensor &bias, double eps) -> double {
         return prewarm_min_lambda(bias, eps);
     });
