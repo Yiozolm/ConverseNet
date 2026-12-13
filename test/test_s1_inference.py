@@ -481,11 +481,13 @@ class GenerationKernelsCUDA(CUDATestCase):
         x, _, weight, bias = (t.cuda() for t in raw)
         weight.requires_grad_()
         bias.requires_grad_()
-        with patch.dict(os.environ, {"CONVERSE2D_TMA": "1", "CONVERSE2D_ROW_CUFFTDX": "1"}):
+        with patch.dict(os.environ, {"CONVERSE2D_TMA": "1", "CONVERSE2D_ROW_CUFFTDX": "1",
+                                     "CONVERSE2D_POLYPHASE": "0"}):
             out, names = self.run_with_kernels(lambda: self.ops._nearest_forward(x, weight, bias, 2, eps))
         self.assertFalse(any("alias_column_taps_tma" in n for n in names))
         self.assertTrue(any("alias_nearest_column_taps" in n for n in names))
-        with patch.dict(os.environ, {"CONVERSE2D_TMA": "0", "CONVERSE2D_ROW_CUFFTDX": "0"}):
+        with patch.dict(os.environ, {"CONVERSE2D_TMA": "0", "CONVERSE2D_ROW_CUFFTDX": "0",
+                                     "CONVERSE2D_POLYPHASE": "0"}):
             ref = self.ops._nearest_forward(x, weight, bias, 2, eps)
         torch.testing.assert_close(out, ref, atol=2e-5, rtol=2e-5)
 
