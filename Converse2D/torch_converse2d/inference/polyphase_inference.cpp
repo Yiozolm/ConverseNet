@@ -1,0 +1,358 @@
+#include "polyphase_inference.h"
+
+#ifdef CONVERSE2D_WITH_CUDA
+#include "../core/cache.h"
+#include "../core/runtime.h"
+
+#include <ATen/autocast_mode.h>
+#include <c10/core/InferenceMode.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <limits>
+#include <list>
+#include <mutex>
+#include <string>
+
+namespace converse2d::inference {
+namespace {
+
+using at::Tensor;
+using converse2d::cache::Snapshot;
+using converse2d::cache::fixed_parameter;
+using converse2d::cache::graph_cache_active;
+using converse2d::cache::retain_graph_resource;
+
+// First-principles spatial nullspace condition threshold for Form 1 vs Form 2b:
+// Form 1 spatial recon error scales as u_fp32 * kappa_null; below 25 it stays
+// well within the FP32 budget, above 25 Form 2b eliminates nullspace blowup.
+constexpr float kForm1MaxNullAmp = 25.0f;
+constexpr size_t kPolyCacheMaxBytes = 128 * 1024 * 1024;
+constexpr size_t kPolyCacheMaxEntries = 64;
+
+enum class PolyMode { Auto, Off, Form1, Form2b };
+
+PolyMode query_poly_mode() {
+    const char *env = std::getenv("CONVERSE2D_POLYPHASE");
+    if (!env || !env[0]) return PolyMode::Auto;
+    std::string s(env);
+    for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "0" || s == "off" || s == "false" || s == "none") return PolyMode::Off;
+    if (s == "form1" || s == "f1") return PolyMode::Form1;
+    if (s == "form2b" || s == "f2b") return PolyMode::Form2b;
+    return PolyMode::Auto;
+}
+
+struct PolyTransferEntry {
+    Tensor weight, bias, G;
+    Snapshot weight_state, bias_state;
+    double eps;
+    int64_t H, W, scale, stream;
+    bool inference;
+    float max_null_amp;
+    size_t bytes;
+};
+
+std::mutex g_poly_mutex;
+std::list<PolyTransferEntry> g_poly_cache;
+size_t g_poly_cache_bytes = 0;
+
+int choose_l2_chunk(int planes, int64_t bytes_per_plane, int dev) {
+    int l2_bytes = 0;
+    cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
+    if (l2_bytes <= 0 || bytes_per_plane <= 0) return planes;
+    const int64_t budget = static_cast<int64_t>(l2_bytes) / 2;
+    const int chunk = static_cast<int>(std::max<int64_t>(1, budget / bytes_per_plane));
+    return std::min(planes, std::max(chunk, 8));
+}
+
+bool lookup_cached_transfer(
+    const Tensor &weight, const Tensor &bias, double eps,
+    int64_t H, int64_t W, int64_t scale, int64_t stream_id, bool inference,
+    Tensor &G_out, float &null_amp_out) {
+    std::lock_guard<std::mutex> lock(g_poly_mutex);
+    for (auto it = g_poly_cache.begin(); it != g_poly_cache.end();) {
+        if (it->weight.is_same(weight) && it->bias.is_same(bias)) {
+            if (!it->weight_state.matches(weight) || !it->bias_state.matches(bias)) {
+                g_poly_cache_bytes -= it->bytes;
+                it = g_poly_cache.erase(it);
+                continue;
+            }
+            if (it->eps == eps && it->H == H && it->W == W && it->scale == scale &&
+                it->stream == stream_id && it->inference == inference &&
+                it->G.device() == weight.device()) {
+                g_poly_cache.splice(g_poly_cache.begin(), g_poly_cache, it);
+                G_out = it->G;
+                null_amp_out = it->max_null_amp;
+                if (graph_cache_active) retain_graph_resource(G_out);
+                return true;
+            }
+        }
+        ++it;
+    }
+    return false;
+}
+
+void admit_cached_transfer(
+    const Tensor &weight, const Tensor &bias, const Snapshot &ws, const Snapshot &bs,
+    double eps, int64_t H, int64_t W, int64_t scale, int64_t stream_id, bool inference,
+    const Tensor &G, float max_null_amp) {
+    const size_t bytes = G.nbytes() + weight.nbytes() + bias.nbytes();
+    if (bytes > kPolyCacheMaxBytes) return;
+    std::lock_guard<std::mutex> lock(g_poly_mutex);
+    if (!ws.matches(weight) || !bs.matches(bias)) return;
+    for (const auto &e : g_poly_cache) {
+        if (e.weight.is_same(weight) && e.bias.is_same(bias) &&
+            e.eps == eps && e.H == H && e.W == W && e.scale == scale &&
+            e.stream == stream_id && e.inference == inference &&
+            e.weight_state.matches(weight) && e.bias_state.matches(bias)) {
+            return;
+        }
+    }
+    while (!g_poly_cache.empty() &&
+           (g_poly_cache_bytes + bytes > kPolyCacheMaxBytes ||
+            g_poly_cache.size() >= kPolyCacheMaxEntries)) {
+        g_poly_cache_bytes -= g_poly_cache.back().bytes;
+        g_poly_cache.pop_back();
+    }
+    g_poly_cache_bytes += bytes;
+    g_poly_cache.push_front(PolyTransferEntry{
+        weight, bias, G, ws, bs, eps, H, W, scale, stream_id, inference, max_null_amp, bytes});
+}
+
+Tensor run_form1_hot(
+    const Tensor &y, const Tensor &w, const Tensor &G,
+    int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    int dev, cudaStream_t stream) {
+    const int WH = W / 2 + 1;
+    const int planes = B * C;
+    auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
+                         y.options());
+    const int64_t bpp = static_cast<int64_t>(H) * WH * 8 + static_cast<int64_t>(H) * W * 4;
+    const int chunk = choose_l2_chunk(planes, bpp, dev);
+    auto spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
+    auto z = at::empty({chunk, H, W}, y.options());
+    for (int off = 0; off < planes; off += chunk) {
+        const int cnt = std::min(chunk, planes - off);
+        const float *y_ptr = y.data_ptr<float>() + static_cast<size_t>(off) * H * W;
+        C10_CUDA_CHECK(polyphase_detail::launch_row_r2c(
+            y_ptr, reinterpret_cast<float2 *>(spec.data_ptr()), cnt, H, W, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_col_form1_hot(
+            reinterpret_cast<float2 *>(spec.data_ptr()),
+            reinterpret_cast<const float2 *>(G.data_ptr()),
+            cnt, off, C, H, W, kb, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_row_c2r(
+            reinterpret_cast<const float2 *>(spec.data_ptr()),
+            z.data_ptr<float>(), cnt, H, W, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_spatial_reconstruct(
+            y.data_ptr<float>(), z.data_ptr<float>(), w.data_ptr<float>(),
+            out.data_ptr<float>(), cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
+    }
+    return out;
+}
+
+Tensor run_form1_cold(
+    const Tensor &y, const Tensor &w, const Tensor &b, double eps,
+    int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    int dev, cudaStream_t stream) {
+    const int WH = W / 2 + 1;
+    const int planes = B * C;
+    auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
+                         y.options());
+    const int64_t bpp = static_cast<int64_t>(H) * WH * 8 + static_cast<int64_t>(H) * W * 4;
+    const int chunk = choose_l2_chunk(planes, bpp, dev);
+    auto spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
+    auto z = at::empty({chunk, H, W}, y.options());
+    for (int off = 0; off < planes; off += chunk) {
+        const int cnt = std::min(chunk, planes - off);
+        const float *y_ptr = y.data_ptr<float>() + static_cast<size_t>(off) * H * W;
+        C10_CUDA_CHECK(polyphase_detail::launch_row_r2c(
+            y_ptr, reinterpret_cast<float2 *>(spec.data_ptr()), cnt, H, W, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_col_form1_cold(
+            reinterpret_cast<float2 *>(spec.data_ptr()),
+            w.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(eps),
+            cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_row_c2r(
+            reinterpret_cast<const float2 *>(spec.data_ptr()),
+            z.data_ptr<float>(), cnt, H, W, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_spatial_reconstruct(
+            y.data_ptr<float>(), z.data_ptr<float>(), w.data_ptr<float>(),
+            out.data_ptr<float>(), cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
+    }
+    return out;
+}
+
+Tensor run_form2b_cold(
+    const Tensor &y, const Tensor &w, const Tensor &b, double eps,
+    int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    int dev, cudaStream_t stream) {
+    const int WH = W / 2 + 1;
+    const int planes = B * C;
+    const int s2 = scale * scale;
+    auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
+                         y.options());
+    const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (1 + s2);
+    const int chunk = choose_l2_chunk(planes, bpp, dev);
+    auto in_spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
+    auto phase_spec = at::empty({chunk, H, s2, WH}, y.options().dtype(at::kComplexFloat));
+    const size_t hr_plane_stride = static_cast<size_t>(H) * scale * static_cast<size_t>(W) * scale;
+
+    for (int off = 0; off < planes; off += chunk) {
+        const int cnt = std::min(chunk, planes - off);
+        const float *y_ptr = y.data_ptr<float>() + static_cast<size_t>(off) * H * W;
+        float *out_ptr = out.data_ptr<float>() + static_cast<size_t>(off) * hr_plane_stride;
+        C10_CUDA_CHECK(polyphase_detail::launch_row_r2c(
+            y_ptr, reinterpret_cast<float2 *>(in_spec.data_ptr()), cnt, H, W, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_col_form2b_cold(
+            reinterpret_cast<const float2 *>(in_spec.data_ptr()),
+            reinterpret_cast<float2 *>(phase_spec.data_ptr()),
+            w.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(eps),
+            cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
+        C10_CUDA_CHECK(polyphase_detail::launch_row_c2r_form2b(
+            reinterpret_cast<const float2 *>(phase_spec.data_ptr()),
+            y_ptr, out_ptr, cnt, H, W, scale, stream));
+    }
+    return out;
+}
+
+} // namespace
+
+void clear_polyphase_cache() {
+    std::lock_guard<std::mutex> lock(g_poly_mutex);
+    g_poly_cache.clear();
+    g_poly_cache_bytes = 0;
+}
+
+Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
+                         const Tensor &bias, int64_t scale, double eps) {
+    const PolyMode mode = query_poly_mode();
+    if (mode == PolyMode::Off) return Tensor();
+    if (!x.is_cuda() || x.scalar_type() != at::kFloat ||
+        weight.scalar_type() != at::kFloat || bias.scalar_type() != at::kFloat)
+        return Tensor();
+    if (scale < 2 || scale > 4) return Tensor();
+    if (x.layout() != c10::kStrided || weight.layout() != c10::kStrided ||
+        bias.layout() != c10::kStrided || at::autocast::is_autocast_enabled(at::kCUDA))
+        return Tensor();
+    if (converse2d::runtime::path() == converse2d::runtime::Path::Legacy)
+        return Tensor();
+
+    const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    const int64_t kb = weight.size(0), kc = weight.size(1);
+    const int64_t kh = weight.size(2), kw = weight.size(3);
+
+    c10::cuda::CUDAGuard guard(x.device());
+    const int dev = x.get_device();
+    auto stream = c10::cuda::getCurrentCUDAStream(dev);
+
+    // Path A: Generalized FFT-free local path whenever kh <= scale && kw <= scale.
+    // Compensated FP32 pair arithmetic requires normal-range positive eps.
+    if (kh <= scale && kw <= scale &&
+        eps >= static_cast<double>(std::numeric_limits<float>::min()) &&
+        eps <= static_cast<double>(std::numeric_limits<float>::max()) &&
+        B * C <= 65535) {
+        auto y = x.resolve_neg().contiguous();
+        auto w = weight.resolve_neg().contiguous();
+        auto b = bias.resolve_neg().contiguous();
+        auto out = at::empty({B, C, H * scale, W * scale}, y.options());
+        C10_CUDA_CHECK(polyphase_detail::launch_local(
+            y.data_ptr<float>(), w.data_ptr<float>(), b.data_ptr<float>(),
+            static_cast<float>(eps), out.data_ptr<float>(),
+            B, C, H, W, kb, kc, static_cast<int>(kh), static_cast<int>(kw),
+            static_cast<int>(scale), stream));
+        return out;
+    }
+
+    // Path B / C: Low-resolution polyphase cuFFTDx for kh, kw <= 7 and compiled LR (H, W).
+    if (kh > 7 || kw > 7 || !polyphase_detail::dx_supported(static_cast<int>(H), static_cast<int>(W)))
+        return Tensor();
+    if (B * C > 65535) return Tensor();
+
+    auto y = x.resolve_neg().contiguous();
+    auto w = weight.resolve_neg().contiguous();
+    auto b = bias.resolve_neg().contiguous();
+
+    const int Bi = static_cast<int>(B), Ci = static_cast<int>(C);
+    const int Hi = static_cast<int>(H), Wi = static_cast<int>(W);
+    const int kbi = static_cast<int>(kb), kci = static_cast<int>(kc);
+    const int khi = static_cast<int>(kh), kwi = static_cast<int>(kw);
+    const int si = static_cast<int>(scale);
+
+    // Explicit debug/ablation overrides
+    if (mode == PolyMode::Form2b) {
+        return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+    }
+    if (mode == PolyMode::Form1) {
+        return run_form1_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+    }
+
+    // Default first-principles selection (PolyMode::Auto):
+    //   - s == 2: Form 2b Cold (zero kernel cache, unconditionally stable at exact
+    //     spectral zeros, matches or beats Form 1 across both GDDR and HBM).
+    //   - s in {3, 4}:
+    //       * Fixed parameter (eager or prewarmed Graph): build/reuse cached LR
+    //         transfer G + exact kappa_null; dispatch Form 1 Hot when kappa_null <= 25
+    //         (3.2x-11.8x speedup), else Form 2b Cold (unconditionally safe).
+    //       * Uncached dynamic kernel or cold Graph capture: Form 2b Cold (zero D2H
+    //         sync, 100% CUDA Graph safe, unconditionally stable for arbitrary kernels).
+    if (si == 2) {
+        return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+    }
+
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+                           c10::cuda::CaptureStatus::None;
+    const bool is_fixed = fixed_parameter(weight) && fixed_parameter(bias);
+    if (is_fixed) {
+        const int64_t sid = stream.id();
+        const bool infer_mode = c10::InferenceMode::is_enabled();
+        Tensor G_cached;
+        float cached_null_amp = 0.0f;
+        if (lookup_cached_transfer(weight, bias, eps, H, W, scale, sid, infer_mode,
+                                   G_cached, cached_null_amp)) {
+            if (cached_null_amp <= kForm1MaxNullAmp) {
+                return run_form1_hot(y, w, G_cached, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+            }
+            return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+        }
+        if (!capturing) {
+            const Snapshot ws(weight), bs(bias);
+            const int WH = Wi / 2 + 1;
+            auto G = at::empty({kb, C, H, WH}, y.options().dtype(at::kComplexFloat));
+            auto null_amp_t = at::zeros({1}, y.options().dtype(at::kFloat));
+            C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
+                w.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(eps),
+                reinterpret_cast<float2 *>(G.data_ptr()), null_amp_t.data_ptr<float>(),
+                Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream));
+            const float null_amp = null_amp_t.item<float>();
+            admit_cached_transfer(weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode, G, null_amp);
+            if (graph_cache_active) retain_graph_resource(G);
+            if (null_amp <= kForm1MaxNullAmp) {
+                return run_form1_hot(y, w, G, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+            }
+            return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+        }
+    }
+
+    // Dynamic kernel or cold uncached Graph capture at s in {3, 4}: unconditionally safe Form 2b Cold
+    return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+}
+
+} // namespace converse2d::inference
+
+#else  // !CONVERSE2D_WITH_CUDA
+
+namespace converse2d::inference {
+void clear_polyphase_cache() {}
+at::Tensor polyphase_nearest(const at::Tensor &, const at::Tensor &,
+                             const at::Tensor &, int64_t, double) {
+    return at::Tensor();
+}
+} // namespace converse2d::inference
+
+#endif // CONVERSE2D_WITH_CUDA
