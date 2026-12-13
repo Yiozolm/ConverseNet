@@ -1,5 +1,6 @@
 """Production polyphase explicit-nearest inference accuracy, routing, cache, and Graph gates."""
 from contextlib import contextmanager
+import math
 import os
 import unittest
 from unittest.mock import patch
@@ -135,20 +136,20 @@ class PolyphaseNearestCUDA(CUDATestCase):
         # Core compiled LR sizes (including factorized H=48 and rectangular 48x64),
         # odd/even/rectangular kernels, fixed & dynamic kernels, and kc=1 broadcast.
         cases = [
-            # (scale, H, W, kh, kw, kb, kc, fixed, expected_col_tok)
-            (2, 32, 32, 3, 3, 1, 4, True,  "poly_col_form2b_cold_kernel"),
-            (2, 48, 64, 5, 5, 2, 4, False, "poly_col_form2b_cold_kernel"),
-            (2, 64, 64, 4, 4, 1, 1, True,  "poly_col_form2b_cold_kernel"),
-            (2, 96, 96, 7, 7, 1, 4, True,  "poly_col_form2b_cold_kernel"),
-            (3, 48, 48, 5, 5, 1, 4, True,  "poly_col_form1_hot_kernel"),
-            (3, 64, 64, 7, 7, 1, 1, True,  "poly_col_form1_hot_kernel"),
-            (3, 64, 64, 7, 7, 2, 4, False, "poly_col_form2b_cold_kernel"),
-            (3, 96, 96, 6, 6, 1, 4, True,  "poly_col_form1_hot_kernel"),
-            (4, 32, 32, 5, 7, 1, 4, True,  "poly_col_form1_hot_kernel"),
-            (4, 64, 64, 7, 7, 1, 4, True,  "poly_col_form1_hot_kernel"),
-            (4, 64, 64, 7, 7, 2, 4, False, "poly_col_form2b_cold_kernel"),
+            # (scale, H, W, kh, kw, kb, kc, fixed, expected_col_tokens)
+            (2, 32, 32, 3, 3, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel", "alias_nearest_column_taps")),
+            (2, 48, 64, 5, 5, 2, 4, False, ("poly_col_form2b_cold_kernel",)),
+            (2, 64, 64, 4, 4, 1, 1, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
+            (2, 96, 96, 7, 7, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel", "alias_nearest_column_taps")),
+            (3, 48, 48, 5, 5, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
+            (3, 64, 64, 7, 7, 1, 1, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
+            (3, 64, 64, 7, 7, 2, 4, False, ("poly_col_form2b_cold_kernel",)),
+            (3, 96, 96, 6, 6, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
+            (4, 32, 32, 5, 7, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
+            (4, 64, 64, 7, 7, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
+            (4, 64, 64, 7, 7, 2, 4, False, ("poly_col_form2b_cold_kernel",)),
         ]
-        for scale, h, w_dim, kh, kw, kb, kc, fixed, expected_tok in cases:
+        for scale, h, w_dim, kh, kw, kb, kc, fixed, expected_toks in cases:
             with self.subTest(scale=scale, h=h, w=w_dim, kh=kh, kw=kw, kb=kb, kc=kc, fixed=fixed):
                 x = torch.randn(2, 4, h, w_dim, generator=gen, device="cuda")
                 w = torch.randn(kb, kc, kh, kw, generator=gen, device="cuda") * 0.2
@@ -159,7 +160,10 @@ class PolyphaseNearestCUDA(CUDATestCase):
                 actual, names = _profile_cuda_kernels(
                     lambda: ops._nearest_forward(x, w, b, scale, 1e-5, "v7")
                 )
-                self.assertTrue(any(expected_tok in n for n in names), sorted(names))
+                self.assertTrue(
+                    any(any(tok in n for tok in expected_toks) for n in names),
+                    f"expected one of {expected_toks}, got {sorted(names)}",
+                )
                 _check_nearest_budget(self, actual, x, w, b, scale, 1e-5)
 
         # Exact spectral-zero box kernels under weak reg:
@@ -183,6 +187,99 @@ class PolyphaseNearestCUDA(CUDATestCase):
             b = torch.zeros(1, 4, 1, 1, device="cuda")
             actual = ops._nearest_forward(x, w, b, 3, 1e-5, "v7")
             _check_nearest_budget(self, actual, x, w, b, 3, 1e-5)
+
+    @torch.no_grad()
+    def test_spectral_zero_near_zero_and_unified_error_bound(self):
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+        b_m40 = torch.full((1, 1, 1, 1), -40.0, device=device)
+
+        # 1. Exact 2*pi/3 spectral-zero box6 counterexample (s=2, 96x96, [1, -1, 0])
+        row_pat = torch.tensor([1.0, -1.0, 0.0], device=device).repeat(32)
+        y_pat = row_pat.view(1, 1, 1, 96).expand(1, 1, 96, 96).contiguous()
+        w_box6 = torch.full((1, 1, 6, 6), 1.0 / 36.0, device=device)
+        for eps in (1e-5, 1e-7, 1e-8):
+            with self.subTest(box6_counterexample_eps=eps):
+                actual, names = _profile_cuda_kernels(
+                    lambda: ops._nearest_forward(y_pat, w_box6, b_m40, 2, eps, "v7")
+                )
+                self.assertTrue(any("poly_col_form2b_cold_kernel" in n for n in names), sorted(names))
+                prior = F.interpolate(y_pat, scale_factor=2, mode="nearest")
+                ref64 = converse2d_reference(y_pat.double(), prior.double(), w_box6.double(), b_m40.double(), 2, eps)
+                base = converse2d_fp32(y_pat, prior, w_box6, b_m40, 2, eps)
+                row = comparison(actual, base, ref64, regime="weak")
+                self.assertTrue(row["passed"], row)
+                self.assertLess(row["candidate"]["rel_l2"], 1e-6)
+
+        # 2. Random 8-seed weak box6 across 48^2, 96^2, 192^2 (radix-3 FFT grids)
+        for hw in (48, 96, 192):
+            with self.subTest(box6_random_hw=hw):
+                w = torch.full((1, 4, 6, 6), 1.0 / 36.0, device=device)
+                b = torch.full((1, 4, 1, 1), -40.0, device=device)
+                for seed in range(8):
+                    g = torch.Generator(device=device).manual_seed(100 + seed)
+                    y = torch.randn(1, 4, hw, hw, generator=g, device=device)
+                    actual = ops._nearest_forward(y, w, b, 2, 1e-8, "v7")
+                    prior = F.interpolate(y, scale_factor=2, mode="nearest")
+                    ref64 = converse2d_reference(y.double(), prior.double(), w.double(), b.double(), 2, 1e-8)
+                    base = converse2d_fp32(y, prior, w, b, 2, 1e-8)
+                    row = comparison(actual, base, ref64, regime="weak")
+                    self.assertTrue(row["passed"], f"hw={hw} seed={seed}: {row}")
+                    self.assertLess(row["candidate"]["rel_l2"], 1e-6)
+
+        # 3. Irrational-angle zeros (3*pi/32 and 5*pi/32 with kh=7), 2D diagonal zero, and near-zero
+        xn = torch.arange(64, device=device, dtype=torch.float32)
+        c3 = float(-2.0 * math.cos(2.0 * math.pi * 3.0 / 64.0))
+        k1 = torch.tensor([1.0, 1.0, c3, c3, 1.0, 1.0], device=device) / 6.0
+        k_irr = (k1[:, None] * k1[None, :]).view(1, 1, 6, 6)
+        y_irr = torch.cos(2.0 * math.pi * 3.0 * xn / 64.0).view(1, 1, 1, 64).expand(1, 1, 64, 64).contiguous()
+        _check_nearest_budget(self, ops._nearest_forward(y_irr, k_irr, b_m40, 2, 1e-8, "v7"),
+                              y_irr, k_irr, b_m40, 2, 1e-8, regime="weak")
+
+        c5 = float(-2.0 * math.cos(2.0 * math.pi * 5.0 / 64.0))
+        k7 = torch.zeros(1, 1, 7, 7, device=device)
+        k5_1d = torch.tensor([1.0, 1.0, c5, c5, 1.0, 1.0], device=device)
+        k7[:, :, 0:6, 0:6] = (k5_1d[:, None] * k5_1d[None, :]) / 6.0
+        y_irr7 = torch.cos(2.0 * math.pi * 5.0 * xn / 64.0).view(1, 1, 1, 64).expand(1, 1, 64, 64).contiguous()
+        _check_nearest_budget(self, ops._nearest_forward(y_irr7, k7, b_m40, 2, 1e-8, "v7"),
+                              y_irr7, k7, b_m40, 2, 1e-8, regime="weak")
+
+        k_diag = torch.zeros(1, 1, 6, 6, device=device)
+        k_diag[:, :, 0:2, 0:2] = 0.25
+        k_diag[:, :, 4:6, 4:6] = -0.25
+        hh = torch.arange(96, device=device, dtype=torch.float32)[:, None]
+        ww = torch.arange(96, device=device, dtype=torch.float32)[None, :]
+        y_diag = torch.cos(2.0 * math.pi * (hh / 3.0 - ww / 3.0)).view(1, 1, 96, 96).contiguous()
+        _check_nearest_budget(self, ops._nearest_forward(y_diag, k_diag, b_m40, 2, 1e-8, "v7"),
+                              y_diag, k_diag, b_m40, 2, 1e-8, regime="weak")
+
+        k_near = w_box6.clone()
+        k_near[:, :, 3, 3] += 1e-4
+        _check_nearest_budget(self, ops._nearest_forward(y_pat, k_near, b_m40, 2, 1e-8, "v7"),
+                              y_pat, k_near, b_m40, 2, 1e-8, regime="weak")
+
+        # 4. Unified P1 first-principles error bound routing (Form 1 Hot vs Form 2b)
+        ax = torch.arange(7, device=device, dtype=torch.float32) - 3.0
+        xx, yy = torch.meshgrid(ax, ax, indexing="ij")
+        g = torch.Generator(device=device).manual_seed(51299)
+        y64 = torch.randn(1, 2, 64, 64, generator=g, device=device)
+        for tag, sigma, s, bval, eps, expect_tok in [
+            ("gauss_s1_s3_hot", 1.0, 3,   0.0, 1e-5, "poly_col_form1_hot_kernel"),
+            ("gauss_s2_s4_hot", 2.0, 4, -10.0, 1e-6, "poly_col_form1_hot_kernel"),
+            ("gauss_s2_s3_f2b", 2.0, 3, -10.0, 1e-6, "poly_col_form2b_cold_kernel"),
+        ]:
+            with self.subTest(p1_route=tag):
+                kg = torch.exp(-(xx**2 + yy**2) / (2.0 * sigma * sigma))
+                kg = (kg / kg.sum()).view(1, 1, 7, 7).expand(1, 2, 7, 7).contiguous()
+                w = torch.nn.Parameter(kg)
+                b = torch.nn.Parameter(torch.full((1, 2, 1, 1), bval, device=device))
+                actual, names = _profile_cuda_kernels(
+                    lambda: ops._nearest_forward(y64, w, b, s, eps, "v7")
+                )
+                self.assertTrue(any(expect_tok in n for n in names), sorted(names))
+                _check_nearest_budget(self, actual, y64, w, b, s, eps)
 
     @torch.no_grad()
     def test_cache_invalidation_env_overrides_and_legacy_isolation(self):
