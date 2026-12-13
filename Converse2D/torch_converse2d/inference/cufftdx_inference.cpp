@@ -5,7 +5,7 @@
 #include "../core/mixed_io.h"
 #include "../core/runtime.h"
 #include "cufftdx_infer.h"
-#include "s1_cost_model.h"
+#include "cost_model.h"
 #include "spectral_inference.h"
 
 #include <ATen/autocast_mode.h>

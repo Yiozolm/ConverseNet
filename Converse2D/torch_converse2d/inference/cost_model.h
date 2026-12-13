@@ -55,15 +55,6 @@ struct S1Plan {
     double pred_us = 0.0;
 };
 
-// Exact resource-limited CTA residency per SM (no device state mutation, Graph-safe).
-int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
-                                 const KernelStageAttrs &attrs);
-
-// Unified first-principles analytical planner for mixed-precision s=1 inference.
-// Selects (path, chunk, use_persist) solely from queried CUDA device attributes
-// and compiled kernel resources (zero GPU-name branches, zero shape overrides).
-S1Plan plan_s1_mixed(const S1Problem &prob);
-
 enum class AliasPath : int {
     Fallback = 0, // Return to spectral_fallback (nearest) or Folded (explicit)
     ColFloat = 1, // Three-pass alias-coupled FP32 spectrum
@@ -96,12 +87,19 @@ struct AliasPlan {
     double pred_us = 0.0;
 };
 
-// Unified first-principles analytical planner for mixed-precision s in {2, 3}
-// alias-coupled inference (explicit prior x0 and implicit nearest prior).
+// Exact resource-limited CTA residency per SM (no device state mutation, Graph-safe).
+int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
+                                 const KernelStageAttrs &attrs);
+
+// Hardware-aware semi-analytical planners for mixed-precision inference
+// (s=1 unpadded/padded and s in {2, 3} explicit/nearest).
+// Select (path, chunk, use_persist) solely from queried CUDA device attributes
+// and compiled kernel resources (zero GPU-name branches, zero shape overrides).
+S1Plan plan_s1_mixed(const S1Problem &prob);
 AliasPlan plan_alias_mixed(const AliasProblem &prob);
 
 // Clear the host-side O(1) decision caches (s=1 and s=2/3).
-void clear_s1_plan_cache();
+void clear_plan_cache();
 
 #endif
 
