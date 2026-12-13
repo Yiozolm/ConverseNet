@@ -6,14 +6,17 @@
 //   - Path A (FFT-free local): kh <= s && kw <= s (all offsets in {0, 1}^2;
 //     compensated TwoSum/TwoProduct FP32 + power-of-2 overflow rescaling).
 //   - Path B (Form 1 low-res IFFT + spatial recon): kh > s || kw > s, fixed
-//     kernel with exact spatial nullspace condition factor kappa_null <= 25.
-//   - Path C (Form 2b per-phase low-res IFFT): kh > s || kw > s, unconditionally
-//     stable for arbitrary kernels & weak regularizers (zero kernel cache,
-//     zero D2H sync, 100% CUDA Graph safe).
+//     kernel whose unified first-principles FP32 forward-error certificate
+//     (Parseval FFT noise + spatial sum + phase-DFT error) stays <= 1e-6.
+//   - Path C (Form 2b per-phase low-res IFFT, y + irfft(conj(H_ab)*Z)):
+//     kh > s || kw > s, evaluated with pure-FP32 49-bit df64 twiddles and
+//     first-principles per-bin df64 phase-DFT refinement (0 FP64 insns,
+//     zero kernel cache, zero D2H sync, 100% CUDA Graph safe).
 #include <ATen/ATen.h>
 #include <cstdint>
 
-#ifdef CONVERSE2D_WITH_CUDA
+#if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+#include "../core/mixed_io.h"
 #include <cuda_runtime.h>
 #endif
 
@@ -27,7 +30,7 @@ at::Tensor polyphase_nearest(const at::Tensor &x, const at::Tensor &weight,
 // Clear cached low-resolution Form 1 transfer entries (invoked by clear_cache()).
 void clear_polyphase_cache();
 
-#ifdef CONVERSE2D_WITH_CUDA
+#if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 namespace polyphase_detail {
 
 // Path A: Generalized FFT-free compensated FP32 local path (kh <= scale, kw <= scale).
@@ -39,10 +42,21 @@ cudaError_t launch_local(
 // True if cuFFTDx is enabled and (H, W) are compiled LR cuFFTDx dimensions.
 bool dx_supported(int H, int W);
 
-// Form 1 cached LR transfer builder: G[kb, C, H, W/2+1] + scalar max_null_amp.
+// Read-only compiled kernel resource metadata for unified cost_model.cpp (Graph-safe).
+struct PolyStageAttrs {
+    KernelStageAttrs row_r2c{};
+    KernelStageAttrs col_f1{};
+    KernelStageAttrs row_c2r{};
+    KernelStageAttrs spatial_recon{};
+    KernelStageAttrs col_f2b{};
+    KernelStageAttrs row_c2r_f2b{};
+};
+PolyStageAttrs query_stage_attrs(int H, int W, int scale);
+
+// Form 1 cached LR transfer builder: G[kb, C, H, W/2+1] + unified scalar error bound.
 cudaError_t launch_build_transfer(
-    const float *weight, const float *bias, float eps,
-    float2 *G_out, float *max_null_amp_out,
+    const float *weight, const float *bias, double eps,
+    float2 *G_out, float *max_err_bound_out,
     int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
     cudaStream_t stream);
 
@@ -58,7 +72,7 @@ cudaError_t launch_col_form1_hot(
     cudaStream_t stream);
 
 cudaError_t launch_col_form1_cold(
-    float2 *spec, const float *weight, const float *bias, float eps,
+    float2 *spec, const float *weight, const float *bias, double eps,
     int chunk_planes, int plane_offset, int C, int H, int W,
     int kb, int kc, int kh, int kw, int scale, cudaStream_t stream);
 
@@ -69,7 +83,7 @@ cudaError_t launch_spatial_reconstruct(
 
 cudaError_t launch_col_form2b_cold(
     const float2 *in_spec, float2 *phase_spec,
-    const float *weight, const float *bias, float eps,
+    const float *weight, const float *bias, double eps,
     int chunk_planes, int plane_offset, int C, int H, int W,
     int kb, int kc, int kh, int kw, int scale, cudaStream_t stream);
 
