@@ -133,4 +133,10 @@ PaddedColStageAttrs padded_column_stage_attrs(int64_t h, int64_t w, bool scaled)
 KernelStageAttrs column_stage_attrs(int dev, int64_t h, bool use_taps, int kh,
                                     bool batch_kernels, bool use_pdl);
 KernelStageAttrs column_half_stage_attrs(int dev, int64_t h, int kh);
+KernelStageAttrs alias_column_stage_attrs(int dev, int64_t hs, int64_t w,
+                                          int64_t scale, bool nearest,
+                                          int kh, bool use_pdl);
+KernelStageAttrs alias_column_half_stage_attrs(int dev, int64_t hs, int64_t w,
+                                               int64_t scale, bool nearest,
+                                               int kh);
 } // namespace converse2d::fixed_filter

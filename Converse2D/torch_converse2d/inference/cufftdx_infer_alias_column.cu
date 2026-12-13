@@ -1056,6 +1056,84 @@ Result visit_alias_column(int64_t Hs, int64_t scale, Result fallback, Visitor vi
     }
     return fallback;
 }
+
+template <class P, int KH, bool NEAREST>
+KernelStageAttrs alias_col_stage_attrs_kh(int dev, int64_t w, bool use_pdl,
+                                          int optin, bool p2_off, bool p2_force) {
+    if constexpr (!NEAREST && TmaAliasTraits<P>::supported) {
+        using TmaP = typename TmaAliasTraits<P>::TmaP;
+        constexpr auto k_nopdl = alias_column_taps_tma_1buf_kernel<TmaP, KH, false>;
+        constexpr auto k_pdl = alias_column_taps_tma_1buf_kernel<TmaP, KH, true>;
+        if (w >= static_cast<int64_t>(2u * P::G_) &&
+            tma::tma_3d_ready<k_nopdl>(dev) &&
+            static_cast<int>(TmaP::smem_1buf) <= optin) {
+            const bool run_pdl = use_pdl && tma::pdl_ready<k_pdl>(dev);
+            const bool can_p2 =
+                dx::column_fft_factor(TmaP::height) == 0u && TmaP::EPT_ < 24u &&
+                !p2_off && static_cast<int>(TmaP::smem_pipe2) <= optin;
+            return run_pdl
+                ? dx::query_stage_attrs<k_pdl>(static_cast<int>(TmaP::threads), TmaP::smem_1buf,
+                                               static_cast<int>(P::F), true, can_p2, p2_force)
+                : dx::query_stage_attrs<k_nopdl>(static_cast<int>(TmaP::threads), TmaP::smem_1buf,
+                                                 static_cast<int>(P::F), true, can_p2, p2_force);
+        }
+    }
+    constexpr unsigned smem = NEAREST ? P::nearest_smem_bytes : P::smem_bytes;
+    if constexpr (NEAREST) {
+        return dx::query_stage_attrs<dx::alias_nearest_column_taps<P, KH>>(
+            static_cast<int>(P::threads), smem, static_cast<int>(P::F), false);
+    } else {
+        return dx::query_stage_attrs<dx::alias_column_taps<P, KH>>(
+            static_cast<int>(P::threads), smem, static_cast<int>(P::F), false);
+    }
+}
+
+template <class P, bool NEAREST>
+KernelStageAttrs alias_col_stage_attrs_for(int dev, int64_t w, int kh, bool use_pdl,
+                                           int optin, bool p2_off, bool p2_force) {
+    switch (kh) {
+    case 3: return alias_col_stage_attrs_kh<P, 3, NEAREST>(dev, w, use_pdl, optin, p2_off, p2_force);
+    case 5: return alias_col_stage_attrs_kh<P, 5, NEAREST>(dev, w, use_pdl, optin, p2_off, p2_force);
+    case 7: return alias_col_stage_attrs_kh<P, 7, NEAREST>(dev, w, use_pdl, optin, p2_off, p2_force);
+    default: return {};
+    }
+}
+
+template <class P, int KH, bool NEAREST>
+KernelStageAttrs alias_half_stage_attrs_kh(int dev, int64_t w, int optin,
+                                           bool p2_off, bool p2_force) {
+    if constexpr (!NEAREST) {
+        constexpr unsigned SWZ = P::G_ == 4u ? 0u : 32u;
+        using Tma = tma::TmaAliasColumnHalf<P::height, P::S, P::G_, tma::kTmaDxArch, P::EPT_, SWZ>;
+        constexpr auto one = alias_column_half_tma_1buf_kernel<Tma, KH>;
+        if (w >= static_cast<int64_t>(2u * P::G_) &&
+            static_cast<int>(Tma::smem_1buf) <= optin &&
+            tma::tma_3d_ready<one>(dev)) {
+            const bool can_p2 =
+                (Tma::S != 3u || Tma::EPT_ < 24u) &&
+                !p2_off && static_cast<int>(Tma::smem_pipe2) <= optin;
+            return dx::query_stage_attrs<one>(
+                static_cast<int>(Tma::threads), Tma::smem_1buf,
+                static_cast<int>(P::F), true, can_p2, p2_force);
+        }
+    }
+    using Portable = PortableAliasHalf<P>;
+    constexpr auto portable = alias_column_half_portable_kernel<Portable, KH, NEAREST>;
+    return dx::query_stage_attrs<portable>(
+        static_cast<int>(P::threads), Portable::template smem<NEAREST>,
+        static_cast<int>(P::F), false);
+}
+
+template <class P, bool NEAREST>
+KernelStageAttrs alias_half_stage_attrs_for(int dev, int64_t w, int kh, int optin,
+                                            bool p2_off, bool p2_force) {
+    switch (kh) {
+    case 3: return alias_half_stage_attrs_kh<P, 3, NEAREST>(dev, w, optin, p2_off, p2_force);
+    case 5: return alias_half_stage_attrs_kh<P, 5, NEAREST>(dev, w, optin, p2_off, p2_force);
+    case 7: return alias_half_stage_attrs_kh<P, 7, NEAREST>(dev, w, optin, p2_off, p2_force);
+    default: return {};
+    }
+}
 } // namespace
 
 int64_t alias_column_half_smem(int64_t hs, int64_t ws, int64_t scale, bool nearest) {
@@ -1128,6 +1206,43 @@ cudaError_t launch_alias_column(void *z, const void *fy, int64_t planes,
             z, fy, planes, channels, h, w, batch_kernels, plane_offset, stream, taps, dev, use_pdl);
     });
 }
+
+KernelStageAttrs alias_column_stage_attrs(int dev, int64_t hs, int64_t w,
+                                          int64_t scale, bool nearest,
+                                          int kh, bool use_pdl) {
+    if ((scale != 2 && scale != 3) || w < 2 || hs % scale != 0)
+        return {};
+    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
+    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
+    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
+    if (nearest) {
+        return visit_alias_column<true>(hs, scale, KernelStageAttrs{}, [&](auto shape) {
+            return alias_col_stage_attrs_for<decltype(shape), true>(
+                dev, w, kh, use_pdl, optin, p2_off, p2_force);
+        });
+    }
+    return visit_alias_column<false>(hs, scale, KernelStageAttrs{}, [&](auto shape) {
+        return alias_col_stage_attrs_for<decltype(shape), false>(
+            dev, w, kh, use_pdl, optin, p2_off, p2_force);
+    });
+}
+
+KernelStageAttrs alias_column_half_stage_attrs(int dev, int64_t hs, int64_t w,
+                                               int64_t scale, bool nearest,
+                                               int kh) {
+    if ((scale != 2 && scale != 3) || w < 2 || hs % scale != 0)
+        return {};
+    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
+    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
+    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
+    return visit_alias_column_half(hs, scale, KernelStageAttrs{}, [&](auto shape) {
+        if (nearest)
+            return alias_half_stage_attrs_for<decltype(shape), true>(dev, w, kh, optin, p2_off, p2_force);
+        return alias_half_stage_attrs_for<decltype(shape), false>(dev, w, kh, optin, p2_off, p2_force);
+    });
+}
 } // namespace converse2d::fixed_filter
 #else
 namespace converse2d::fixed_filter {
@@ -1139,6 +1254,8 @@ cudaError_t launch_alias_column_half(void *, const float *, float *, const void 
 bool alias_supported(int64_t, int64_t, int64_t, bool) { return false; }
 int64_t alias_smem(int64_t, int64_t, int64_t, bool) { return 0; }
 int64_t alias_groups(int64_t, int64_t, int64_t, bool) { return 0; }
+KernelStageAttrs alias_column_stage_attrs(int, int64_t, int64_t, int64_t, bool, int, bool) { return {}; }
+KernelStageAttrs alias_column_half_stage_attrs(int, int64_t, int64_t, int64_t, bool, int) { return {}; }
 cudaError_t launch_alias_column(void *, const void *, int64_t, int64_t, int64_t,
                                 int64_t, int64_t, bool, int64_t, cudaStream_t,
                                 const TapTables &, int, bool) {
