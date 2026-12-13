@@ -152,14 +152,8 @@ class PaddedLargeS1CUDA(CUDATestCase):
                         plain, kernels = _cuda_kernels(lambda: call("0"))
                         self.assert_no_scaled_spectrum(kernels)
                         has_loop_float = any("fused_gen_mixed_kernel" in name for name in kernels)
-                        has_col_path = any("column_taps" in name for name in kernels)
                         can_loop_half = half_smem <= max_smem and (
                             not has_loop_float or 2 * half_smem <= max_smem < 2 * float_smem
-                        )
-                        auto_gain = not has_col_path or 2 * half_smem <= max_smem
-                        auto_hw = l2_per_sm >= 512 * 1024 or (
-                            2 * half_smem <= max_smem and
-                            x.shape[0] * x.shape[1] * 8 >= props.multi_processor_count * 15
                         )
                         fp32 = _padded_reference(converse2d_fp32, mixed.float(), weight, bias, 0, "", 1e-5)
                         fp64 = _padded_reference(converse2d_reference, mixed.double(), weight.double(),
@@ -167,10 +161,13 @@ class PaddedLargeS1CUDA(CUDATestCase):
                         tol = 1.5e-3 if dtype == torch.float16 else 4e-3
                         peak_tol = 2e-3 if dtype == torch.float16 else 6e-3
                         for mode in ("1", "force"):
+                            with patch.dict(os.environ, {"CONVERSE2D_SCALED_SPECTRUM": mode}):
+                                plan_path, _, _, _ = torch.ops.converse2d._plan_s1_mixed(
+                                    0, x.shape[0], x.shape[1], h, w, 0, 5, dtype, False, True)
                             actual, kernels = _cuda_kernels(lambda: call(mode))
-                            expected = can_loop_half and (mode == "force" or (auto_gain and auto_hw))
+                            expected = can_loop_half if mode == "force" else (plan_path == "loop_half")
                             self.assertEqual(any("fused_loop_half_spectrum" in name for name in kernels),
-                                             expected, (mode, kernels))
+                                             expected, (mode, plan_path, kernels))
                             self.assertEqual(actual.dtype, dtype)
                             for output in (actual, plain):
                                 for ref in (fp64, fp32):
@@ -343,12 +340,21 @@ class PaddedLargeS1CUDA(CUDATestCase):
                                                         pad=pad, padding_mode=padding_mode)
 
                                 if padding_mode == "reflect" and dtype == torch.float16:
-                                    actual, kernels = _column_kernels(call)
-                                    auto_hw = ((has_tma and (not high_sm_hbm or size <= 256)) or
-                                               (not has_tma and not big_l2_per_sm and not high_sm_hbm))
-                                    fp32_ws = x.shape[0] * x.shape[1] * size * pitch * 8
-                                    half = fits_half and (mode == "force" or (auto_hw and fp32_ws > budget))
-                                    self.assert_column_path(kernels, "__half2" if half else "float2")
+                                    with patch.dict(os.environ, {"CONVERSE2D_SCALED_SPECTRUM": mode}):
+                                        plan_path, _, _, _ = torch.ops.converse2d._plan_s1_mixed(
+                                            0, x.shape[0], x.shape[1], x.shape[2], x.shape[3],
+                                            pad, kernel, dtype, False, True)
+                                    actual, all_kernels = _cuda_kernels(call)
+                                    kernels = {n for n in all_kernels if "padded_columns" in n}
+                                    if mode == "force":
+                                        self.assert_column_path(kernels, "__half2")
+                                    elif plan_path == "col_half":
+                                        self.assert_column_path(kernels, "__half2")
+                                    elif plan_path == "col_float":
+                                        self.assert_column_path(kernels, "float2")
+                                    else:
+                                        self.assertEqual(plan_path, "fallback")
+                                        self.assertTrue(any("column" in n for n in all_kernels), sorted(all_kernels))
                                 else:
                                     actual = call()
                                 self.assertEqual(actual.dtype, dtype)

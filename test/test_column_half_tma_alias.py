@@ -201,7 +201,13 @@ class ColumnHalfCUDA(CUDATestCase):
                         _, names = profile_call(lambda: solve(small, scale, nearest=nearest))
                         self.assertFalse(any("column_half" in name for name in names), names)
                     _, names = profile_call(lambda: solve(large, scale, nearest=nearest))
-                    if self.auto_column_half(scale, nearest, size, 2 * batch):
+                    if scale == 1:
+                        plan_path, _, _, _ = torch.ops.converse2d._plan_s1_mixed(
+                            0, batch, 2, size, size, 0, 3, torch.float16, False, True)
+                        expect_half = (plan_path == "col_half")
+                    else:
+                        expect_half = self.auto_column_half(scale, nearest, size, 2 * batch)
+                    if expect_half:
                         self.assert_kernels(names, scale, nearest=nearest)
                     else:
                         self.assert_column_float(names, scale)
@@ -309,7 +315,15 @@ class ColumnHalfCUDA(CUDATestCase):
                         changed = x.mul(0.75)
                         actual, names = profile_call(lambda: runner(changed, kernel, scale), warm=False)
                         self.assertEqual(runner.captures, captures)
-                        if mode == "force" or self.auto_column_half(scale, nearest, size, channels):
+                        if mode == "force":
+                            expect_half = True
+                        elif scale == 1:
+                            plan_path, _, _, _ = torch.ops.converse2d._plan_s1_mixed(
+                                0, 1, channels, size, size, 0, 5, torch.float16, True, True)
+                            expect_half = (plan_path == "col_half")
+                        else:
+                            expect_half = self.auto_column_half(scale, nearest, size, channels)
+                        if expect_half:
                             self.assert_kernels(names, scale, nearest=nearest)
                         else:
                             self.assert_column_float(names, scale)
