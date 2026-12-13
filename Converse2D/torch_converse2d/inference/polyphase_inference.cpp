@@ -1,7 +1,10 @@
 #include "polyphase_inference.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
+#include "cost_model.h"
+#include "cufftdx_infer.h"
 #include "../core/cache.h"
+#include "../core/cufftdx_row_tma.h"
 #include "../core/runtime.h"
 
 #include <ATen/autocast_mode.h>
@@ -29,10 +32,13 @@ using converse2d::cache::fixed_parameter;
 using converse2d::cache::graph_cache_active;
 using converse2d::cache::retain_graph_resource;
 
-// First-principles spatial nullspace condition threshold for Form 1 vs Form 2b:
-// Form 1 spatial recon error scales as u_fp32 * kappa_null; below 25 it stays
-// well within the FP32 budget, above 25 Form 2b eliminates nullspace blowup.
-constexpr float kForm1MaxNullAmp = 25.0f;
+// Unified first-principles FP32 forward-error certificate (Higham Ch. 24 + Parseval):
+// Form 1 is admitted iff its worst-case single-tone L2 error bound
+//   eps_hat = max_w [ kappa_rms(w) * eps_LR(H, W) + kappa_add(w) * u32 + delta_dft(w) ]
+// stays within the FP32 tolerance floor kForm1MaxErrBound (1e-6).
+// Otherwise we route to Form 2b (direct total transfer M_ab = 1 + conj(H_ab) * G
+// evaluated in 49-bit df64), whose reconstruction amplification factor is identically 1.
+constexpr float kForm1MaxErrBound = 1.0e-6f;
 constexpr size_t kPolyCacheMaxBytes = 128 * 1024 * 1024;
 constexpr size_t kPolyCacheMaxEntries = 64;
 
@@ -55,7 +61,7 @@ struct PolyTransferEntry {
     double eps;
     int64_t H, W, scale, stream;
     bool inference;
-    float max_null_amp;
+    float max_err_bound;
     size_t bytes;
 };
 
@@ -75,7 +81,7 @@ int choose_l2_chunk(int planes, int64_t bytes_per_plane, int dev) {
 bool lookup_cached_transfer(
     const Tensor &weight, const Tensor &bias, double eps,
     int64_t H, int64_t W, int64_t scale, int64_t stream_id, bool inference,
-    Tensor &G_out, float &null_amp_out) {
+    Tensor &G_out, float &err_bound_out) {
     std::lock_guard<std::mutex> lock(g_poly_mutex);
     for (auto it = g_poly_cache.begin(); it != g_poly_cache.end();) {
         if (it->weight.is_same(weight) && it->bias.is_same(bias)) {
@@ -89,7 +95,7 @@ bool lookup_cached_transfer(
                 it->G.device() == weight.device()) {
                 g_poly_cache.splice(g_poly_cache.begin(), g_poly_cache, it);
                 G_out = it->G;
-                null_amp_out = it->max_null_amp;
+                err_bound_out = it->max_err_bound;
                 if (graph_cache_active) retain_graph_resource(G_out);
                 return true;
             }
@@ -102,7 +108,7 @@ bool lookup_cached_transfer(
 void admit_cached_transfer(
     const Tensor &weight, const Tensor &bias, const Snapshot &ws, const Snapshot &bs,
     double eps, int64_t H, int64_t W, int64_t scale, int64_t stream_id, bool inference,
-    const Tensor &G, float max_null_amp) {
+    const Tensor &G, float max_err_bound) {
     const size_t bytes = G.nbytes() + weight.nbytes() + bias.nbytes();
     if (bytes > kPolyCacheMaxBytes) return;
     std::lock_guard<std::mutex> lock(g_poly_mutex);
@@ -123,19 +129,21 @@ void admit_cached_transfer(
     }
     g_poly_cache_bytes += bytes;
     g_poly_cache.push_front(PolyTransferEntry{
-        weight, bias, G, ws, bs, eps, H, W, scale, stream_id, inference, max_null_amp, bytes});
+        weight, bias, G, ws, bs, eps, H, W, scale, stream_id, inference, max_err_bound, bytes});
 }
 
 Tensor run_form1_hot(
     const Tensor &y, const Tensor &w, const Tensor &G,
     int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
-    int dev, cudaStream_t stream) {
+    int dev, cudaStream_t stream, int chunk_override = 0) {
     const int WH = W / 2 + 1;
     const int planes = B * C;
     auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
                          y.options());
     const int64_t bpp = static_cast<int64_t>(H) * WH * 8 + static_cast<int64_t>(H) * W * 4;
-    const int chunk = choose_l2_chunk(planes, bpp, dev);
+    const int chunk = chunk_override > 0
+        ? std::clamp(chunk_override, 1, planes)
+        : choose_l2_chunk(planes, bpp, dev);
     auto spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
     auto z = at::empty({chunk, H, W}, y.options());
     for (int off = 0; off < planes; off += chunk) {
@@ -176,7 +184,7 @@ Tensor run_form1_cold(
             y_ptr, reinterpret_cast<float2 *>(spec.data_ptr()), cnt, H, W, stream));
         C10_CUDA_CHECK(polyphase_detail::launch_col_form1_cold(
             reinterpret_cast<float2 *>(spec.data_ptr()),
-            w.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(eps),
+            w.data_ptr<float>(), b.data_ptr<float>(), eps,
             cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
         C10_CUDA_CHECK(polyphase_detail::launch_row_c2r(
             reinterpret_cast<const float2 *>(spec.data_ptr()),
@@ -191,14 +199,16 @@ Tensor run_form1_cold(
 Tensor run_form2b_cold(
     const Tensor &y, const Tensor &w, const Tensor &b, double eps,
     int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
-    int dev, cudaStream_t stream) {
+    int dev, cudaStream_t stream, int chunk_override = 0) {
     const int WH = W / 2 + 1;
     const int planes = B * C;
     const int s2 = scale * scale;
     auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
                          y.options());
     const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (1 + s2);
-    const int chunk = choose_l2_chunk(planes, bpp, dev);
+    const int chunk = chunk_override > 0
+        ? std::clamp(chunk_override, 1, planes)
+        : choose_l2_chunk(planes, bpp, dev);
     auto in_spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
     auto phase_spec = at::empty({chunk, H, s2, WH}, y.options().dtype(at::kComplexFloat));
     const size_t hr_plane_stride = static_cast<size_t>(H) * scale * static_cast<size_t>(W) * scale;
@@ -212,7 +222,7 @@ Tensor run_form2b_cold(
         C10_CUDA_CHECK(polyphase_detail::launch_col_form2b_cold(
             reinterpret_cast<const float2 *>(in_spec.data_ptr()),
             reinterpret_cast<float2 *>(phase_spec.data_ptr()),
-            w.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(eps),
+            w.data_ptr<float>(), b.data_ptr<float>(), eps,
             cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
         C10_CUDA_CHECK(polyphase_detail::launch_row_c2r_form2b(
             reinterpret_cast<const float2 *>(phase_spec.data_ptr()),
@@ -292,55 +302,82 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
         return run_form1_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
     }
 
-    // Default first-principles selection (PolyMode::Auto):
-    //   - s == 2: Form 2b Cold (zero kernel cache, unconditionally stable at exact
-    //     spectral zeros, matches or beats Form 1 across both GDDR and HBM).
-    //   - s in {3, 4}:
-    //       * Fixed parameter (eager or prewarmed Graph): build/reuse cached LR
-    //         transfer G + exact kappa_null; dispatch Form 1 Hot when kappa_null <= 25
-    //         (3.2x-11.8x speedup), else Form 2b Cold (unconditionally safe).
-    //       * Uncached dynamic kernel or cold Graph capture: Form 2b Cold (zero D2H
-    //         sync, 100% CUDA Graph safe, unconditionally stable for arbitrary kernels).
-    if (si == 2) {
-        return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
-    }
-
+    // Unified hardware-aware semi-analytical selection via cost_model.cpp (ALL s in {2, 3, 4}):
+    // Competes HR fixed_filter_alias_nearest, LR PolyForm1Hot (gated by unified
+    // first-principles error certificate <= 1e-6), and LR PolyForm2bCold on identical HwRates.
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     const bool is_fixed = fixed_parameter(weight) && fixed_parameter(bias);
+    const int64_t Hs = H * scale, Ws = W * scale;
+    const bool alias_eligible =
+        is_fixed && (scale == 2 || scale == 3) &&
+        (kh == 3 || kh == 5 || kh == 7) && (kh == kw) &&
+        x.is_contiguous() && !x.is_neg() && !x.is_conj() &&
+        converse2d::runtime::path() == converse2d::runtime::Path::Fixed &&
+        converse2d::fixed_filter::alias_groups(Hs, Ws, scale, /*nearest=*/true) > 0;
+    const bool hr_row_dx = alias_eligible &&
+        converse2d::row_tma::supported(dev, Hs, Ws, MixedDtype::Float32);
+
+    auto make_problem = [&](bool allow_alias, bool allow_form1) {
+        return NearestFp32Problem{
+            dev, B, C, H, W, scale, khi, kwi, allow_alias, allow_form1, hr_row_dx, capturing};
+    };
+
     if (is_fixed) {
         const int64_t sid = stream.id();
         const bool infer_mode = c10::InferenceMode::is_enabled();
         Tensor G_cached;
-        float cached_null_amp = 0.0f;
+        float cached_err_bound = 0.0f;
         if (lookup_cached_transfer(weight, bias, eps, H, W, scale, sid, infer_mode,
-                                   G_cached, cached_null_amp)) {
-            if (cached_null_amp <= kForm1MaxNullAmp) {
-                return run_form1_hot(y, w, G_cached, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+                                   G_cached, cached_err_bound)) {
+            const bool form1_safe = cached_err_bound <= kForm1MaxErrBound;
+            const bool alias_safe = alias_eligible && (form1_safe || (eps >= 1e-5 && cached_err_bound <= 1.0e-4f));
+            const auto plan = plan_nearest_fp32(make_problem(alias_safe, form1_safe));
+            if (plan.path == NearestFp32Path::AliasNearest)
+                return Tensor();
+            if (plan.path == NearestFp32Path::PolyForm1Hot && form1_safe) {
+                return run_form1_hot(y, w, G_cached, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                                     dev, stream, static_cast<int>(plan.chunk));
             }
-            return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+            return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                                   dev, stream, static_cast<int>(plan.chunk));
         }
         if (!capturing) {
+            const auto plan = plan_nearest_fp32(make_problem(alias_eligible, /*allow_form1=*/true));
+            if (plan.path == NearestFp32Path::AliasNearest)
+                return Tensor();
+            if (plan.path == NearestFp32Path::PolyForm2bCold) {
+                return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                                       dev, stream, static_cast<int>(plan.chunk));
+            }
             const Snapshot ws(weight), bs(bias);
             const int WH = Wi / 2 + 1;
             auto G = at::empty({kb, C, H, WH}, y.options().dtype(at::kComplexFloat));
-            auto null_amp_t = at::zeros({1}, y.options().dtype(at::kFloat));
+            auto err_bound_t = at::zeros({1}, y.options().dtype(at::kFloat));
             C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
-                w.data_ptr<float>(), b.data_ptr<float>(), static_cast<float>(eps),
-                reinterpret_cast<float2 *>(G.data_ptr()), null_amp_t.data_ptr<float>(),
+                w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                reinterpret_cast<float2 *>(G.data_ptr()), err_bound_t.data_ptr<float>(),
                 Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream));
-            const float null_amp = null_amp_t.item<float>();
-            admit_cached_transfer(weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode, G, null_amp);
+            const float err_bound = err_bound_t.item<float>();
+            admit_cached_transfer(weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode, G, err_bound);
             if (graph_cache_active) retain_graph_resource(G);
-            if (null_amp <= kForm1MaxNullAmp) {
-                return run_form1_hot(y, w, G, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+            if (err_bound <= kForm1MaxErrBound) {
+                return run_form1_hot(y, w, G, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                                     dev, stream, static_cast<int>(plan.chunk));
             }
-            return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+            const bool alias_safe = alias_eligible && (eps >= 1e-5 && err_bound <= 1.0e-4f);
+            const auto fallback_plan = plan_nearest_fp32(make_problem(alias_safe, /*allow_form1=*/false));
+            if (fallback_plan.path == NearestFp32Path::AliasNearest)
+                return Tensor();
+            return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                                   dev, stream, static_cast<int>(fallback_plan.chunk));
         }
     }
 
-    // Dynamic kernel or cold uncached Graph capture at s in {3, 4}: unconditionally safe Form 2b Cold
-    return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
+    // Dynamic kernel or cold uncached Graph capture: 0-cache, 0-sync Form 2b Cold
+    const auto plan = plan_nearest_fp32(make_problem(/*allow_alias=*/false, /*allow_form1=*/false));
+    return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                           dev, stream, static_cast<int>(plan.chunk));
 }
 
 } // namespace converse2d::inference

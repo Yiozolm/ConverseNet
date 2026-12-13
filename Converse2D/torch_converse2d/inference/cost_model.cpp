@@ -7,6 +7,7 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../core/cufftdx_row_tma.h"
 #include "cufftdx_infer.h"
+#include "polyphase_inference.h"
 
 #include <algorithm>
 #include <cmath>
@@ -450,13 +451,19 @@ double predict_three_pass_us(const ThreePassSpec &s, int64_t chunk, bool use_per
         const double taps_chunk_dram = (first == 0) ? (1.0 - h_taps) * taps_chunk_l2 : 0.0;
 
         if (s.has_lr) {
-            const double s0_cast = mem_stage_us(
-                cj * (s.v_lr_io + miss * s.v_lr_f32), cj * (s.v_lr_io + s.v_lr_f32), 0.0, hw);
             const double lr_comp =
                 (cj * s.lr_fft_flops_per_plane) / (hw.sm * hw.sm_fft_flops_per_us * s.cufft_eff_lr);
-            const double s0_fft = mem_stage_us(
-                cj * miss * (s.v_lr_f32 + s.v_fy), cj * (s.v_lr_f32 + s.v_fy), lr_comp, hw, s.lr_launches);
-            total_us += s0_cast + s0_fft;
+            if (s.v_lr_f32 > 0.0) {
+                const double s0_cast = mem_stage_us(
+                    cj * (s.v_lr_io + miss * s.v_lr_f32), cj * (s.v_lr_io + s.v_lr_f32), 0.0, hw);
+                const double s0_fft = mem_stage_us(
+                    cj * miss * (s.v_lr_f32 + s.v_fy), cj * (s.v_lr_f32 + s.v_fy), lr_comp, hw, s.lr_launches);
+                total_us += s0_cast + s0_fft;
+            } else {
+                const double s0_fft = mem_stage_us(
+                    cj * (s.v_lr_io + miss * s.v_fy), cj * (s.v_lr_io + s.v_fy), lr_comp, hw, s.lr_launches);
+                total_us += s0_fft;
+            }
         }
 
         if (!s.skip_r2c) {
@@ -895,6 +902,239 @@ AliasPlan solve_alias_mixed(const AliasProblem &prob, const runtime::HardwarePro
 }
 
 // -----------------------------------------------------------------------------
+// Unified strict-FP32 nearest-prior solver: compares HR fixed_filter_alias_nearest
+// against low-resolution Polyphase Form 1 Hot and Form 2b Cold on identical HwRates.
+// -----------------------------------------------------------------------------
+NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
+                                    const polyphase_detail::PolyStageAttrs &pa,
+                                    const runtime::HardwareProfile &hw,
+                                    const HwRates &rates) {
+    const int64_t H = prob.H, W = prob.W, s = prob.scale;
+    const int64_t WH = W / 2 + 1;
+    const int64_t planes = prob.B * prob.C;
+    const int64_t s2 = s * s;
+
+    const auto occ_r2c = resolve_stage_occ(hw, pa.row_r2c, 4, 4);
+    const auto occ_col = resolve_stage_occ(hw, pa.col_f1, 4, 4);
+    const auto occ_c2r = resolve_stage_occ(hw, pa.row_c2r, 4, 4);
+    const auto occ_sr  = resolve_stage_occ(hw, pa.spatial_recon, 4, 8);
+    if (occ_r2c.r <= 0 || occ_col.r <= 0 || occ_c2r.r <= 0 || occ_sr.r <= 0)
+        return NearestFp32Plan{NearestFp32Path::PolyForm1Hot, planes, false, 0,
+                               std::numeric_limits<double>::infinity()};
+
+    const int64_t row_f = std::max<int64_t>(1, occ_r2c.rows_or_cols > 0 ? occ_r2c.rows_or_cols : 8);
+    const int64_t col_f = std::max<int64_t>(1, occ_col.rows_or_cols > 0 ? occ_col.rows_or_cols : 8);
+    const int64_t col_groups = ceil_div_i64(WH, col_f);
+    const bool factorized = is_factorized_height(H);
+
+    const double v_y = static_cast<double>(H * W * 4);
+    const double v_spec = static_cast<double>(H * WH * 8);
+    const double v_z = static_cast<double>(H * W * 4);
+    const double v_out = static_cast<double>((H * s) * (W * s) * 4);
+    const double v_g_tot = static_cast<double>(prob.C * H * WH * 8);
+    const double w_inter = v_spec + v_z;
+    const double w_io = v_y + v_out;
+    const double h_g = std::min(1.0, (kL2EffFrac * rates.l2_bytes) / std::max(1.0, v_g_tot));
+
+    const int64_t plane_bytes_i64 = H * WH * 8 + H * W * 4;
+    const int64_t io_bytes_i64 = (H * W + (H * s) * (W * s)) * 4;
+    const auto chunks = candidate_chunks(
+        planes, plane_bytes_i64, plane_bytes_i64, io_bytes_i64,
+        col_groups, hw.sm_count, occ_col.r, hw, /*allow_persist=*/false);
+
+    // MakeRowFFT uses real_mode::normal (full W-pt complex FFT work & SMEM),
+    // and col_form1_hot performs 4 tile-transpose SMEM passes + 2 column FFTs.
+    const double row_cta_flops = static_cast<double>(row_f) * c2c_fft_flops(W);
+    const double row_cta_smem = static_cast<double>(row_f) * static_cast<double>(W) * 16.0;
+    const double col_cta_flops = static_cast<double>(col_f) * (
+        2.0 * c2c_fft_flops(H) * (factorized ? 1.35 : 1.0) + static_cast<double>(H) * 8.0);
+    const double col_cta_smem = static_cast<double>(H) * static_cast<double>(col_f) *
+                                (factorized ? 64.0 : 52.0);
+    const double col_bars = 5.0 + (factorized ? 8.0 : 0.0);
+    const int64_t sr_tiles_pp = ceil_div_i64(W, 32) * ceil_div_i64(H, 8);
+    const int64_t taps_box = (s == 2) ? 16 : ((s == 3) ? 9 : 4);
+    const int64_t z_loads = (s == 2) ? 16 : ((s == 3) ? 9 : 4);
+    const int64_t zh_zw = (s == 4) ? (9 * 33) : (11 * 35);
+    const double sr_cta_flops = 256.0 * (2.0 * static_cast<double>(s2 * taps_box) + 16.0);
+    const double sr_cta_smem =
+        256.0 * static_cast<double>(z_loads + s2 * taps_box) * 4.0 +
+        static_cast<double>(zh_zw) * 4.0 +
+        ((s == 3) ? (2.0 * 256.0 * 3.0 * 4.0) : 0.0);
+    const double sr_bars = (s == 3) ? 4.0 : 1.0;
+
+    NearestFp32Plan best{NearestFp32Path::PolyForm1Hot, planes, false, 0,
+                         std::numeric_limits<double>::infinity()};
+    for (int64_t ch : chunks) {
+        double tot = 0.0;
+        for (int64_t off = 0; off < planes; off += ch) {
+            const int64_t cj_i = std::min(ch, planes - off);
+            const double cj = static_cast<double>(cj_i);
+            const double miss = 1.0 - l2_hit_fraction(cj * w_inter, cj * w_io, false, rates);
+            const double g_l2 = std::min(v_g_tot, cj * v_spec);
+            const double g_dr = (off == 0) ? (1.0 - h_g) * g_l2 : 0.0;
+
+            const double t1_c = wave_compute_us(
+                ceil_div_i64(cj_i * H, row_f), occ_r2c.r, occ_r2c.warps,
+                row_cta_flops, row_cta_smem, 2.0, rates);
+            tot += mem_stage_us(cj * (v_y + miss * v_spec), cj * (v_y + v_spec), t1_c, rates);
+
+            const double t2_c = wave_compute_us(
+                cj_i * col_groups, occ_col.r, occ_col.warps,
+                col_cta_flops, col_cta_smem, col_bars, rates);
+            tot += mem_stage_us(cj * miss * 2.0 * v_spec + g_dr, cj * 2.0 * v_spec + g_l2, t2_c, rates);
+
+            const double t3_c = wave_compute_us(
+                ceil_div_i64(cj_i * H, row_f), occ_c2r.r, occ_c2r.warps,
+                row_cta_flops, row_cta_smem, 2.0, rates);
+            tot += mem_stage_us(cj * miss * (v_spec + v_z), cj * (v_spec + v_z), t3_c, rates);
+
+            const double t4_c = wave_compute_us(
+                cj_i * sr_tiles_pp, occ_sr.r, occ_sr.warps,
+                sr_cta_flops, sr_cta_smem, sr_bars, rates);
+            tot += mem_stage_us(cj * (v_out + miss * (v_z + v_y)), cj * (v_out + v_z + v_y), t4_c, rates);
+        }
+        if (tot < best.pred_us) {
+            best.chunk = ch;
+            best.pred_us = tot;
+        }
+    }
+    return best;
+}
+
+NearestFp32Plan eval_poly_form2b_cold(const NearestFp32Problem &prob,
+                                      const polyphase_detail::PolyStageAttrs &pa,
+                                      const runtime::HardwareProfile &hw,
+                                      const HwRates &rates) {
+    const int64_t H = prob.H, W = prob.W, s = prob.scale;
+    const int64_t WH = W / 2 + 1;
+    const int64_t planes = prob.B * prob.C;
+    const int64_t s2 = s * s;
+
+    const auto occ_r2c = resolve_stage_occ(hw, pa.row_r2c, 4, 4);
+    const auto occ_col = resolve_stage_occ(hw, pa.col_f2b, 3, 4);
+    const auto occ_c2r = resolve_stage_occ(hw, pa.row_c2r_f2b, 4, 4);
+    if (occ_r2c.r <= 0 || occ_col.r <= 0 || occ_c2r.r <= 0)
+        return NearestFp32Plan{NearestFp32Path::PolyForm2bCold, planes, false, 0,
+                               std::numeric_limits<double>::infinity()};
+
+    const int64_t row_f = std::max<int64_t>(1, occ_r2c.rows_or_cols > 0 ? occ_r2c.rows_or_cols : 8);
+    const int64_t col_f = std::max<int64_t>(1, occ_col.rows_or_cols > 0 ? occ_col.rows_or_cols : 8);
+    const int64_t col_groups = ceil_div_i64(WH, col_f);
+    const bool factorized = is_factorized_height(H);
+
+    const double v_y = static_cast<double>(H * W * 4);
+    const double v_in = static_cast<double>(H * WH * 8);
+    const double v_ph = static_cast<double>(H * s2 * WH * 8);
+    const double v_out = static_cast<double>((H * s) * (W * s) * 4);
+    const double w_inter = v_in + v_ph;
+    const double w_io = v_y + v_out;
+
+    const int64_t plane_bytes_i64 = H * WH * 8 * (1 + s2);
+    const int64_t io_bytes_i64 = (H * W + (H * s) * (W * s)) * 4;
+    const auto chunks = candidate_chunks(
+        planes, plane_bytes_i64, plane_bytes_i64, io_bytes_i64,
+        col_groups, hw.sm_count, occ_col.r, hw, /*allow_persist=*/false);
+
+    const double r2c_cta_flops = static_cast<double>(row_f) * c2c_fft_flops(W);
+    const double r2c_cta_smem = static_cast<double>(row_f) * static_cast<double>(W) * 16.0;
+    const double col_fft_flops = static_cast<double>(1 + s2) * c2c_fft_flops(H) * (factorized ? 1.35 : 1.0);
+    const double dft_flops =
+        static_cast<double>(H) * (static_cast<double>(s2) * 20.0 + 90.0) +
+        static_cast<double>(s2 * prob.kh * prob.kw) * 16.0;
+    const double col_cta_flops = static_cast<double>(col_f) * (col_fft_flops + dft_flops);
+    const double col_cta_smem =
+        static_cast<double>(1 + s2) * static_cast<double>(H) * static_cast<double>(col_f) *
+            (factorized ? 32.0 : 26.0) +
+        static_cast<double>(H) * static_cast<double>(col_f) * 24.0;
+    const double col_bars = 3.0 + 3.0 * static_cast<double>(s2) +
+                            (factorized ? 4.0 * static_cast<double>(1 + s2) : 0.0);
+    const double c2r_cta_flops = static_cast<double>(s) * (c2c_fft_flops(W) + static_cast<double>(W));
+    const double c2r_cta_smem = static_cast<double>(s) * static_cast<double>(W) * 20.0;
+
+    NearestFp32Plan best{NearestFp32Path::PolyForm2bCold, planes, false, 0,
+                         std::numeric_limits<double>::infinity()};
+    for (int64_t ch : chunks) {
+        double tot = 0.0;
+        for (int64_t off = 0; off < planes; off += ch) {
+            const int64_t cj_i = std::min(ch, planes - off);
+            const double cj = static_cast<double>(cj_i);
+            const double miss = 1.0 - l2_hit_fraction(cj * w_inter, cj * w_io, false, rates);
+
+            const double t1_c = wave_compute_us(
+                ceil_div_i64(cj_i * H, row_f), occ_r2c.r, occ_r2c.warps,
+                r2c_cta_flops, r2c_cta_smem, 2.0, rates);
+            tot += mem_stage_us(cj * (v_y + miss * v_in), cj * (v_y + v_in), t1_c, rates);
+
+            const double t2_c = wave_compute_us(
+                cj_i * col_groups, occ_col.r, occ_col.warps,
+                col_cta_flops, col_cta_smem, col_bars, rates);
+            tot += mem_stage_us(cj * miss * (v_in + v_ph), cj * (v_in + v_ph), t2_c, rates);
+
+            const double t3_c = wave_compute_us(
+                cj_i * H * s, occ_c2r.r, occ_c2r.warps,
+                c2r_cta_flops, c2r_cta_smem, 3.0, rates);
+            tot += mem_stage_us(cj * (v_out + miss * (v_ph + v_y)), cj * (v_out + v_ph + v_y), t3_c, rates);
+        }
+        if (tot < best.pred_us) {
+            best.chunk = ch;
+            best.pred_us = tot;
+        }
+    }
+    return best;
+}
+
+NearestFp32Plan solve_nearest_fp32(const NearestFp32Problem &prob,
+                                   const runtime::HardwareProfile &hw,
+                                   const HwRates &rates) {
+    const auto pa = polyphase_detail::query_stage_attrs(
+        static_cast<int>(prob.H), static_cast<int>(prob.W), static_cast<int>(prob.scale));
+    NearestFp32Plan best = eval_poly_form2b_cold(prob, pa, hw, rates);
+
+    if (prob.form1_eligible) {
+        const NearestFp32Plan f1 = eval_poly_form1_hot(prob, pa, hw, rates);
+        if (f1.pred_us < best.pred_us)
+            best = f1;
+    }
+
+    if (prob.alias_eligible) {
+        const int64_t Hs = prob.H * prob.scale, Ws = prob.W * prob.scale;
+        const int64_t groups = ff::alias_groups(Hs, Ws, prob.scale, /*nearest=*/true);
+        const int64_t smem = ff::alias_smem(Hs, Ws, prob.scale, /*nearest=*/true);
+        if (groups > 0 && smem > 0 && (hw.max_smem <= 0 || smem <= hw.max_smem)) {
+            const auto c2r_a = prob.hr_row_dx
+                ? row_tma::stage_attrs(prob.dev, Hs, Ws, MixedDtype::Float32, false, true)
+                : KernelStageAttrs{};
+            const auto col_a = ff::alias_column_stage_attrs(
+                prob.dev, Hs, prob.W, prob.scale, /*nearest=*/true, prob.kh, /*use_pdl=*/false);
+            ThreePassSpec spec = build_alias_three_pass_spec(
+                /*scaled=*/false, /*nearest=*/true, prob.hr_row_dx,
+                prob.H, prob.W, prob.scale, prob.B * prob.C, prob.C, prob.kh, /*io_bytes=*/4,
+                ff::pitch(Ws), groups,
+                resolve_stage_occ(hw, KernelStageAttrs{}, 2, 8),
+                resolve_stage_occ(hw, col_a, 2, 8),
+                resolve_stage_occ(hw, c2r_a, 2, 8));
+            // Strict FP32 LR input needs no FP16->FP32 cast before cuFFT; nearest
+            // column solve has no explicit-prior alias-coupling SMEM read and runs
+            // straight-line tap FMAs at ~2x FFT-shuffle issue efficiency.
+            spec.v_lr_f32 = 0.0;
+            spec.plane_bytes_i64 -= prob.H * prob.W * 4;
+            const double f_cols = static_cast<double>(
+                spec.occ_col.rows_or_cols > 0 ? spec.occ_col.rows_or_cols
+                                              : static_cast<int>(prob.scale * 4));
+            spec.col_cta_smem = std::max(0.0, spec.col_cta_smem - 2.0 * static_cast<double>(prob.H) * f_cols * 12.0);
+            const double solve_per_bin = 4.0 * static_cast<double>(prob.kh) + 42.0;
+            spec.col_cta_flops = std::max(0.0, spec.col_cta_flops - 0.5 * f_cols * static_cast<double>(Hs) * solve_per_bin);
+            const ThreePassBest ab = optimize_three_pass(spec, hw, rates);
+            if (ab.pred_us < best.pred_us) {
+                best = NearestFp32Plan{
+                    NearestFp32Path::AliasNearest, ab.chunk, ab.use_persist, ab.window_bytes, ab.pred_us};
+            }
+        }
+    }
+    return best;
+}
+
+// -----------------------------------------------------------------------------
 // Unified O(1) host-side decision cache
 // -----------------------------------------------------------------------------
 uint32_t current_env_signature() {
@@ -1006,6 +1246,15 @@ const char *alias_path_name(AliasPath path) {
     }
 }
 
+const char *nearest_fp32_path_name(NearestFp32Path path) {
+    switch (path) {
+    case NearestFp32Path::AliasNearest:   return "alias_nearest";
+    case NearestFp32Path::PolyForm1Hot:   return "poly_form1_hot";
+    case NearestFp32Path::PolyForm2bCold: return "poly_form2b_cold";
+    default:                              return "unknown";
+    }
+}
+
 int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
                                  const KernelStageAttrs &attrs) {
     const int threads = attrs.threads;
@@ -1079,10 +1328,27 @@ AliasPlan plan_alias_mixed(const AliasProblem &prob) {
     });
 }
 
+NearestFp32Plan plan_nearest_fp32(const NearestFp32Problem &prob) {
+    const uint32_t flags =
+        (prob.alias_eligible ? 1u << 0 : 0u) |
+        (prob.form1_eligible ? 1u << 1 : 0u) |
+        (prob.hr_row_dx ? 1u << 2 : 0u) |
+        (static_cast<uint32_t>(prob.kw) << 4);
+    const PlanCacheKey key{
+        prob.dev, prob.B * prob.C, prob.C, prob.H, prob.W, prob.scale,
+        prob.kh, static_cast<int>(MixedDtype::Float32), flags, current_env_signature()};
+    return cached_plan<NearestFp32Plan>(key, prob.capturing, [&]() {
+        const runtime::HardwareProfile hw = runtime::query_hardware(prob.dev);
+        const HwRates rates = resolve_hw_rates(hw);
+        return solve_nearest_fp32(prob, hw, rates);
+    });
+}
+
 void clear_plan_cache() {
     std::lock_guard<std::mutex> lock(g_plan_cache_mutex);
     plan_cache<S1Plan>().clear();
     plan_cache<AliasPlan>().clear();
+    plan_cache<NearestFp32Plan>().clear();
 }
 
 #endif // CONVERSE2D_WITH_CUDA

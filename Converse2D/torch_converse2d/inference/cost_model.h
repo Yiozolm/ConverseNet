@@ -87,18 +87,52 @@ struct AliasPlan {
     double pred_us = 0.0;
 };
 
+enum class NearestFp32Path : int {
+    AliasNearest = 0,   // Existing HR fixed_filter_alias_nearest (TMA + L2 persist)
+    PolyForm1Hot = 1,   // Low-res polyphase Form 1 Hot (cached G + spatial recon)
+    PolyForm2bCold = 2, // Low-res polyphase Form 2b Cold (0-cache, 49-bit df64 refinement)
+};
+
+const char *nearest_fp32_path_name(NearestFp32Path path);
+
+struct NearestFp32Problem {
+    int dev = 0;
+    int64_t B = 1;
+    int64_t C = 1;
+    int64_t H = 0;
+    int64_t W = 0;
+    int64_t scale = 2;
+    int kh = 3;
+    int kw = 3;
+    bool alias_eligible = false;
+    bool form1_eligible = false;
+    bool hr_row_dx = false;
+    bool capturing = false;
+};
+
+struct NearestFp32Plan {
+    NearestFp32Path path = NearestFp32Path::PolyForm2bCold;
+    int64_t chunk = 1;
+    bool use_persist = false;
+    size_t window_bytes = 0;
+    double pred_us = 0.0;
+};
+
 // Exact resource-limited CTA residency per SM (no device state mutation, Graph-safe).
 int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
                                  const KernelStageAttrs &attrs);
 
 // Hardware-aware semi-analytical planners for mixed-precision inference
-// (s=1 unpadded/padded and s in {2, 3} explicit/nearest).
+// (s=1 unpadded/padded and s in {2, 3} explicit/nearest) and strict-FP32
+// nearest-prior inference (comparing HR fixed_filter_alias_nearest against
+// low-resolution Polyphase Form 1 Hot and Form 2b Cold on identical hardware rates).
 // Select (path, chunk, use_persist) solely from queried CUDA device attributes
 // and compiled kernel resources (zero GPU-name branches, zero shape overrides).
 S1Plan plan_s1_mixed(const S1Problem &prob);
 AliasPlan plan_alias_mixed(const AliasProblem &prob);
+NearestFp32Plan plan_nearest_fp32(const NearestFp32Problem &prob);
 
-// Clear the host-side O(1) decision caches (s=1 and s=2/3).
+// Clear the host-side O(1) decision caches (s=1, s=2/3 mixed, and strict-FP32 nearest).
 void clear_plan_cache();
 
 #endif
