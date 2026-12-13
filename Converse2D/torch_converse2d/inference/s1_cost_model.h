@@ -64,7 +64,43 @@ int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
 // and compiled kernel resources (zero GPU-name branches, zero shape overrides).
 S1Plan plan_s1_mixed(const S1Problem &prob);
 
-// Clear the host-side O(1) decision cache.
+enum class AliasPath : int {
+    Fallback = 0, // Return to spectral_fallback (nearest) or Folded (explicit)
+    ColFloat = 1, // Three-pass alias-coupled FP32 spectrum
+    ColHalf = 2,  // Three-pass alias-coupled scaled __half2 spectrum
+};
+
+const char *alias_path_name(AliasPath path);
+
+struct AliasProblem {
+    int dev = 0;
+    int64_t B = 1;
+    int64_t C = 1;
+    int64_t H = 0; // Low-resolution height (Hs = H * scale)
+    int64_t W = 0; // Low-resolution width  (Ws = W * scale)
+    int64_t scale = 2;
+    int kh = 3;
+    MixedDtype dtype = MixedDtype::Float16;
+    bool nearest = false;
+    bool hr_row_dx = false;
+    bool capturing = false;
+    ScaledSpectrumMode scaled_mode = ScaledSpectrumMode::Auto;
+    bool safe_lambda = false;
+};
+
+struct AliasPlan {
+    AliasPath path = AliasPath::Fallback;
+    int64_t chunk = 1;
+    bool use_persist = false;
+    size_t window_bytes = 0;
+    double pred_us = 0.0;
+};
+
+// Unified first-principles analytical planner for mixed-precision s in {2, 3}
+// alias-coupled inference (explicit prior x0 and implicit nearest prior).
+AliasPlan plan_alias_mixed(const AliasProblem &prob);
+
+// Clear the host-side O(1) decision caches (s=1 and s=2/3).
 void clear_s1_plan_cache();
 
 #endif

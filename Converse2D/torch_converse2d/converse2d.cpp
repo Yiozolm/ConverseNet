@@ -119,6 +119,32 @@ static std::tuple<std::string, int64_t, bool, double> plan_s1_mixed_op(
     const auto plan = converse2d::inference::plan_s1_mixed(prob);
     return {converse2d::inference::s1_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
 }
+
+static std::tuple<std::string, int64_t, bool, double> plan_alias_mixed_op(
+    int64_t device_index, int64_t B, int64_t C, int64_t H, int64_t W,
+    int64_t scale, bool nearest, int64_t kh, at::ScalarType dtype,
+    bool capturing, bool safe_lambda) {
+    const int dev = static_cast<int>(device_index);
+    const auto mdt = dtype == at::kBFloat16 ? converse2d::MixedDtype::BFloat16
+                                            : converse2d::MixedDtype::Float16;
+    const int64_t Hs = H * scale, Ws = W * scale;
+    converse2d::inference::AliasProblem prob{};
+    prob.dev = dev;
+    prob.B = B;
+    prob.C = C;
+    prob.H = H;
+    prob.W = W;
+    prob.scale = scale;
+    prob.kh = static_cast<int>(kh);
+    prob.dtype = mdt;
+    prob.nearest = nearest;
+    prob.hr_row_dx = converse2d::row_tma::supported(dev, Hs, Ws, mdt);
+    prob.capturing = capturing;
+    prob.scaled_mode = converse2d::inference::scaled_spectrum_mode();
+    prob.safe_lambda = safe_lambda;
+    const auto plan = converse2d::inference::plan_alias_mixed(prob);
+    return {converse2d::inference::alias_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
+}
 #endif
 TORCH_LIBRARY(converse2d, m) {
     m.def("forward(Tensor x, Tensor x0, Tensor weight, Tensor bias, int scale, "
@@ -194,6 +220,8 @@ TORCH_LIBRARY(converse2d, m) {
     m.def("_fixed_filter_kind(int height, int width) -> int");
     m.def("_device_fp32_ridge_point(int device) -> float");
     m.def("_plan_s1_mixed(int device, int B, int C, int H0, int W0, int pad, int kh, "
+          "ScalarType dtype, bool capturing=False, bool safe_lambda=True) -> (str, int, bool, float)");
+    m.def("_plan_alias_mixed(int device, int B, int C, int H, int W, int scale, bool nearest, int kh, "
           "ScalarType dtype, bool capturing=False, bool safe_lambda=True) -> (str, int, bool, float)");
 #endif
     m.def("_set_inference_path(str path) -> str");
@@ -284,6 +312,7 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("_fixed_filter_kind", TORCH_FN(converse2d::inference::fixed_filter_kind));
     m.impl("_device_fp32_ridge_point", TORCH_FN(device_fp32_ridge_point));
     m.impl("_plan_s1_mixed", TORCH_FN(plan_s1_mixed_op));
+    m.impl("_plan_alias_mixed", TORCH_FN(plan_alias_mixed_op));
 #endif
     m.impl("_set_inference_path", TORCH_FN(converse2d::runtime::set_path));
     m.impl("_set_training_path", TORCH_FN(converse2d::runtime::set_training_path));

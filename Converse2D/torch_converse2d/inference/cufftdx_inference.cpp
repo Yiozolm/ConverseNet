@@ -40,33 +40,6 @@ bool cacheable(const Tensor &weight, const Tensor &bias) {
 
 bool taps_kernel_height(int64_t kh) { return kh == 3 || kh == 5 || kh == 7; }
 
-// Alias-coupled (s in {2, 3}) scaled column-half hardware eligibility.
-// (s=1 mixed-precision inference is routed by the unified analytical cost model
-// in s1_cost_model.cpp.)
-struct AliasColumnHalfCtx {
-    int64_t H, W, scale;
-    bool is_nearest, force;
-};
-
-bool alias_column_half_hw_eligible(const HardwareProfile &hw, const AliasColumnHalfCtx &ctx) {
-    const int64_t req_smem = ff::alias_column_half_smem(ctx.H, ctx.W, ctx.scale, ctx.is_nearest);
-    if (req_smem <= 0 || (hw.max_smem > 0 && req_smem > hw.max_smem))
-        return false;
-    if (ctx.force)
-        return true;
-
-    const bool has_tma = hw.cc >= 90;
-    const bool big_l2_per_sm = hw.l2_per_sm >= kHighL2PerSmThreshold;
-    const bool is_high_sm_hbm = !big_l2_per_sm && hw.sm_count >= 80;
-    if (!has_tma && big_l2_per_sm)
-        return false;
-    if (has_tma)
-        return true;
-    if (is_high_sm_hbm)
-        return ctx.is_nearest;
-    return true;
-}
-
 float cached_min_lambda(const Tensor &bias, double eps) {
     return fixed_parameter(bias) ? prewarm_min_lambda(bias, eps) : 0.f;
 }
@@ -293,17 +266,11 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const bool hr_row_dx =
         row_tma::supported(dev, Hs, Ws, io_dt) &&
         (nearest || row_tma::supported(dev, Hs, Ws, io_dt, x0.const_data_ptr()));
-    const auto scaled_mode = scaled_spectrum_mode();
-    const bool force = scaled_mode == ScaledSpectrumMode::Force;
-    const int64_t fp32_plane_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
-    const int64_t budget = hw.l2_bytes > 0 ? int64_t(0.55 * hw.l2_bytes) : (4ll << 20);
-    const bool can_column_half = io_dt != MixedDtype::Float32 &&
-        scaled_mode != ScaledSpectrumMode::Off && fixed_parameter(bias) && hr_row_dx &&
-        (force || planes * fp32_plane_bytes > budget) &&
-        alias_column_half_hw_eligible(hw, {Hs, Ws, scale, nearest, force});
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+                           c10::cuda::CaptureStatus::None;
 
     auto ctaps = use_cache
-        ? cached_tap_tables(weight, bias, eps, Hs, Ws, C, can_column_half, nearest ? scale : 1)
+        ? cached_tap_tables(weight, bias, eps, Hs, Ws, C, false, nearest ? scale : 1)
         : ephemeral_tap_tables(weight, bias, eps, Hs, Ws, C, nearest ? scale : 1);
     if (!ctaps.defined())
         return Tensor();
@@ -329,37 +296,75 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
         return io_dt == MixedDtype::Float32 ? out32 : out32.to(x.scalar_type());
     };
 
-    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
-                           c10::cuda::CaptureStatus::None;
-    const bool column_half = can_column_half &&
-        (use_cache ? ctaps.min_lambda : cached_min_lambda(bias, eps)) >= 1e-5f;
     const int64_t alias_need = ff::alias_smem(Hs, Ws, scale, nearest);
     const bool has_col_float = alias_need > 0 && (hw.max_smem <= 0 || alias_need <= hw.max_smem);
-    if (!column_half && !has_col_float)
-        return nearest ? spectral_fallback() : Tensor();
-
-    L2TilePlan l2plan{planes, false, 0};
-    if (io_dt != MixedDtype::Float32 || hw.l2_per_sm >= kHighL2PerSmThreshold) {
-        const int64_t spectrum_bytes = column_half ? Hs * pitch * 4 : fp32_plane_bytes;
-        const int64_t scale_bytes = column_half ? ((nearest ? 0 : Hs) + Ws / 2 + 1) * 4 : 0;
-        const int64_t lr_plane_bytes = H * (W / 2 + 1) * static_cast<int64_t>(sizeof(float2));
-        const int64_t io_extra_bytes = io_dt != MixedDtype::Float32
-            ? ((hr_row_dx ? 0 : Hs * Ws) + H * W) * static_cast<int64_t>(sizeof(float))
-            : 0;
-        l2plan = plan_l2_tiling(dev, planes, spectrum_bytes + scale_bytes + lr_plane_bytes + io_extra_bytes,
-                                spectrum_bytes, ff::alias_groups(Hs, Ws, scale, nearest));
-    }
-    if (capturing) {
-        l2plan.use_persist = false;
-        l2plan.window_bytes = 0;
-    }
-    l2plan.chunk = std::min<int64_t>(l2plan.chunk, ff::kMaxGridY);
-
     ff::TapTables taps{ctaps.tab.const_data_ptr(), ctaps.twid.const_data_ptr(),
                        ctaps.lambda.const_data_ptr<float>(), ctaps.kh,
                        nearest ? ctaps.uz.const_data_ptr() : nullptr};
+
+    // Strict-FP32 s in {2, 3} path: preserve existing FP32 dispatch contract verbatim.
+    if (io_dt == MixedDtype::Float32) {
+        if (!has_col_float)
+            return nearest ? spectral_fallback() : Tensor();
+        L2TilePlan l2plan{planes, false, 0};
+        if (hw.l2_per_sm >= kHighL2PerSmThreshold) {
+            const int64_t fp32_plane_bytes = Hs * pitch * static_cast<int64_t>(sizeof(float2));
+            const int64_t lr_plane_bytes = H * (W / 2 + 1) * static_cast<int64_t>(sizeof(float2));
+            l2plan = plan_l2_tiling(dev, planes, fp32_plane_bytes + lr_plane_bytes,
+                                    fp32_plane_bytes, ff::alias_groups(Hs, Ws, scale, nearest));
+        }
+        if (capturing) {
+            l2plan.use_persist = false;
+            l2plan.window_bytes = 0;
+        }
+        l2plan.chunk = std::min<int64_t>(l2plan.chunk, ff::kMaxGridY);
+        auto out = at::empty({B, C, Hs, Ws}, x.options());
+        const bool ok = run_fixed_alias_row_column(
+            x, x0, out, l2plan.chunk, l2plan,
+            [&](void *z, const void *fy, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
+                C10_CUDA_CHECK(ff::launch_alias_column(
+                    z, fy, count, C, H, W, scale, batch_kernels, first, s, taps, dev, use_pdl));
+            });
+        if (!ok)
+            return nearest ? spectral_fallback() : Tensor();
+        return out;
+    }
+
+    // Mixed-precision (FP16/BF16) s in {2, 3}: unified analytical cost model
+    // selects (path, chunk, use_persist) across all legal candidates.
+    const bool has_scaled_shape =
+        hr_row_dx && ff::alias_column_half_smem(Hs, Ws, scale, nearest) > 0;
+    const auto scaled_mode = (has_scaled_shape && fixed_parameter(bias))
+        ? scaled_spectrum_mode() : ScaledSpectrumMode::Off;
+    const bool safe_lambda = scaled_mode != ScaledSpectrumMode::Off &&
+                             cached_min_lambda(bias, eps) >= 1e-5f;
+
+    AliasProblem prob{};
+    prob.dev = dev;
+    prob.B = B;
+    prob.C = C;
+    prob.H = H;
+    prob.W = W;
+    prob.scale = scale;
+    prob.kh = static_cast<int>(kh);
+    prob.dtype = io_dt;
+    prob.nearest = nearest;
+    prob.hr_row_dx = hr_row_dx;
+    prob.capturing = capturing;
+    prob.scaled_mode = scaled_mode;
+    prob.safe_lambda = safe_lambda;
+
+    const AliasPlan plan = plan_alias_mixed(prob);
+    if (plan.path == AliasPath::Fallback)
+        return nearest ? spectral_fallback() : Tensor();
+
+    L2TilePlan l2plan{
+        std::clamp<int64_t>(plan.chunk, 1, std::min(planes, ff::kMaxGridY)),
+        capturing ? false : plan.use_persist,
+        capturing ? size_t{0} : plan.window_bytes,
+    };
     auto out = at::empty({B, C, Hs, Ws}, x.options());
-    if (column_half && run_fixed_alias_row_column_half(x, x0, out, l2plan.chunk, l2plan,
+    if (plan.path == AliasPath::ColHalf && run_fixed_alias_row_column_half(x, x0, out, l2plan.chunk, l2plan,
             [&](void *z, const float *scale_row, float *scale_col, const void *fy,
                 int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
                 C10_CUDA_CHECK(ff::launch_alias_column_half(
