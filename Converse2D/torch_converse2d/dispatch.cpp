@@ -202,7 +202,7 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
 #ifdef CONVERSE2D_WITH_CUDA
     const bool differentiable = at::GradMode::is_enabled() &&
         (x.requires_grad() || weight.requires_grad() || bias.requires_grad());
-    if (differentiable && x.is_cuda() && (scale == 2 || scale == 3)) {
+    if (differentiable && x.is_cuda() && (scale == 2 || scale == 3 || scale == 4)) {
         const auto tp = converse2d::runtime::training_path();
         if (tp != converse2d::runtime::TrainingPath::Full) {
             return converse2d::half_training::nearest_spatial(

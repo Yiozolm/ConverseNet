@@ -1,4 +1,5 @@
 #include "half_training.h"
+#include "polyphase_train.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../../core/common.h"
@@ -1166,6 +1167,10 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t KB = weight.size(0), lr_plane = H * (W / 2 + 1);
     c10::cuda::CUDAGuard guard(x.device());
+    if (auto poly_out = polyphase_nearest_train(x, weight, bias, scale, eps, dx_train);
+        poly_out.defined()) {
+        return poly_out;
+    }
     if ((scale == 2 || scale == 3) && lr_plane <= INT32_MAX - 256 &&
         H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
         KB * C <= 65535 && B <= INT32_MAX) {

@@ -1,0 +1,94 @@
+#pragma once
+// Native CUDA & cuFFTDx Low-Resolution Polyphase Training for Explicit Nearest Prior.
+// Zero high-resolution FFTs in both forward and backward; saves only LR activations;
+// supports arbitrary (H, W) via own cuFFT and fused cuFFTDx for compiled LR grids.
+#include <ATen/ATen.h>
+#include <cstdint>
+
+#if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+#include <cuda_runtime.h>
+#endif
+
+namespace converse2d::half_training {
+
+#if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+
+// Autograd entry point called from half_training::nearest_spatial.
+// Returns undefined Tensor if ineligible (caller falls back to existing path).
+at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
+                                   at::Tensor bias, int64_t scale,
+                                   double eps, bool dx_train);
+
+// Query whether CONVERSE2D_POLYPHASE_TRAIN permits polyphase training for this shape.
+// Respects CONVERSE2D_POLYPHASE_TRAIN={auto,1,force,0,off} and CONVERSE2D_ALIAS_COLUMN_TRAIN.
+bool should_use_polyphase_train(int64_t H, int64_t W, int64_t scale,
+                                int64_t kh, int64_t kw, bool dx_train);
+
+namespace poly_train_detail {
+
+bool dx_train_supported(int H, int W);
+
+cudaError_t launch_build_num_den(
+    const float *weight, const float *bias, double eps,
+    float2 *num_out, float *dhat_out, float *max_err_est_out,
+    int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    bool col_major, cudaStream_t stream);
+
+cudaError_t launch_fwd_spectral_solve(
+    const float2 *Y_spec, const float2 *num, const float *dhat,
+    const float *bias, double eps, float2 *Z_spec_out,
+    int B, int C, int H, int W, int kb, int kc, cudaStream_t stream);
+
+cudaError_t launch_spatial_reconstruct(
+    const float *y, const float *z, const float *weight, float *out,
+    int chunk_planes, int plane_offset, int C, int H, int W,
+    int kb, int kc, int kh, int kw, int scale, cudaStream_t stream);
+
+cudaError_t launch_spatial_backward_fused(
+    const float *g, const float *z, const float *weight,
+    float *dy_skip, float *dz, double *t1_buf,
+    int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    bool need_y, bool need_k, cudaStream_t stream);
+
+cudaError_t launch_spectral_backward_fused(
+    const float2 *dZ, const float2 *Y, const float2 *num, const float *dhat,
+    const float *bias, double eps,
+    float2 *dY_out, double *dlam_buf, double2 *np_buf, double2 *qdp_buf,
+    int B, int C, int H, int W, int kb, int kc, int scale,
+    bool need_y, bool need_k, bool need_b, cudaStream_t stream);
+
+cudaError_t launch_finalize_grads(
+    const float *weight, const float *bias,
+    const double *t1_buf, const double *dlam_buf,
+    const double2 *np_buf, const double2 *qdp_buf,
+    float *dk_out, float *db_out,
+    int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    bool need_k, bool need_b, cudaStream_t stream);
+
+cudaError_t launch_row_r2c(
+    const float *in, float2 *spec, int planes, int H, int W, cudaStream_t stream);
+
+cudaError_t launch_row_c2r(
+    const float2 *spec, float *out, int planes, int H, int W, cudaStream_t stream);
+
+cudaError_t launch_row_c2r_add(
+    const float2 *spec, const float *skip, float *out, int planes, int H, int W,
+    cudaStream_t stream);
+
+cudaError_t launch_col_train_fwd(
+    float2 *spec, float2 *Y_spec_out, const float2 *num, const float *dhat,
+    const float *bias, double eps,
+    int chunk_planes, int plane_offset, int C, int H, int W, int kb, int kc,
+    cudaStream_t stream);
+
+cudaError_t launch_col_train_bwd(
+    float2 *spec, const float2 *Y_spec, const float2 *num, const float *dhat,
+    const float *bias, double eps,
+    double *dlam_buf, double2 *np_buf, double2 *qdp_buf,
+    int chunk_planes, int plane_offset, int C, int H, int W, int kb, int kc, int scale,
+    bool need_y, bool need_k, bool need_b, cudaStream_t stream);
+
+} // namespace poly_train_detail
+#endif
+
+} // namespace converse2d::half_training
