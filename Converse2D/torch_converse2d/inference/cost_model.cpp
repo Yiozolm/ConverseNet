@@ -934,7 +934,8 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
     const double v_g_tot = static_cast<double>(prob.C * H * WH * 8);
     const double w_inter = v_spec + v_z;
     const double w_io = v_y + v_out;
-    const double h_g = std::min(1.0, (kL2EffFrac * rates.l2_bytes) / std::max(1.0, v_g_tot));
+    // Inter-call L2 survival of cached G accounts for full-call I/O eviction.
+    const double h_g = l2_hit_fraction(v_g_tot, static_cast<double>(planes) * w_io, false, rates);
 
     const int64_t plane_bytes_i64 = H * WH * 8 + H * W * 4;
     const int64_t io_bytes_i64 = (H * W + (H * s) * (W * s)) * 4;
@@ -942,22 +943,22 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
         planes, plane_bytes_i64, plane_bytes_i64, io_bytes_i64,
         col_groups, hw.sm_count, occ_col.r, hw, /*allow_persist=*/false);
 
-    // MakeRowFFT uses real_mode::normal (full W-pt complex FFT work & SMEM),
-    // and col_form1_hot performs 4 tile-transpose SMEM passes + 2 column FFTs.
-    const double row_cta_flops = static_cast<double>(row_f) * c2c_fft_flops(W);
-    const double row_cta_smem = static_cast<double>(row_f) * static_cast<double>(W) * 16.0;
+    // Power-of-2 row widths use real_mode::folded (W/2 C2C FFT); non-pow2 use real_mode::normal.
+    const bool row_folded = (W > 0) && ((W & (W - 1)) == 0);
+    const double row_cta_flops = static_cast<double>(row_f) * (row_folded ? r2c_fft_flops(W) : c2c_fft_flops(W));
+    const double row_cta_smem = static_cast<double>(row_f) * static_cast<double>(W) * (row_folded ? 8.0 : 16.0);
     const double col_cta_flops = static_cast<double>(col_f) * (
         2.0 * c2c_fft_flops(H) * (factorized ? 1.35 : 1.0) + static_cast<double>(H) * 8.0);
     const double col_cta_smem = static_cast<double>(H) * static_cast<double>(col_f) *
                                 (factorized ? 64.0 : 52.0);
     const double col_bars = 5.0 + (factorized ? 8.0 : 0.0);
     const int64_t sr_tiles_pp = ceil_div_i64(W, 32) * ceil_div_i64(H, 8);
-    const int64_t taps_box = (s == 2) ? 16 : ((s == 3) ? 9 : 4);
+    const int64_t total_taps = (s == 2) ? 49 : ((s == 3) ? 81 : 64);
     const int64_t z_loads = (s == 2) ? 16 : ((s == 3) ? 9 : 4);
     const int64_t zh_zw = (s == 4) ? (9 * 33) : (11 * 35);
-    const double sr_cta_flops = 256.0 * (2.0 * static_cast<double>(s2 * taps_box) + 16.0);
+    const double sr_cta_flops = 256.0 * (2.0 * static_cast<double>(total_taps) + 16.0);
     const double sr_cta_smem =
-        256.0 * static_cast<double>(z_loads + s2 * taps_box) * 4.0 +
+        256.0 * static_cast<double>(z_loads + total_taps) * 4.0 +
         static_cast<double>(zh_zw) * 4.0 +
         ((s == 3) ? (2.0 * 256.0 * 3.0 * 4.0) : 0.0);
     const double sr_bars = (s == 3) ? 4.0 : 1.0;
@@ -966,12 +967,18 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
                          std::numeric_limits<double>::infinity()};
     for (int64_t ch : chunks) {
         double tot = 0.0;
+        const double halo_z = static_cast<double>(zh_zw) / 256.0;
         for (int64_t off = 0; off < planes; off += ch) {
             const int64_t cj_i = std::min(ch, planes - off);
             const double cj = static_cast<double>(cj_i);
-            const double miss = 1.0 - l2_hit_fraction(cj * w_inter, cj * w_io, false, rates);
             const double g_l2 = std::min(v_g_tot, cj * v_spec);
-            const double g_dr = (off == 0) ? (1.0 - h_g) * g_l2 : 0.0;
+            const double miss = 1.0 - l2_hit_fraction(cj * w_inter + g_l2, cj * w_io, false, rates);
+            const int64_t new_g = std::max<int64_t>(0, std::min(off + cj_i, prob.C) - off);
+            const int64_t reuse_g = cj_i - new_g;
+            const double g_dr = std::min(
+                g_l2,
+                static_cast<double>(new_g) * v_spec * (1.0 - h_g) +
+                static_cast<double>(reuse_g) * v_spec * miss);
 
             const double t1_c = wave_compute_us(
                 ceil_div_i64(cj_i * H, row_f), occ_r2c.r, occ_r2c.warps,
@@ -988,10 +995,16 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
                 row_cta_flops, row_cta_smem, 2.0, rates);
             tot += mem_stage_us(cj * miss * (v_spec + v_z), cj * (v_spec + v_z), t3_c, rates);
 
+            // Stage 4 is a barrier-separated 2D stencil (halo loads -> __syncthreads() ->
+            // SMEM/FMA stencil -> HR writes), so memory & compute partially serialize (smooth hypot roofline).
+            const double miss_y_sr =
+                1.0 - l2_hit_fraction(cj * (v_y + v_spec + v_z) + g_l2, cj * v_out, false, rates);
             const double t4_c = wave_compute_us(
                 cj_i * sr_tiles_pp, occ_sr.r, occ_sr.warps,
                 sr_cta_flops, sr_cta_smem, sr_bars, rates);
-            tot += mem_stage_us(cj * (v_out + miss * (v_z + v_y)), cj * (v_out + v_z + v_y), t4_c, rates);
+            const double d4_us = (cj * (v_out + miss * halo_z * v_z + miss_y_sr * v_y)) / rates.b_dram_bp_us;
+            const double l4_us = (cj * (v_out + halo_z * v_z + v_y)) / rates.b_l2_bp_us;
+            tot += kLaunchUs + std::hypot(std::max(d4_us, l4_us), t4_c);
         }
         if (tot < best.pred_us) {
             best.chunk = ch;
@@ -1035,8 +1048,9 @@ NearestFp32Plan eval_poly_form2b_cold(const NearestFp32Problem &prob,
         planes, plane_bytes_i64, plane_bytes_i64, io_bytes_i64,
         col_groups, hw.sm_count, occ_col.r, hw, /*allow_persist=*/false);
 
-    const double r2c_cta_flops = static_cast<double>(row_f) * c2c_fft_flops(W);
-    const double r2c_cta_smem = static_cast<double>(row_f) * static_cast<double>(W) * 16.0;
+    const bool row_folded = (W > 0) && ((W & (W - 1)) == 0);
+    const double r2c_cta_flops = static_cast<double>(row_f) * (row_folded ? r2c_fft_flops(W) : c2c_fft_flops(W));
+    const double r2c_cta_smem = static_cast<double>(row_f) * static_cast<double>(W) * (row_folded ? 8.0 : 16.0);
     const double col_fft_flops = static_cast<double>(1 + s2) * c2c_fft_flops(H) * (factorized ? 1.35 : 1.0);
     const double dft_flops =
         static_cast<double>(H) * (static_cast<double>(s2) * 20.0 + 90.0) +

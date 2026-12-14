@@ -6,8 +6,9 @@
 //   - Path A (FFT-free local): kh <= s && kw <= s (all offsets in {0, 1}^2;
 //     compensated TwoSum/TwoProduct FP32 + power-of-2 overflow rescaling).
 //   - Path B (Form 1 low-res IFFT + spatial recon): kh > s || kw > s, fixed
-//     kernel whose unified first-principles FP32 forward-error certificate
-//     (Parseval FFT noise + spatial sum + phase-DFT error) stays <= 1e-6.
+//     kernel whose analytical FP32 forward-error estimator (condition-aware
+//     precision selection: Parseval FFT noise + spatial sum + phase-DFT error)
+//     stays <= 1e-6.
 //   - Path C (Form 2b per-phase low-res IFFT, y + irfft(conj(H_ab)*Z)):
 //     kh > s || kw > s, evaluated with pure-FP32 49-bit df64 twiddles and
 //     first-principles per-bin df64 phase-DFT refinement (0 FP64 insns,

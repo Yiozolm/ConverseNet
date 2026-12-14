@@ -32,8 +32,9 @@ using converse2d::cache::fixed_parameter;
 using converse2d::cache::graph_cache_active;
 using converse2d::cache::retain_graph_resource;
 
-// Unified first-principles FP32 forward-error certificate (Higham Ch. 24 + Parseval):
-// Form 1 is admitted iff its worst-case single-tone L2 error bound
+// Analytical FP32 forward-error estimator (condition-aware precision selection,
+// Higham Ch. 24 RMS rounding model + Parseval):
+// Form 1 is admitted iff its estimated single-tone L2 error
 //   eps_hat = max_w [ kappa_rms(w) * eps_LR(H, W) + kappa_add(w) * u32 + delta_dft(w) ]
 // stays within the FP32 tolerance floor kForm1MaxErrBound (1e-6).
 // Otherwise we route to Form 2b (direct total transfer M_ab = 1 + conj(H_ab) * G
@@ -303,8 +304,8 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
     }
 
     // Unified hardware-aware semi-analytical selection via cost_model.cpp (ALL s in {2, 3, 4}):
-    // Competes HR fixed_filter_alias_nearest, LR PolyForm1Hot (gated by unified
-    // first-principles error certificate <= 1e-6), and LR PolyForm2bCold on identical HwRates.
+    // Competes HR fixed_filter_alias_nearest, LR PolyForm1Hot (gated by analytical
+    // condition-aware error estimator <= 1e-6), and LR PolyForm2bCold on identical HwRates.
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     const bool is_fixed = fixed_parameter(weight) && fixed_parameter(bias);

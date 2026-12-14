@@ -85,6 +85,34 @@ __device__ __forceinline__ float2 corrected_ratio(float2 num, float2 den) {
     return make_float2(hi, __fdiv_rn(rem, den.x));
 }
 
+// Pure-FP32 49-bit df64 sigmoid(bias - 9.0) via Cody-Waite range reduction
+// (ZERO FP64 instructions; relative accuracy ~2e-14 across normal & weak regimes).
+__device__ __forceinline__ float2 sigmoid_m9_df64(float b_val) {
+    if (isnan(b_val)) return make_float2(b_val, b_val);
+    const float2 ns = two_sum(9.0f, -b_val);
+    if (ns.x > 88.5f) return make_float2(0.0f, 0.0f);
+    if (ns.x < -88.5f) return make_float2(1.0f, 0.0f);
+    const float kf = rintf(__fmul_rn(ns.x, 1.4426950408889634f));
+    const int k = static_cast<int>(kf);
+    const float2 r = pair_sub(
+        ns, pair_mul_f(make_float2(0.6931471824645996f, -1.9046542121259336e-9f), kf));
+    const float rf = r.x;
+    float tail = __fmaf_rn(rf, 2.505210838544172e-8f, 2.7557318844628753e-7f);
+    tail = __fmaf_rn(rf, tail, 2.7557318844628753e-6f);
+    tail = __fmaf_rn(rf, tail, 2.4801587642286904e-5f);
+    tail = __fmaf_rn(rf, tail, 1.9841270113829523e-4f);
+    float2 p = pair_add(make_float2(1.3888889225199819e-3f, -3.3631094437103215e-11f),
+                        df_mul(r, make_float2(tail, 0.0f)));
+    p = pair_add(make_float2(8.333333767950535e-3f, -4.346172032993616e-10f), df_mul(r, p));
+    p = pair_add(make_float2(4.16666679084301e-2f, -1.2417634702764654e-9f), df_mul(r, p));
+    p = pair_add(make_float2(1.666666716337204e-1f, -4.967053879307994e-9f), df_mul(r, p));
+    p = pair_add(make_float2(0.5f, 0.0f), df_mul(r, p));
+    p = pair_add(make_float2(1.0f, 0.0f), df_mul(r, p));
+    p = pair_add(make_float2(1.0f, 0.0f), df_mul(r, p));
+    const float2 ev = make_float2(scalbnf(p.x, k), scalbnf(p.y, k));
+    return df_div(make_float2(1.0f, 0.0f), pair_add(make_float2(1.0f, 0.0f), ev));
+}
+
 __device__ __forceinline__ float compensated_output(float y, float w, float2 q) {
     float2 s = pair_add(make_float2(y, 0.0f), two_product(w, q.x));
     s = pair_add(s, two_product(w, q.y));
@@ -135,8 +163,7 @@ __global__ void polyphase_local_pointwise_kernel(
         const float w10 = (kh == 2) ? kw_ptr[cx] : 0.0f;
         const float w11 = (kh == 2 && kw == 2) ? kw_ptr[0] : 0.0f;
 
-        const float shift = __fsub_rn(bias[c], 9.0f);
-        const float2 sig_pair = corrected_ratio(make_float2(1.0f, 0.0f), two_sum(1.0f, expf(-shift)));
+        const float2 sig_pair = sigmoid_m9_df64(bias[c]);
         const float2 lam_pair = pair_add(sig_pair, make_float2(eps, 0.0f));
         const float lam = __fadd_rn(lam_pair.x, lam_pair.y);
 
@@ -254,8 +281,7 @@ __global__ void polyphase_local_tiled_kernel(
         for (int q = 0; q < 4; ++q) {
             s_Spt[q] = make_float2(0.0f, 0.0f);
         }
-        const float shift = __fsub_rn(bias[c], 9.0f);
-        const float2 sig_pair = corrected_ratio(make_float2(1.0f, 0.0f), two_sum(1.0f, expf(-shift)));
+        const float2 sig_pair = sigmoid_m9_df64(bias[c]);
         const float2 lam_pair = pair_add(sig_pair, make_float2(eps, 0.0f));
         const float lam = __fadd_rn(lam_pair.x, lam_pair.y);
 
@@ -699,11 +725,14 @@ __device__ __forceinline__ void eval_phase_h_df64(
 template <unsigned N> struct RowCfg;
 template <> struct RowCfg<32>  { static constexpr unsigned EPT = 4,  F = 16; };
 template <> struct RowCfg<48>  { static constexpr unsigned EPT = 0,  F = 16; };
-template <> struct RowCfg<64>  { static constexpr unsigned EPT = 8,  F = 8;  };
+template <> struct RowCfg<64>  { static constexpr unsigned EPT = 4,  F = 16; };
 template <> struct RowCfg<96>  { static constexpr unsigned EPT = 6,  F = 8;  };
 template <> struct RowCfg<128> { static constexpr unsigned EPT = 8,  F = 8;  };
 template <> struct RowCfg<192> { static constexpr unsigned EPT = 12, F = 4;  };
 template <> struct RowCfg<256> { static constexpr unsigned EPT = 8,  F = 4;  };
+
+template <unsigned N>
+constexpr bool kPolyRowFolded = (N & (N - 1u)) == 0u;
 
 template <unsigned N> struct ColCfg;
 template <> struct ColCfg<32>  { static constexpr unsigned EPT = 4,  F = 16; };
@@ -718,8 +747,11 @@ template <unsigned N, cufftdx::fft_type Type, unsigned F_override = 0>
 struct MakeRowFFT {
     static constexpr unsigned EPT = RowCfg<N>::EPT;
     static constexpr unsigned F = (F_override > 0) ? F_override : RowCfg<N>::F;
-    using RealOpt = cufftdx::RealFFTOptions<cufftdx::complex_layout::natural,
-                                            cufftdx::real_mode::normal>;
+    static constexpr bool kFolded = (F_override == 0) && kPolyRowFolded<N>;
+    using RealOpt = std::conditional_t<
+        kFolded,
+        cufftdx::RealFFTOptions<cufftdx::complex_layout::natural, cufftdx::real_mode::folded>,
+        cufftdx::RealFFTOptions<cufftdx::complex_layout::natural, cufftdx::real_mode::normal>>;
     using BaseNoEpt = decltype(
         cufftdx::Block() + cufftdx::Size<N>() + cufftdx::Type<Type>() + RealOpt() +
         cufftdx::Precision<float>() + cufftdx::FFTsPerBlock<F>() + cufftdx::SM<ARCH>());
@@ -746,17 +778,34 @@ __global__ void poly_row_r2c_kernel(const float *__restrict__ y, float2 *__restr
     const bool valid = row < total_rows;
 
     C reg[FFT::storage_size];
-    auto *rreg = reinterpret_cast<typename FFT::input_type *>(reg);
-    if (valid) {
-        const float *yp = y + static_cast<size_t>(row) * W;
-        #pragma unroll
-        for (unsigned i = 0; i < FFT::input_ept; ++i) {
-            const unsigned k = tx + i * FFT::stride;
-            if (k < FFT::input_length) rreg[i] = yp[k];
+    if constexpr (kPolyRowFolded<W>) {
+        if (valid) {
+            const float2 *yp2 = reinterpret_cast<const float2 *>(y + static_cast<size_t>(row) * W);
+            #pragma unroll
+            for (unsigned i = 0; i < FFT::input_ept; ++i) {
+                const unsigned k = tx + i * FFT::stride;
+                if (k < FFT::input_length) {
+                    const float2 v = yp2[k];
+                    reg[i] = C{v.x, v.y};
+                }
+            }
+        } else {
+            #pragma unroll
+            for (unsigned i = 0; i < FFT::input_ept; ++i) reg[i] = C{0.0f, 0.0f};
         }
     } else {
-        #pragma unroll
-        for (unsigned i = 0; i < FFT::input_ept; ++i) rreg[i] = 0.0f;
+        auto *rreg = reinterpret_cast<typename FFT::input_type *>(reg);
+        if (valid) {
+            const float *yp = y + static_cast<size_t>(row) * W;
+            #pragma unroll
+            for (unsigned i = 0; i < FFT::input_ept; ++i) {
+                const unsigned k = tx + i * FFT::stride;
+                if (k < FFT::input_length) rreg[i] = yp[k];
+            }
+        } else {
+            #pragma unroll
+            for (unsigned i = 0; i < FFT::input_ept; ++i) rreg[i] = 0.0f;
+        }
     }
     FFT().execute(reg, smem);
     if (valid) {
@@ -800,12 +849,22 @@ __global__ void poly_row_c2r_kernel(const float2 *__restrict__ spec, float *__re
     }
     FFT().execute(reg, smem);
     if (valid) {
-        const auto *rreg = reinterpret_cast<const typename FFT::output_type *>(reg);
-        float *zp = z + static_cast<size_t>(row) * W;
-        #pragma unroll
-        for (unsigned i = 0; i < FFT::output_ept; ++i) {
-            const unsigned k = tx + i * FFT::stride;
-            if (k < FFT::output_length) zp[k] = rreg[i];
+        if constexpr (kPolyRowFolded<W>) {
+            const auto *res = reinterpret_cast<const typename FFT::output_type *>(reg);
+            float2 *zp2 = reinterpret_cast<float2 *>(z + static_cast<size_t>(row) * W);
+            #pragma unroll
+            for (unsigned i = 0; i < FFT::output_ept; ++i) {
+                const unsigned k = tx + i * FFT::stride;
+                if (k < FFT::output_length) zp2[k] = make_float2(res[i].x, res[i].y);
+            }
+        } else {
+            const auto *rreg = reinterpret_cast<const typename FFT::output_type *>(reg);
+            float *zp = z + static_cast<size_t>(row) * W;
+            #pragma unroll
+            for (unsigned i = 0; i < FFT::output_ept; ++i) {
+                const unsigned k = tx + i * FFT::stride;
+                if (k < FFT::output_length) zp[k] = rreg[i];
+            }
         }
     }
 }
@@ -865,11 +924,12 @@ __global__ void poly_col_form1_hot_kernel(
 
     if (active) {
         const float inv_hw = 1.0f / static_cast<float>(static_cast<I>(H) * W);
-        const float2 *gp = G + static_cast<size_t>(g_idx) * H * WH + w_col;
+        // G is stored column-major [kb*C, WH, H] so threads along tx (h) read contiguously.
+        const float2 *gp = G + (static_cast<size_t>(g_idx) * WH + w_col) * H;
         #pragma unroll
         for (unsigned i = 0; i < EPT; ++i) {
             const unsigned h = tx + i * TX;
-            const float2 gval = __ldg(gp + static_cast<size_t>(h) * WH);
+            const float2 gval = __ldg(gp + h);
             const float2 prod = cmul_f(make_float2(reg[i].x, reg[i].y), gval);
             reg[i] = Ctype{prod.x * inv_hw, prod.y * inv_hw};
         }
@@ -969,8 +1029,7 @@ __global__ void poly_col_form1_cold_kernel(
         }
     }
     if (tid == 0) {
-        const float shift = __fsub_rn(__ldg(bias + c_idx), 9.0f);
-        const float2 sig_pair = corrected_ratio(make_float2(1.0f, 0.0f), two_sum(1.0f, expf(-shift)));
+        const float2 sig_pair = sigmoid_m9_df64(__ldg(bias + c_idx));
         s_lam = pair_add(sig_pair, make_float2(eps_hi, eps_lo));
         float l1 = 0.0f;
         for (int e = 0; e < k_numel; ++e) l1 += fabsf(s_k[e]);
@@ -1085,7 +1144,7 @@ __global__ void poly_col_form1_cold_kernel(
     }
 }
 
-// Form 1 Transfer Builder (53-bit double) + unified first-principles error bound
+// Form 1 Transfer Builder (53-bit double) + analytical forward-error estimator
 template <int S>
 __global__ void poly_build_transfer_kernel(
     const float *__restrict__ weight,
@@ -1123,11 +1182,12 @@ __global__ void poly_build_transfer_kernel(
     const double den = d_hat + lam;
     const double g_re = (1.0 - sum_re) / den;
     const double g_im = -sum_im / den;
-    G_out[(static_cast<size_t>(g_plane) * H + h) * WH + w_col] =
+    // Store column-major [kb*C, WH, H] for 100% coalesced column reads in poly_col_form1_hot_kernel.
+    G_out[(static_cast<size_t>(g_plane) * WH + w_col) * H + h] =
         make_float2(static_cast<float>(g_re), static_cast<float>(g_im));
 
     if (max_err_bound_out != nullptr) {
-        // Unified first-principles worst-case single-tone L2 error bound:
+        // Analytical single-tone L2 error estimator (condition-aware precision selection):
         //   eps_hat(w) = kappa_rms(w) * eps_LR(H, W) + kappa_add(w) * u32 + delta_dft(w)
         constexpr double kU32 = 5.9604644775390625e-8;     // 2^-24 (IEEE-754 binary32)
         constexpr double kU64 = 1.1102230246251565e-16;    // 2^-53 (IEEE-754 binary64)
@@ -1166,7 +1226,7 @@ __global__ void poly_spatial_reconstruct_kernel(
     constexpr int ZOFF = (S == 4) ? 0 : 1;
 
     __shared__ float s_z[ZH][ZW];
-    __shared__ float s_w[S * S][16];
+    alignas(16) __shared__ float s_w[S * S][16];
     // s_out is only needed for S == 3 (unaligned 3-float stride); S == 2/4 store float2/float4 directly.
     [[maybe_unused]] __shared__ float s_out[S == 3 ? BH : 1][S == 3 ? (BW * 3) : 1];
 
@@ -1180,7 +1240,6 @@ __global__ void poly_spatial_reconstruct_kernel(
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const int tid = ty * BW + tx;
-    const int nthreads = BH * BW;
     const int cy = kh / 2;
     const int cx = kw / 2;
 
@@ -1207,25 +1266,29 @@ __global__ void poly_spatial_reconstruct_kernel(
     const int w0 = static_cast<int>(blockIdx.x) * BW;
     const float *z_plane = z + static_cast<size_t>(local_plane) * H * W;
 
-    for (int idx = tid; idx < ZH * ZW; idx += nthreads) {
-        const int dy = idx / ZW;
-        const int dx_i = idx - dy * ZW;
+    // Coalesced per-row halo load (zero integer division, zero cross-row warp splits).
+    #pragma unroll
+    for (int dy = ty; dy < ZH; dy += BH) {
         int ghh = h0 + dy - ZOFF;
         if (ghh < 0) ghh += H;
         else if (ghh >= H) ghh -= H;
-        int gww = w0 + dx_i - ZOFF;
-        if (gww < 0) gww += W;
-        else if (gww >= W) gww -= W;
-        s_z[dy][dx_i] = z_plane[static_cast<size_t>(ghh) * W + gww];
+        const float *z_row = z_plane + static_cast<size_t>(ghh) * W;
+        #pragma unroll
+        for (int dx_i = tx; dx_i < ZW; dx_i += BW) {
+            int gww = w0 + dx_i - ZOFF;
+            if (gww < 0) gww += W;
+            else if (gww >= W) gww -= W;
+            s_z[dy][dx_i] = z_row[gww];
+        }
     }
-    __syncthreads();
-
     const int gh = h0 + ty;
     const int gw = w0 + tx;
     const bool valid_px = (gh < H && gw < W);
+    // Issue y load before __syncthreads() so DRAM latency overlaps tile sync & FMAs.
     const float y_cur = valid_px
-        ? y[static_cast<size_t>(global_plane) * H * W + static_cast<size_t>(gh) * W + gw]
+        ? __ldg(y + static_cast<size_t>(global_plane) * H * W + static_cast<size_t>(gh) * W + gw)
         : 0.0f;
+    __syncthreads();
 
     const I Ws = static_cast<I>(W) * S;
     const I Hs = static_cast<I>(H) * S;
@@ -1242,49 +1305,59 @@ __global__ void poly_spatial_reconstruct_kernel(
                 const float *w1p = s_w[a * 4 + 1];
                 const float *w2p = s_w[a * 4 + 2];
                 const float *w3p = s_w[a * 4 + 3];
-                const float v0 = __fmaf_rn(w0p[10], z22, __fmaf_rn(w0p[9], z21, __fmaf_rn(w0p[6], z12, __fmaf_rn(w0p[5], z11, y_cur))));
-                const float v1 = __fmaf_rn(w1p[10], z22, __fmaf_rn(w1p[9], z21, __fmaf_rn(w1p[6], z12, __fmaf_rn(w1p[5], z11, y_cur))));
-                const float v2 = __fmaf_rn(w2p[10], z22, __fmaf_rn(w2p[9], z21, __fmaf_rn(w2p[6], z12, __fmaf_rn(w2p[5], z11, y_cur))));
-                const float v3 = __fmaf_rn(w3p[10], z22, __fmaf_rn(w3p[9], z21, __fmaf_rn(w3p[6], z12, __fmaf_rn(w3p[5], z11, y_cur))));
+                const float v0 = __fadd_rn(y_cur, __fmaf_rn(w0p[10], z22, __fmaf_rn(w0p[9], z21, __fmaf_rn(w0p[6], z12, __fmul_rn(w0p[5], z11)))));
+                const float v1 = __fadd_rn(y_cur, __fmaf_rn(w1p[10], z22, __fmaf_rn(w1p[9], z21, __fmaf_rn(w1p[6], z12, __fmul_rn(w1p[5], z11)))));
+                const float v2 = __fadd_rn(y_cur, __fmaf_rn(w2p[10], z22, __fmaf_rn(w2p[9], z21, __fmaf_rn(w2p[6], z12, __fmul_rn(w2p[5], z11)))));
+                const float v3 = __fadd_rn(y_cur, __fmaf_rn(w3p[10], z22, __fmaf_rn(w3p[9], z21, __fmaf_rn(w3p[6], z12, __fmul_rn(w3p[5], z11)))));
                 float4 *dst4 = reinterpret_cast<float4 *>(
                     out_plane + static_cast<size_t>(gh * 4 + a) * Ws);
                 dst4[gw] = make_float4(v0, v1, v2, v3);
             }
         }
     } else if constexpr (S == 2) {
-        // Branchless unrolled 4x4 FMA accumulation (out-of-support weights in s_w are 0.0f).
+        // Exact support theorem for S == 2, kh, kw <= 7:
+        //   a == 0 -> ps in {0,1,2} (3 rows); a == 1 -> ps in {0,1,2,3} (4 rows)
+        //   b == 0 -> ts in {0,1,2} (3 cols); b == 1 -> ts in {0,1,2,3} (4 cols)
+        // Total = 9 + 12 + 12 + 16 = 49 exact FMAs with single-cycle scalar LDS.32 broadcast.
         const float z00 = s_z[ty + 0][tx + 0], z01 = s_z[ty + 0][tx + 1], z02 = s_z[ty + 0][tx + 2], z03 = s_z[ty + 0][tx + 3];
         const float z10 = s_z[ty + 1][tx + 0], z11 = s_z[ty + 1][tx + 1], z12 = s_z[ty + 1][tx + 2], z13 = s_z[ty + 1][tx + 3];
         const float z20 = s_z[ty + 2][tx + 0], z21 = s_z[ty + 2][tx + 1], z22 = s_z[ty + 2][tx + 2], z23 = s_z[ty + 2][tx + 3];
         const float z30 = s_z[ty + 3][tx + 0], z31 = s_z[ty + 3][tx + 1], z32 = s_z[ty + 3][tx + 2], z33 = s_z[ty + 3][tx + 3];
-        auto eval_s2 = [&](const float *wp) -> float {
-            float acc = __fmaf_rn(wp[0], z00, y_cur);
-            acc = __fmaf_rn(wp[1], z01, acc);
-            acc = __fmaf_rn(wp[2], z02, acc);
-            acc = __fmaf_rn(wp[3], z03, acc);
-            acc = __fmaf_rn(wp[4], z10, acc);
-            acc = __fmaf_rn(wp[5], z11, acc);
-            acc = __fmaf_rn(wp[6], z12, acc);
-            acc = __fmaf_rn(wp[7], z13, acc);
-            acc = __fmaf_rn(wp[8], z20, acc);
-            acc = __fmaf_rn(wp[9], z21, acc);
-            acc = __fmaf_rn(wp[10], z22, acc);
-            acc = __fmaf_rn(wp[11], z23, acc);
-            acc = __fmaf_rn(wp[12], z30, acc);
-            acc = __fmaf_rn(wp[13], z31, acc);
-            acc = __fmaf_rn(wp[14], z32, acc);
-            acc = __fmaf_rn(wp[15], z33, acc);
-            return acc;
+        auto eval_3x3 = [&](const float *wp) -> float {
+            float acc = __fmul_rn(wp[0], z00);
+            acc = __fmaf_rn(wp[1], z01, acc); acc = __fmaf_rn(wp[2], z02, acc);
+            acc = __fmaf_rn(wp[4], z10, acc); acc = __fmaf_rn(wp[5], z11, acc); acc = __fmaf_rn(wp[6], z12, acc);
+            acc = __fmaf_rn(wp[8], z20, acc); acc = __fmaf_rn(wp[9], z21, acc); acc = __fmaf_rn(wp[10], z22, acc);
+            return __fadd_rn(y_cur, acc);
+        };
+        auto eval_3x4 = [&](const float *wp) -> float {
+            float acc = __fmul_rn(wp[0], z00);
+            acc = __fmaf_rn(wp[1], z01, acc); acc = __fmaf_rn(wp[2], z02, acc); acc = __fmaf_rn(wp[3], z03, acc);
+            acc = __fmaf_rn(wp[4], z10, acc); acc = __fmaf_rn(wp[5], z11, acc); acc = __fmaf_rn(wp[6], z12, acc); acc = __fmaf_rn(wp[7], z13, acc);
+            acc = __fmaf_rn(wp[8], z20, acc); acc = __fmaf_rn(wp[9], z21, acc); acc = __fmaf_rn(wp[10], z22, acc); acc = __fmaf_rn(wp[11], z23, acc);
+            return __fadd_rn(y_cur, acc);
+        };
+        auto eval_4x3 = [&](const float *wp) -> float {
+            float acc = __fmul_rn(wp[0], z00);
+            acc = __fmaf_rn(wp[1], z01, acc); acc = __fmaf_rn(wp[2], z02, acc);
+            acc = __fmaf_rn(wp[4], z10, acc); acc = __fmaf_rn(wp[5], z11, acc); acc = __fmaf_rn(wp[6], z12, acc);
+            acc = __fmaf_rn(wp[8], z20, acc); acc = __fmaf_rn(wp[9], z21, acc); acc = __fmaf_rn(wp[10], z22, acc);
+            acc = __fmaf_rn(wp[12], z30, acc); acc = __fmaf_rn(wp[13], z31, acc); acc = __fmaf_rn(wp[14], z32, acc);
+            return __fadd_rn(y_cur, acc);
+        };
+        auto eval_4x4 = [&](const float *wp) -> float {
+            float acc = __fmul_rn(wp[0], z00);
+            acc = __fmaf_rn(wp[1], z01, acc); acc = __fmaf_rn(wp[2], z02, acc); acc = __fmaf_rn(wp[3], z03, acc);
+            acc = __fmaf_rn(wp[4], z10, acc); acc = __fmaf_rn(wp[5], z11, acc); acc = __fmaf_rn(wp[6], z12, acc); acc = __fmaf_rn(wp[7], z13, acc);
+            acc = __fmaf_rn(wp[8], z20, acc); acc = __fmaf_rn(wp[9], z21, acc); acc = __fmaf_rn(wp[10], z22, acc); acc = __fmaf_rn(wp[11], z23, acc);
+            acc = __fmaf_rn(wp[12], z30, acc); acc = __fmaf_rn(wp[13], z31, acc); acc = __fmaf_rn(wp[14], z32, acc); acc = __fmaf_rn(wp[15], z33, acc);
+            return __fadd_rn(y_cur, acc);
         };
         if (valid_px) {
-            #pragma unroll
-            for (int a = 0; a < 2; ++a) {
-                const float v0 = eval_s2(s_w[a * 2 + 0]);
-                const float v1 = eval_s2(s_w[a * 2 + 1]);
-                float2 *dst2 = reinterpret_cast<float2 *>(
-                    out_plane + static_cast<size_t>(gh * 2 + a) * Ws);
-                dst2[gw] = make_float2(v0, v1);
-            }
+            float2 *dst0 = reinterpret_cast<float2 *>(out_plane + static_cast<size_t>(gh * 2) * Ws);
+            dst0[gw] = make_float2(eval_3x3(s_w[0]), eval_3x4(s_w[1]));
+            float2 *dst1 = reinterpret_cast<float2 *>(out_plane + static_cast<size_t>(gh * 2 + 1) * Ws);
+            dst1[gw] = make_float2(eval_4x3(s_w[2]), eval_4x4(s_w[3]));
         }
     } else {
         // S == 3, kh, kw <= 7: exact support is (ps, ts) in {0, 1, 2}^2 (9 branchless FMAs/phase).
@@ -1292,16 +1365,11 @@ __global__ void poly_spatial_reconstruct_kernel(
         const float z10 = s_z[ty + 1][tx + 0], z11 = s_z[ty + 1][tx + 1], z12 = s_z[ty + 1][tx + 2];
         const float z20 = s_z[ty + 2][tx + 0], z21 = s_z[ty + 2][tx + 1], z22 = s_z[ty + 2][tx + 2];
         auto eval_s3 = [&](const float *wp) -> float {
-            float acc = __fmaf_rn(wp[0], z00, y_cur);
-            acc = __fmaf_rn(wp[1], z01, acc);
-            acc = __fmaf_rn(wp[2], z02, acc);
-            acc = __fmaf_rn(wp[4], z10, acc);
-            acc = __fmaf_rn(wp[5], z11, acc);
-            acc = __fmaf_rn(wp[6], z12, acc);
-            acc = __fmaf_rn(wp[8], z20, acc);
-            acc = __fmaf_rn(wp[9], z21, acc);
-            acc = __fmaf_rn(wp[10], z22, acc);
-            return acc;
+            float acc = __fmul_rn(wp[0], z00);
+            acc = __fmaf_rn(wp[1], z01, acc); acc = __fmaf_rn(wp[2], z02, acc);
+            acc = __fmaf_rn(wp[4], z10, acc); acc = __fmaf_rn(wp[5], z11, acc); acc = __fmaf_rn(wp[6], z12, acc);
+            acc = __fmaf_rn(wp[8], z20, acc); acc = __fmaf_rn(wp[9], z21, acc); acc = __fmaf_rn(wp[10], z22, acc);
+            return __fadd_rn(y_cur, acc);
         };
         #pragma unroll
         for (int a = 0; a < 3; ++a) {
@@ -1406,8 +1474,7 @@ __global__ void poly_col_form2b_cold_kernel(
         }
     }
     if (tid == 0) {
-        const float shift = __fsub_rn(__ldg(bias + c_idx), 9.0f);
-        const float2 sig_pair = corrected_ratio(make_float2(1.0f, 0.0f), two_sum(1.0f, expf(-shift)));
+        const float2 sig_pair = sigmoid_m9_df64(__ldg(bias + c_idx));
         s_lam = pair_add(sig_pair, make_float2(eps_hi, eps_lo));
         float l1 = 0.0f;
         for (int e = 0; e < k_numel; ++e) l1 += fabsf(s_k[e]);
