@@ -90,6 +90,8 @@ class CUDAGraphSignatureCPU(unittest.TestCase):
             ('CONVERSE2D_PDL', '0', '1'),
             ('CONVERSE2D_ROW_CUFFTDX', '0', 'portable'),
             ('CONVERSE2D_TMA_PIPE2', '0', 'force'),
+            ('CONVERSE2D_POLYPHASE', '0', 'auto'),
+            ('CONVERSE2D_POLYPHASE', 'form1', 'form2b'),
         ):
             with self.subTest(env_key=env_key):
                 with patch.dict(os.environ, {env_key: val_a}):
@@ -267,6 +269,24 @@ class CUDAGraphTests(CUDATestCase):
         with patch.dict(os.environ, {'CONVERSE2D_BACKEND': 'pytorch'}):
             self.compare()
         self.assertEqual(self.runner.captures, 8)
+
+    def test_polyphase_env_toggle_recaptures_and_matches_eager(self):
+        x = torch.rand(1, 3, 32, 32, device='cuda')
+        with torch.inference_mode():
+            with patch.dict(os.environ, {'CONVERSE2D_POLYPHASE': '0'}):
+                eager_off = self.model(x, self.k, 3)
+                graph_off = self.runner(x, self.k, 3)
+                self.assertEqual(self.runner.captures, 1)
+                self.assertTrue(torch.equal(graph_off, eager_off))
+            with patch.dict(os.environ, {'CONVERSE2D_POLYPHASE': 'auto'}):
+                eager_auto = self.model(x, self.k, 3)
+                graph_auto = self.runner(x, self.k, 3)
+                self.assertEqual(self.runner.captures, 2)
+                self.assertTrue(torch.equal(graph_auto, eager_auto))
+            with patch.dict(os.environ, {'CONVERSE2D_POLYPHASE': '0'}):
+                graph_off_again = self.runner(x, self.k, 3)
+                self.assertEqual(self.runner.captures, 3)
+                self.assertTrue(torch.equal(graph_off_again, eager_off))
 
     def test_lru_shape_scale_batch_dtype(self):
         self.runner.max_graphs = 2

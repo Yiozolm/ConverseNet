@@ -161,6 +161,7 @@ class USRNetCUDAGraph:
                  os.environ.get("CONVERSE2D_AMP_DTYPE", ""),
                  os.environ.get("CONVERSE2D_FUSED_TC_BLOCK", ""),
                  os.environ.get("CONVERSE2D_SCALED_SPECTRUM", ""),
+                 os.environ.get("CONVERSE2D_POLYPHASE", ""),
                  bool(torch.ops.converse2d._mixed_io())
                  if hasattr(torch.ops.converse2d, "_mixed_io") else False,
                  os.environ.get("CUBLAS_WORKSPACE_CONFIG", ""),
