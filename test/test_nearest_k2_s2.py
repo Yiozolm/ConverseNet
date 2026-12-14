@@ -15,6 +15,7 @@ from numerical_policy import comparison
 
 
 OP = 'converse2d::_nearest_k2_s2'
+NEAREST_OP = 'converse2d::_nearest_forward'
 
 
 def data(device='cuda', *, kb=1, kc=3):
@@ -71,6 +72,7 @@ class NearestK2Portable(ExtensionTestCase):
         with torch.no_grad(), patch.dict(os.environ, {'CONVERSE2D_BACKEND': ''}):
             actual, counts = traced(lambda: layer(data('cpu')[0]))
             self.assertEqual(counts.get(OP, 0), 0)
+            self.assertEqual(counts.get(NEAREST_OP, 0), 0)
             check_budget(self, actual, (data('cpu')[0], layer.weight, layer.bias))
 
 
@@ -88,11 +90,13 @@ class NearestK2CUDA(CUDATestCase):
                     values = tuple(value.requires_grad_(mode != 'frozen') for value in data(kb=kb, kc=kc))
                     with context():
                         actual, counts = traced(lambda: production(values))
+                        unified = torch.ops.converse2d._nearest_forward(*values, 2, 1e-5, 'v7')
                     self.assertEqual(counts.get(OP, 0), 1)
                     self.assertNotIn('aten::fft_fft2', counts)
                     self.assertNotIn('aten::fft_rfft2', counts)
                     self.assertNotIn('aten::sigmoid', counts)
                     self.assertFalse(actual.requires_grad)
+                    self.assertTrue(torch.equal(actual, unified))
                     check_budget(self, actual, values)
 
     def test_each_differentiable_input_retains_full_training(self):
@@ -154,7 +158,11 @@ class NearestK2CUDA(CUDATestCase):
                                    padding_mode=padding_mode, backend='cuda').cuda()
                 x = data()[0]
                 actual, counts = traced(lambda: layer(x))
-                self.assertEqual(counts.get(OP, 0), 1)
+                self.assertEqual(counts.get(NEAREST_OP, 0), 1)
+                self.assertEqual(counts.get(OP, 0), 0)
+                self.assertNotIn('aten::fft_rfft2', counts)
+                self.assertNotIn('aten::fft_fft2', counts)
+                self.assertNotIn('aten::pad', counts)
                 padded = F.pad(x, (2, 2, 2, 2), mode=padding_mode, value=0)
                 values = padded, layer.weight, layer.bias
                 baseline = solve(frozen_half, values)[..., 4:-4, 4:-4]
@@ -170,20 +178,25 @@ class NearestK2CUDA(CUDATestCase):
         with torch.no_grad():
             result, counts = traced(lambda: layer(x))
             self.assertEqual(counts.get(OP, 0), 0)
+            self.assertEqual(counts.get(NEAREST_OP, 0), 0)
             self.assertIn('aten::fft_fft2', counts)
             layer.backend = 'cuda'
             with patch.dict(os.environ, {'CONVERSE2D_BACKEND': 'pytorch'}):
                 result, counts = traced(lambda: layer(x))
                 self.assertEqual(counts.get(OP, 0), 0)
+                self.assertEqual(counts.get(NEAREST_OP, 0), 0)
             for kernel_size, scale in ((2, 1), (3, 2), (2, 3)):
                 other = Converse2D(3, 3, kernel_size, scale=scale, padding=0, backend='cuda').cuda()
                 result, counts = traced(lambda: other(x))
                 self.assertEqual(counts.get(OP, 0), 0)
+                if scale == 1:
+                    self.assertEqual(counts.get(NEAREST_OP, 0), 0)
             values = data()
             arbitrary_prior = torch.randn(2, 3, 10, 14, device='cuda')
             _, counts = traced(lambda: torch.ops.converse2d.forward(values[0], arbitrary_prior,
                                                                    values[1], values[2], 2))
             self.assertEqual(counts.get(OP, 0), 0)
+            self.assertEqual(counts.get(NEAREST_OP, 0), 0)
             self.assertIn('aten::fft_rfft2', counts)
 
     def test_inference_padding_cancels_whole_phase_blocks(self):
@@ -207,7 +220,8 @@ class NearestK2CUDA(CUDATestCase):
                         self.assertTrue(torch.equal(actual, control))
                         self.assertTrue(actual.is_contiguous())
                         self.assertEqual(actual.storage_offset(), 0)
-                        self.assertEqual(counts.get(OP, 0), 1)
+                        self.assertEqual(counts.get(NEAREST_OP, 0), 1)
+                        self.assertEqual(counts.get(OP, 0), 0)
                         self.assertNotIn('aten::pad', counts)
                         self.assertNotIn('aten::slice', counts)
 
@@ -334,7 +348,8 @@ class NearestK2CUDA(CUDATestCase):
                 if hasattr(module, 'backend'):
                     module.backend = 'cuda'
             actual, counts = traced(lambda: model(x))
-        self.assertEqual(counts.get(OP, 0), 2)
+        self.assertEqual(counts.get(NEAREST_OP, 0), 2)
+        self.assertEqual(counts.get(OP, 0), 0)
         torch.testing.assert_close(actual, baseline, atol=1e-5, rtol=1e-5)
 
 

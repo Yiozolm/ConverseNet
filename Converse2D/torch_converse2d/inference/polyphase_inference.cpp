@@ -8,6 +8,7 @@
 #include "../core/runtime.h"
 
 #include <ATen/autocast_mode.h>
+#include <ATen/core/grad_mode.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
@@ -240,6 +241,37 @@ void clear_polyphase_cache() {
     g_poly_cache_bytes = 0;
 }
 
+Tensor polyphase_pointwise_cuda(const Tensor &x, const Tensor &weight,
+                                const Tensor &bias, int64_t scale, double eps) {
+    TORCH_CHECK(scale >= 2 && scale <= 4, "Path A1 requires scale in {2, 3, 4}");
+    TORCH_CHECK(std::isfinite(eps) &&
+                    eps >= static_cast<double>(std::numeric_limits<float>::min()) &&
+                    eps <= static_cast<double>(std::numeric_limits<float>::max()),
+                "Path A1 requires finite normal-range FP32 eps");
+    const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    const int64_t kb = weight.size(0), kc = weight.size(1);
+    const int64_t kh = weight.size(2), kw = weight.size(3);
+    TORCH_CHECK(kh >= 1 && kh <= 2 && kw >= 1 && kw <= 2, "Path A1 requires kh, kw in {1, 2}");
+    TORCH_CHECK(x.numel() <= INT64_MAX / (scale * scale) &&
+                    H <= INT64_MAX / scale && W <= INT64_MAX / scale,
+                "output dimensions overflow");
+
+    // Caller verified !differentiable; guard so frozen GradMode inputs stay inference-only.
+    at::NoGradGuard no_grad;
+    c10::cuda::CUDAGuard guard(x.device());
+    auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
+    auto y = x.resolve_neg().contiguous();
+    auto w = weight.resolve_neg().contiguous();
+    auto b = bias.resolve_neg().contiguous();
+    auto out = at::empty({B, C, H * scale, W * scale}, y.options());
+    C10_CUDA_CHECK(polyphase_detail::launch_local(
+        y.data_ptr<float>(), w.data_ptr<float>(), b.data_ptr<float>(),
+        static_cast<float>(eps), out.data_ptr<float>(),
+        B, C, H, W, kb, kc, static_cast<int>(kh), static_cast<int>(kw),
+        static_cast<int>(scale), stream));
+    return out;
+}
+
 Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
                          const Tensor &bias, int64_t scale, double eps) {
     const PolyMode mode = query_poly_mode();
@@ -258,11 +290,23 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
     const int64_t kb = weight.size(0), kc = weight.size(1);
     const int64_t kh = weight.size(2), kw = weight.size(3);
 
+    // Path A1: Pointwise FFT-free path whenever kh <= 2 && kw <= 2.
+    // Preserves frozen GradMode inference contract (caller already verified !differentiable).
+    if (kh <= 2 && kw <= 2 &&
+        eps >= static_cast<double>(std::numeric_limits<float>::min()) &&
+        eps <= static_cast<double>(std::numeric_limits<float>::max())) {
+        return polyphase_pointwise_cuda(x, weight, bias, scale, eps);
+    }
+
+    // Path A2 & Path B/C keep the existing frozen GradMode FFT fallback contract.
+    if (at::GradMode::is_enabled())
+        return Tensor();
+
     c10::cuda::CUDAGuard guard(x.device());
     const int dev = x.get_device();
     auto stream = c10::cuda::getCurrentCUDAStream(dev);
 
-    // Path A: Generalized FFT-free local path whenever kh <= scale && kw <= scale.
+    // Path A2: Generalized FFT-free local spatial path whenever kh <= scale && kw <= scale.
     // Compensated FP32 pair arithmetic requires normal-range positive eps.
     if (kh <= scale && kw <= scale &&
         eps >= static_cast<double>(std::numeric_limits<float>::min()) &&

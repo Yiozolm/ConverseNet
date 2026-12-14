@@ -126,6 +126,152 @@ class PolyphaseNearestCUDA(CUDATestCase):
             actual = ops._nearest_forward(x, w, b, 3, eps, "v7")
             self.assertTrue(torch.isfinite(actual).all())
 
+    def test_path_a1_generalized_padding_elision_and_s2k2_unification(self):
+        from models.util_converse import Converse2D
+
+        ops = torch.ops.converse2d
+        gen = torch.Generator(device="cuda").manual_seed(51177)
+
+        def trace_cpu_and_cuda(call):
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA,
+                ]
+            ) as trace:
+                out = call()
+                torch.cuda.synchronize()
+            cpu_counts = {
+                e.key: e.count
+                for e in trace.key_averages()
+                if e.device_type == torch.autograd.DeviceType.CPU
+            }
+            cuda_names = {
+                e.name
+                for e in trace.events()
+                if e.device_type == torch.autograd.DeviceType.CUDA
+            }
+            return out, cpu_counts, cuda_names
+
+        # 1. All 12 Path A1 (scale, kh, kw) specializations elide valid padding across
+        #    no_grad, inference_mode, and frozen GradMode, for all 4 padding modes.
+        x = torch.randn(2, 3, 7, 9, generator=gen, device="cuda")
+        for scale in (2, 3, 4):
+            for kh in (1, 2):
+                for kw in (1, 2):
+                    for mode, context in (
+                        ("no_grad", torch.no_grad),
+                        ("inference", torch.inference_mode),
+                        ("frozen", torch.enable_grad),
+                    ):
+                        pad_modes = (
+                            ("replicate", "reflect", "circular", "constant")
+                            if (kh == kw and mode == "no_grad")
+                            else ("replicate",)
+                        )
+                        for pmode in pad_modes:
+                            with self.subTest(
+                                scale=scale, kh=kh, kw=kw, mode=mode, pmode=pmode
+                            ), context():
+                                layer = Converse2D(
+                                    3, 3, max(kh, kw), scale=scale, padding=2,
+                                    padding_mode=pmode, backend="cuda",
+                                ).cuda()
+                                w_raw = torch.randn(1, 3, kh, kw, generator=gen, device="cuda") * 0.25
+                                layer.weight = torch.nn.Parameter(w_raw, requires_grad=(mode != "frozen"))
+                                layer.bias = torch.nn.Parameter(
+                                    torch.randn(1, 3, 1, 1, generator=gen, device="cuda"),
+                                    requires_grad=(mode != "frozen"),
+                                )
+                                actual, cpu_counts, cuda_names = trace_cpu_and_cuda(lambda: layer(x))
+                                self.assertFalse(actual.requires_grad)
+                                self.assertTrue(actual.is_contiguous())
+                                self.assertEqual(actual.storage_offset(), 0)
+                                self.assertNotIn("aten::pad", cpu_counts)
+                                self.assertNotIn("aten::slice", cpu_counts)
+                                self.assertEqual(cpu_counts.get("converse2d::_nearest_forward", 0), 1)
+                                self.assertEqual(cpu_counts.get("converse2d::_nearest_k2_s2", 0), 0)
+                                self.assertTrue(
+                                    any("polyphase_local_pointwise_kernel" in n for n in cuda_names),
+                                    sorted(cuda_names),
+                                )
+                                padded = F.pad(x, (2, 2, 2, 2), mode=pmode, value=0)
+                                control = ops._nearest_forward(
+                                    padded, layer.weight, layer.bias, scale, layer.eps, "v7"
+                                )
+                                crop = 2 * scale
+                                self.assertTrue(torch.equal(actual, control[..., crop:-crop, crop:-crop]))
+                                if scale == 2 and kh == 2 and kw == 2:
+                                    compat = ops._nearest_k2_s2(
+                                        x, layer.weight, layer.bias, layer.eps, "v7"
+                                    )
+                                    self.assertTrue(torch.equal(actual, compat))
+                                # Also check against padded FP32/FP64 reference
+                                with torch.no_grad():
+                                    prior = F.interpolate(padded, scale_factor=scale, mode="nearest")
+                                    base = converse2d_fp32(padded, prior, layer.weight, layer.bias, scale, layer.eps)
+                                    high = converse2d_reference(
+                                        padded.double(), prior.double(),
+                                        layer.weight.double(), layer.bias.double(), scale, layer.eps,
+                                    )
+                                    assert_budget(
+                                        self,
+                                        (actual,),
+                                        (base[..., crop:-crop, crop:-crop],),
+                                        (high[..., crop:-crop, crop:-crop],),
+                                    )
+
+        # 2. Path A2 (kh > 2 or kw > 2, e.g., s3k3, s4k3, s4k4) has neighborhood dependence
+        #    and MUST NOT elide padding.
+        with torch.no_grad():
+            for scale, k in ((3, 3), (4, 3), (4, 4)):
+                with self.subTest(path_a2_keeps_pad=(scale, k)):
+                    layer = Converse2D(3, 3, k, scale=scale, padding=2, padding_mode="replicate", backend="cuda").cuda()
+                    actual, cpu_counts, cuda_names = trace_cpu_and_cuda(lambda: layer(x))
+                    self.assertEqual(cpu_counts.get("aten::pad", 0), 1)
+                    self.assertFalse(actual.is_contiguous())
+                    self.assertTrue(
+                        any("polyphase_local_tiled_kernel" in n for n in cuda_names),
+                        sorted(cuda_names),
+                    )
+                    padded = F.pad(x, (2, 2, 2, 2), mode="replicate")
+                    prior = F.interpolate(padded, scale_factor=scale, mode="nearest")
+                    crop = 2 * scale
+                    base = converse2d_fp32(padded, prior, layer.weight, layer.bias, scale, layer.eps)[..., crop:-crop, crop:-crop]
+                    high = converse2d_reference(
+                        padded.double(), prior.double(), layer.weight.double(), layer.bias.double(), scale, layer.eps
+                    )[..., crop:-crop, crop:-crop]
+                    assert_budget(self, (actual,), (base,), (high,))
+
+            # 3. CONVERSE2D_POLYPHASE=0 and legacy path disable Path A1 padding elision.
+            layer22 = Converse2D(3, 3, 2, scale=2, padding=2, padding_mode="circular", backend="cuda").cuda()
+            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "0"}):
+                actual_off, cpu_off, cuda_off = trace_cpu_and_cuda(lambda: layer22(x))
+                self.assertEqual(cpu_off.get("aten::pad", 0), 1)
+                self.assertFalse(any("polyphase_" in n for n in cuda_off), sorted(cuda_off))
+            with path_scope("legacy"):
+                actual_leg, cpu_leg, cuda_leg = trace_cpu_and_cuda(lambda: layer22(x))
+                self.assertEqual(cpu_leg.get("aten::pad", 0), 1)
+                self.assertFalse(any("polyphase_" in n for n in cuda_leg), sorted(cuda_leg))
+
+            # 4. Large valid replicate/constant padding (> min(H, W)) keeps pad -> Path A1 -> crop.
+            for scale in (2, 3, 4):
+                layer_lg = Converse2D(3, 3, 2, scale=scale, padding=8, padding_mode="replicate", backend="cuda").cuda()
+                actual_lg, cpu_lg, cuda_lg = trace_cpu_and_cuda(lambda: layer_lg(x))
+                self.assertEqual(cpu_lg.get("aten::pad", 0), 1)
+                self.assertTrue(any("polyphase_local_pointwise_kernel" in n for n in cuda_lg), sorted(cuda_lg))
+                padded = F.pad(x, (8, 8, 8, 8), mode="replicate")
+                control = ops._nearest_forward(padded, layer_lg.weight, layer_lg.bias, scale, layer_lg.eps, "v7")
+                crop = 8 * scale
+                self.assertTrue(torch.equal(actual_lg, control[..., crop:-crop, crop:-crop]))
+
+            # 5. Non-finite input propagation (Inf with zero weight must not produce spurious NaN).
+            x_inf = torch.tensor([[[[float("inf")]]]], device="cuda")
+            w_zero = torch.zeros(1, 1, 2, 2, device="cuda")
+            b_zero = torch.zeros(1, 1, 1, 1, device="cuda")
+            out_inf = ops._nearest_forward(x_inf, w_zero, b_zero, 2, 1e-5, "v7")
+            self.assertTrue(torch.isposinf(out_inf).all(), out_inf)
+
     @torch.no_grad()
     def test_path_b_and_c_lr_cufftdx_dispatch_accuracy_and_spectral_zero_gate(self):
         ops = torch.ops.converse2d

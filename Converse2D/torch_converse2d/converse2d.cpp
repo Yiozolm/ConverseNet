@@ -227,6 +227,7 @@ TORCH_LIBRARY(converse2d, m) {
           "ScalarType dtype, bool capturing=False, bool safe_lambda=True) -> (str, int, bool, float)");
 #endif
     m.def("_set_inference_path(str path) -> str");
+    m.def("_inference_path() -> str");
     m.def("_set_training_path(str path) -> str");
     m.def("_training_path() -> str");
     m.def("_set_mixed_io(bool? enabled) -> bool");
@@ -317,6 +318,7 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("_plan_alias_mixed", TORCH_FN(plan_alias_mixed_op));
 #endif
     m.impl("_set_inference_path", TORCH_FN(converse2d::runtime::set_path));
+    m.impl("_inference_path", TORCH_FN(converse2d::runtime::path_name));
     m.impl("_set_training_path", TORCH_FN(converse2d::runtime::set_training_path));
     m.impl("_training_path", TORCH_FN(converse2d::runtime::training_path_name));
     m.impl("_set_mixed_io", TORCH_FN(converse2d::runtime::set_mixed_io));

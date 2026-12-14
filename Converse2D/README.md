@@ -237,21 +237,27 @@ diagnosis and returns the previous name, and
 compiled kernel (0 none, 1 fused, 2 column).
 
 The Python `Converse2D` module establishes an exact nearest-upsampled prior.
-For CUDA inference with kernel size 2 and scale 2, its private `_nearest_k2_s2`
-entry instead uses a pixel-local FP32 solve. Two-component FP32 accumulation
-and division correction meet the same frozen-FP32/independent-FP64 budgets;
-device arithmetic never uses FP64. Regularization is computed in that kernel.
-An exceptional power-of-two rescaling handles finite intermediates that would
-otherwise overflow the compensated calculation. This is not a guarantee of
-accurate results for every finite FP32 input.
+For CUDA inference with `scale in {2, 3, 4}` and `kh <= 2, kw <= 2` (Polyphase
+Path A1, including `s2k2` and `1x1`/`1x2`/`2x1`/`2x2` kernels), `_nearest_forward`
+uses a compile-time-specialized (`template<int S, int KH, int KW>`) pixel-local
+FP32 solve; the compatibility `_nearest_k2_s2` entry shares the exact `<2, 2, 2>`
+implementation. Per-channel 49-bit compensated FP32 (`df64`) coefficients and
+power-of-two overflow rescaling meet the frozen-FP32/independent-FP64 budgets
+with zero FP64 device instructions. Regularization is computed in pure FP32
+inside the kernel. This is not a guarantee of accurate results for every finite
+FP32 input.
 
-Valid small padding is omitted because cropping complete 2x2 phase blocks
-cancels it. This eligible module output is contiguous with storage offset zero,
-instead of a view into the padded output. Invalid padding retains the original
-errors; larger valid padding still uses pad/solve/crop. The fast path requires
-normal-range FP32 `eps`; other positive finite values retain padded FFT
-semantics. CPU, differentiable calls, arbitrary priors and `backend="pytorch"`
-keep their existing routing, gradient order and higher derivatives.
+Valid small padding is omitted across all Path A1 shapes (`s in {2, 3, 4}`,
+`kh <= 2, kw <= 2`) because every active polyphase offset is `(0, 0)` and
+cropping complete `s x s` phase blocks cancels it. This eligible module output
+is contiguous with storage offset zero, instead of a view into the padded
+output. Path A2 (`kh > 2` or `kw > 2`, e.g. `s3k3`, `s4k4`) has neighborhood
+dependence and retains padding. Invalid padding retains the original errors;
+larger valid padding still uses pad/solve/crop. The fast path requires
+normal-range FP32 `eps` and active polyphase/non-legacy routing; other positive
+finite values retain padded FFT semantics. CPU, differentiable calls, arbitrary
+priors and `backend="pytorch"` keep their existing routing, gradient order and
+higher derivatives.
 
 ## Build
 

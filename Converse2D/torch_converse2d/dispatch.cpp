@@ -4,7 +4,6 @@
 #include "inference/cufftdx_inference.h"
 #include "inference/polyphase_inference.h"
 #include "inference/spectral_inference.h"
-#include "inference/nearest_k2_s2.h"
 #include "reference/cpu_reference.h"
 #include "training/half/half_training.h"
 #include "training/legacy_full/full_training.h"
@@ -210,7 +209,7 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
                 tp == converse2d::runtime::TrainingPath::Half);
         }
     }
-    if (x.is_cuda() && !differentiable && !at::GradMode::is_enabled() &&
+    if (x.is_cuda() && !differentiable &&
         x.scalar_type() == at::kFloat && (scale == 2 || scale == 3 || scale == 4)) {
         auto out = converse2d::inference::polyphase_nearest(x, weight, bias, scale, eps);
         if (out.defined())
@@ -265,11 +264,8 @@ Tensor converse2d_nearest_k2_s2(Tensor x, Tensor weight, Tensor bias,
     if (x.is_cuda() && !differentiable && eps >= std::numeric_limits<float>::min()
             && eps <= std::numeric_limits<float>::max()) {
         TORCH_CHECK(!at::autocast::is_autocast_enabled(at::kCUDA), "autocast must be disabled");
-        // Check differentiability above, before changing GradMode. Frozen
-        // GradMode inputs are inference too; requires_grad leaves under
-        // no_grad/inference_mode are equally eligible.
-        at::NoGradGuard no_grad;
-        return converse_nearest_k2_s2_cuda(x, weight, bias, eps);
+        // Compatibility entry sharing the unified Polyphase Path A1 <2, 2, 2> implementation.
+        return converse2d::inference::polyphase_pointwise_cuda(x, weight, bias, 2, eps);
     }
 #endif
     auto prior = at::upsample_nearest2d(x, at::IntArrayRef({2 * H, 2 * W}));

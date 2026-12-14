@@ -84,6 +84,10 @@ std::string set_path(const std::string &name) {
     return kPathNames[previous];
 }
 
+std::string path_name() {
+    return kPathNames[static_cast<int>(path())];
+}
+
 TrainingPath training_path() {
     int value = selected_training.load(std::memory_order_relaxed);
     if (value < 0) {

@@ -125,109 +125,225 @@ __device__ __forceinline__ float2 compensated_output_pair(float y, float w, floa
 }
 
 // =============================================================================
-// Path A1: Pointwise FFT-free kernel for kh <= 2 && kw <= 2 (arbitrary S in {2,3,4}).
+// Path A1: Pointwise FFT-free kernel for kh <= 2 && kw <= 2 (S in {2,3,4}).
 // All polyphase offsets satisfy (p, t) == (0, 0); active phases are a subset of
-// {(0,0), (0,1), (1,0), (1,1)}. Zero dynamic indexing -> 0 stack, 0 spills.
+// {(0,0), (0,1), (1,0), (1,1)}. Compile-time <S, KH, KW> specialization:
+//   - Per-block (thread 0,0) 49-bit df64 coefficient solve (0 FP64 insns,
+//     power-of-2 overflow rescaling for extreme weights, zero per-pixel expf/div).
+//   - Coalesced float2 (S=2), float4 (S=4), or conflict-free warp-staged (S=3) stores.
+//   - Zero dynamic indexing -> 0 stack, 0 register spills across sm_75..sm_120.
 // =============================================================================
-template <int S>
+template <int S, int KH, int KW>
 __global__ void polyphase_local_pointwise_kernel(
     const float *__restrict__ y,
     const float *__restrict__ weight,
     const float *__restrict__ bias,
     float eps,
     float *__restrict__ out,
-    I n_lr, I C, I H, I W, I kb, I kc, int kh, int kw) {
+    I B, I C, I H, I W, I kb, I kc) {
 
-    const I step = I(blockDim.x) * gridDim.x;
+    static_assert(S >= 2 && S <= 4, "S must be in {2, 3, 4}");
+    static_assert((KH == 1 || KH == 2) && (KW == 1 || KW == 2), "KH, KW must be in {1, 2}");
+
+    constexpr int k_stride = KH * KW;
+    constexpr int cy = KH / 2;
+    constexpr int cx = KW / 2;
+    constexpr int BW = 32;
+    constexpr int BH = 8;
+
+    __shared__ float2 s_c[4];
+    __shared__ float s_row_s3[(S == 3) ? BH : 1][(S == 3) ? (BW * 3) : 1];
+    if constexpr (S != 3) { (void)s_row_s3; }
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const I total_planes = B * C;
     const I hw = H * W;
     const I Ws = W * S;
     const I out_plane_stride = (H * S) * Ws;
-    const int k_stride = kh * kw;
-    const int cy = kh / 2;
-    const int cx = kw / 2;
+    const I tiles_w = (W + BW - 1) / BW;
+    const I tiles_h = (H + BH - 1) / BH;
 
-    for (I idx = I(blockIdx.x) * blockDim.x + threadIdx.x; idx < n_lr; idx += step) {
-        const I bc = idx / hw;
-        const I rem = idx - bc * hw;
-        const I h = rem / W;
-        const I w = rem - h * W;
-        const I b_idx = bc / C;
-        const I c = bc - b_idx * C;
-        const I kbc = (kb == 1 ? 0 : b_idx) * kc + (kc == 1 ? 0 : c);
-
-        const float yi = y[idx];
-        const float *kw_ptr = weight + kbc * k_stride;
-
-        const float w00 = kw_ptr[cy * kw + cx];
-        const float w01 = (kw == 2) ? kw_ptr[cy * kw] : 0.0f;
-        const float w10 = (kh == 2) ? kw_ptr[cx] : 0.0f;
-        const float w11 = (kh == 2 && kw == 2) ? kw_ptr[0] : 0.0f;
-
-        const float2 sig_pair = sigmoid_m9_df64(bias[c]);
-        const float2 lam_pair = pair_add(sig_pair, make_float2(eps, 0.0f));
-        const float lam = __fadd_rn(lam_pair.x, lam_pair.y);
-
-        float2 num = make_float2(yi, 0.0f);
-        float2 den = lam_pair;
-        num = pair_sub(num, two_product(w00, yi));
-        den = pair_add(den, two_product(w00, w00));
-        if (kw == 2) {
-            num = pair_sub(num, two_product(w01, yi));
-            den = pair_add(den, two_product(w01, w01));
+    for (I bc = static_cast<I>(blockIdx.z); bc < total_planes; bc += static_cast<I>(gridDim.z)) {
+        if (bc != static_cast<I>(blockIdx.z)) {
+            __syncthreads();
         }
-        if (kh == 2) {
-            num = pair_sub(num, two_product(w10, yi));
-            den = pair_add(den, two_product(w10, w10));
-        }
-        if (kh == 2 && kw == 2) {
-            num = pair_sub(num, two_product(w11, yi));
-            den = pair_add(den, two_product(w11, w11));
-        }
+        if (tx == 0 && ty == 0) {
+            const I b_idx = bc / C;
+            const I c = bc - b_idx * C;
+            const I kbc = (kb == 1 ? 0 : b_idx) * kc + (kc == 1 ? 0 : c);
+            const float *kw_ptr = weight + kbc * k_stride;
 
-        float v00, v01 = yi, v10 = yi, v11 = yi;
-        if (isfinite(num.x) && isfinite(num.y) && isfinite(den.x) && isfinite(den.y)) {
-            const float2 q = corrected_ratio(num, den);
-            v00 = compensated_output(yi, w00, q);
-            if (kw == 2) v01 = compensated_output(yi, w01, q);
-            if (kh == 2) v10 = compensated_output(yi, w10, q);
-            if (kh == 2 && kw == 2) v11 = compensated_output(yi, w11, q);
-        } else {
+            const float w00 = kw_ptr[cy * KW + cx];
+            float w01 = 0.0f, w10 = 0.0f, w11 = 0.0f;
+            if constexpr (KW == 2) w01 = kw_ptr[cy * KW];
+            if constexpr (KH == 2) w10 = kw_ptr[cx];
+            if constexpr (KH == 2 && KW == 2) w11 = kw_ptr[0];
+
+            const float2 sig_pair = sigmoid_m9_df64(bias[c]);
+            const float2 lam_pair = pair_add(sig_pair, make_float2(eps, 0.0f));
+            const float lam = __fadd_rn(lam_pair.x, lam_pair.y);
+
             float max_w = fmaxf(1.0f, fabsf(w00));
-            bool finite_in = isfinite(yi) && isfinite(lam) && isfinite(w00);
-            if (kw == 2) { max_w = fmaxf(max_w, fabsf(w01)); finite_in = finite_in && isfinite(w01); }
-            if (kh == 2) { max_w = fmaxf(max_w, fabsf(w10)); finite_in = finite_in && isfinite(w10); }
-            if (kh == 2 && kw == 2) { max_w = fmaxf(max_w, fabsf(w11)); finite_in = finite_in && isfinite(w11); }
-            const int exp_s = finite_in ? ilogbf(max_w) : 0;
-            const float s00 = scalbnf(w00, -exp_s);
-            const float s01 = (kw == 2) ? scalbnf(w01, -exp_s) : 0.0f;
-            const float s10 = (kh == 2) ? scalbnf(w10, -exp_s) : 0.0f;
-            const float s11 = (kh == 2 && kw == 2) ? scalbnf(w11, -exp_s) : 0.0f;
-            float2 snum = make_float2(scalbnf(1.0f, -exp_s), 0.0f);
-            float2 sden = make_float2(scalbnf(lam, -2 * exp_s), 0.0f);
-            snum = pair_add(snum, make_float2(-s00, 0.0f));
-            sden = pair_add(sden, two_product(s00, s00));
-            if (kw == 2) { snum = pair_add(snum, make_float2(-s01, 0.0f)); sden = pair_add(sden, two_product(s01, s01)); }
-            if (kh == 2) { snum = pair_add(snum, make_float2(-s10, 0.0f)); sden = pair_add(sden, two_product(s10, s10)); }
-            if (kh == 2 && kw == 2) { snum = pair_add(snum, make_float2(-s11, 0.0f)); sden = pair_add(sden, two_product(s11, s11)); }
-            const float2 t_ratio = corrected_ratio(snum, sden);
-            const float2 c00 = compensated_output_pair(1.0f, s00, t_ratio);
-            v00 = __fmaf_rn(yi, c00.x, __fmul_rn(yi, c00.y));
-            if (kw == 2) { const float2 c01 = compensated_output_pair(1.0f, s01, t_ratio); v01 = __fmaf_rn(yi, c01.x, __fmul_rn(yi, c01.y)); }
-            if (kh == 2) { const float2 c10 = compensated_output_pair(1.0f, s10, t_ratio); v10 = __fmaf_rn(yi, c10.x, __fmul_rn(yi, c10.y)); }
-            if (kh == 2 && kw == 2) { const float2 c11 = compensated_output_pair(1.0f, s11, t_ratio); v11 = __fmaf_rn(yi, c11.x, __fmul_rn(yi, c11.y)); }
-        }
+            bool finite_in = isfinite(lam) && isfinite(w00);
+            if constexpr (KW == 2) {
+                max_w = fmaxf(max_w, fabsf(w01));
+                finite_in = finite_in && isfinite(w01);
+            }
+            if constexpr (KH == 2) {
+                max_w = fmaxf(max_w, fabsf(w10));
+                finite_in = finite_in && isfinite(w10);
+            }
+            if constexpr (KH == 2 && KW == 2) {
+                max_w = fmaxf(max_w, fabsf(w11));
+                finite_in = finite_in && isfinite(w11);
+            }
 
-        const I base = bc * out_plane_stride + (h * S) * Ws + (w * S);
-        #pragma unroll
-        for (int a = 0; a < S; ++a) {
-            #pragma unroll
-            for (int b_ph = 0; b_ph < S; ++b_ph) {
-                float val = yi;
-                if (a == 0 && b_ph == 0) val = v00;
-                else if (a == 0 && b_ph == 1) val = v01;
-                else if (a == 1 && b_ph == 0) val = v10;
-                else if (a == 1 && b_ph == 1) val = v11;
-                out[base + a * Ws + b_ph] = val;
+            // Rescale by power of two whenever max_w > 1e16 (keeping w*w >= 10^6x below
+            // FLT_MAX) or non-finite inputs require IEEE propagation without ilogbf(inf).
+            const bool need_rescale = (!finite_in) || (max_w > 1.0e16f);
+            float2 c00 = make_float2(1.0f, 0.0f);
+            float2 c01 = make_float2(1.0f, 0.0f);
+            float2 c10 = make_float2(1.0f, 0.0f);
+            float2 c11 = make_float2(1.0f, 0.0f);
+
+            if (!need_rescale) {
+                float2 num = two_sum(1.0f, -w00);
+                float2 den = pair_add(lam_pair, two_product(w00, w00));
+                if constexpr (KW == 2) {
+                    num = pair_add(num, make_float2(-w01, 0.0f));
+                    den = pair_add(den, two_product(w01, w01));
+                }
+                if constexpr (KH == 2) {
+                    num = pair_add(num, make_float2(-w10, 0.0f));
+                    den = pair_add(den, two_product(w10, w10));
+                }
+                if constexpr (KH == 2 && KW == 2) {
+                    num = pair_add(num, make_float2(-w11, 0.0f));
+                    den = pair_add(den, two_product(w11, w11));
+                }
+                const float2 t = df_div(num, den);
+                c00 = compensated_output_pair(1.0f, w00, t);
+                if constexpr (KW == 2) c01 = compensated_output_pair(1.0f, w01, t);
+                if constexpr (KH == 2) c10 = compensated_output_pair(1.0f, w10, t);
+                if constexpr (KH == 2 && KW == 2) c11 = compensated_output_pair(1.0f, w11, t);
+            } else {
+                const int exp_s = finite_in ? ilogbf(max_w) : 0;
+                const float s00 = scalbnf(w00, -exp_s);
+                float s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+                if constexpr (KW == 2) s01 = scalbnf(w01, -exp_s);
+                if constexpr (KH == 2) s10 = scalbnf(w10, -exp_s);
+                if constexpr (KH == 2 && KW == 2) s11 = scalbnf(w11, -exp_s);
+                float2 snum = two_sum(scalbnf(1.0f, -exp_s), -s00);
+                float2 sden = pair_add(
+                    make_float2(scalbnf(lam_pair.x, -2 * exp_s), scalbnf(lam_pair.y, -2 * exp_s)),
+                    two_product(s00, s00));
+                if constexpr (KW == 2) {
+                    snum = pair_add(snum, make_float2(-s01, 0.0f));
+                    sden = pair_add(sden, two_product(s01, s01));
+                }
+                if constexpr (KH == 2) {
+                    snum = pair_add(snum, make_float2(-s10, 0.0f));
+                    sden = pair_add(sden, two_product(s10, s10));
+                }
+                if constexpr (KH == 2 && KW == 2) {
+                    snum = pair_add(snum, make_float2(-s11, 0.0f));
+                    sden = pair_add(sden, two_product(s11, s11));
+                }
+                const float2 t = df_div(snum, sden);
+                c00 = compensated_output_pair(1.0f, s00, t);
+                if constexpr (KW == 2) c01 = compensated_output_pair(1.0f, s01, t);
+                if constexpr (KH == 2) c10 = compensated_output_pair(1.0f, s10, t);
+                if constexpr (KH == 2 && KW == 2) c11 = compensated_output_pair(1.0f, s11, t);
+            }
+
+            s_c[0] = c00;
+            if constexpr (KW == 2) s_c[1] = c01;
+            if constexpr (KH == 2) s_c[2] = c10;
+            if constexpr (KH == 2 && KW == 2) s_c[3] = c11;
+        }
+        __syncthreads();
+
+        const float2 c00 = s_c[0];
+        float2 c01 = make_float2(1.0f, 0.0f);
+        float2 c10 = make_float2(1.0f, 0.0f);
+        float2 c11 = make_float2(1.0f, 0.0f);
+        if constexpr (KW == 2) c01 = s_c[1];
+        if constexpr (KH == 2) c10 = s_c[2];
+        if constexpr (KH == 2 && KW == 2) c11 = s_c[3];
+
+        const float *y_plane = y + bc * hw;
+        float *out_plane = out + bc * out_plane_stride;
+
+        for (I th = static_cast<I>(blockIdx.y); th < tiles_h; th += static_cast<I>(gridDim.y)) {
+            const I h = th * BH + ty;
+            if (h >= H) continue;
+            const float *y_row = y_plane + h * W;
+            float *out_row0 = out_plane + (h * S) * Ws;
+
+            for (I tw = static_cast<I>(blockIdx.x); tw < tiles_w; tw += static_cast<I>(gridDim.x)) {
+                const I w = tw * BW + tx;
+                const bool in_bounds = (w < W);
+                float yi = 0.0f, v00 = 0.0f, v01 = 0.0f, v10 = 0.0f, v11 = 0.0f;
+                if (in_bounds) {
+                    yi = y_row[w];
+                    const float y_lo = isfinite(yi) ? yi : 0.0f;
+                    v00 = __fmaf_rn(yi, c00.x, __fmul_rn(y_lo, c00.y));
+                    if constexpr (KW == 2) v01 = __fmaf_rn(yi, c01.x, __fmul_rn(y_lo, c01.y));
+                    else v01 = yi;
+                    if constexpr (KH == 2) v10 = __fmaf_rn(yi, c10.x, __fmul_rn(y_lo, c10.y));
+                    else v10 = yi;
+                    if constexpr (KH == 2 && KW == 2) v11 = __fmaf_rn(yi, c11.x, __fmul_rn(y_lo, c11.y));
+                    else v11 = yi;
+                }
+
+                if constexpr (S == 2) {
+                    if (in_bounds) {
+                        reinterpret_cast<float2 *>(out_row0)[w] = make_float2(v00, v01);
+                        reinterpret_cast<float2 *>(out_row0 + Ws)[w] = make_float2(v10, v11);
+                    }
+                } else if constexpr (S == 4) {
+                    if (in_bounds) {
+                        reinterpret_cast<float4 *>(out_row0)[w] = make_float4(v00, v01, yi, yi);
+                        reinterpret_cast<float4 *>(out_row0 + Ws)[w] = make_float4(v10, v11, yi, yi);
+                        const float4 y4 = make_float4(yi, yi, yi, yi);
+                        reinterpret_cast<float4 *>(out_row0 + 2 * Ws)[w] = y4;
+                        reinterpret_cast<float4 *>(out_row0 + 3 * Ws)[w] = y4;
+                    }
+                } else {
+                    const I col_base = (tw * BW) * 3;
+                    const int valid_cols = static_cast<int>(min(I(BW * 3), Ws - col_base));
+                    s_row_s3[ty][tx * 3 + 0] = v00;
+                    s_row_s3[ty][tx * 3 + 1] = v01;
+                    s_row_s3[ty][tx * 3 + 2] = yi;
+                    __syncwarp();
+                    float *dst0 = out_row0 + col_base;
+                    #pragma unroll
+                    for (int col = tx; col < BW * 3; col += BW) {
+                        if (col < valid_cols) dst0[col] = s_row_s3[ty][col];
+                    }
+                    __syncwarp();
+                    s_row_s3[ty][tx * 3 + 0] = v10;
+                    s_row_s3[ty][tx * 3 + 1] = v11;
+                    s_row_s3[ty][tx * 3 + 2] = yi;
+                    __syncwarp();
+                    float *dst1 = out_row0 + Ws + col_base;
+                    #pragma unroll
+                    for (int col = tx; col < BW * 3; col += BW) {
+                        if (col < valid_cols) dst1[col] = s_row_s3[ty][col];
+                    }
+                    __syncwarp();
+                    s_row_s3[ty][tx * 3 + 0] = yi;
+                    s_row_s3[ty][tx * 3 + 1] = yi;
+                    s_row_s3[ty][tx * 3 + 2] = yi;
+                    __syncwarp();
+                    float *dst2 = out_row0 + 2 * Ws + col_base;
+                    #pragma unroll
+                    for (int col = tx; col < BW * 3; col += BW) {
+                        if (col < valid_cols) dst2[col] = s_row_s3[ty][col];
+                    }
+                    __syncwarp();
+                }
             }
         }
     }
@@ -427,15 +543,39 @@ __global__ void polyphase_local_tiled_kernel(
     }
 }
 
+template <int S, int KH, int KW>
+cudaError_t launch_pointwise_t(
+    const float *y, const float *weight, const float *bias, float eps,
+    float *out, I B, I C, I H, I W, I kb, I kc, cudaStream_t stream) {
+    constexpr int BW = 32;
+    constexpr int BH = 8;
+    const I tiles_w = (W + BW - 1) / BW;
+    const I tiles_h = (H + BH - 1) / BH;
+    const I total_planes = B * C;
+    dim3 block(BW, BH, 1);
+    dim3 grid(
+        static_cast<unsigned>(std::min<I>(tiles_w, 65535)),
+        static_cast<unsigned>(std::min<I>(tiles_h, 65535)),
+        static_cast<unsigned>(std::min<I>(total_planes, 65535)));
+    polyphase_local_pointwise_kernel<S, KH, KW><<<grid, block, 0, stream>>>(
+        y, weight, bias, eps, out, B, C, H, W, kb, kc);
+    return cudaGetLastError();
+}
+
 template <int S>
 cudaError_t launch_local_t(
     const float *y, const float *weight, const float *bias, float eps,
     float *out, I B, I C, I H, I W, I kb, I kc, int kh, int kw, cudaStream_t stream) {
     if (kh <= 2 && kw <= 2) {
-        const I n = B * C * H * W;
-        const int blocks = static_cast<int>(std::min<I>((n + 255) / 256, 65535));
-        polyphase_local_pointwise_kernel<S><<<blocks, 256, 0, stream>>>(
-            y, weight, bias, eps, out, n, C, H, W, kb, kc, kh, kw);
+        if (kh == 2 && kw == 2)
+            return launch_pointwise_t<S, 2, 2>(y, weight, bias, eps, out, B, C, H, W, kb, kc, stream);
+        if (kh == 1 && kw == 1)
+            return launch_pointwise_t<S, 1, 1>(y, weight, bias, eps, out, B, C, H, W, kb, kc, stream);
+        if (kh == 1 && kw == 2)
+            return launch_pointwise_t<S, 1, 2>(y, weight, bias, eps, out, B, C, H, W, kb, kc, stream);
+        if (kh == 2 && kw == 1)
+            return launch_pointwise_t<S, 2, 1>(y, weight, bias, eps, out, B, C, H, W, kb, kc, stream);
+        return cudaErrorInvalidValue;
     } else {
         constexpr int BH = 8;
         constexpr int BW = 32;

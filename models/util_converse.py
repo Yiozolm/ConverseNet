@@ -298,14 +298,23 @@ class Converse2D(nn.Module):
         differentiable = torch.is_grad_enabled() and any(
             t.requires_grad for t in (x, self.weight, self.bias))
         backend = (os.environ.get("CONVERSE2D_BACKEND", "") or self.backend).lower()
+        polyphase_enabled = (
+            os.environ.get("CONVERSE2D_POLYPHASE", "").strip().lower()
+            not in ("0", "off", "false", "none")
+        )
         if (x.dtype == torch.float32
-                and type(self.scale) is int and self.scale == 2 and self.variant == "v7"
+                and type(self.scale) is int and self.scale in (2, 3, 4) and self.variant == "v7"
                 and type(self.padding) is int and self.padding >= 0
                 and isinstance(self.eps, (int, float))
                 and 1.1754943508222875e-38 <= self.eps <= 3.4028234663852886e38
                 and x.ndim == 4 and x.is_cuda and backend in ("auto", "cuda")
-                and self.weight.ndim == 4 and self.weight.shape[-2:] == (2, 2)
+                and x.layout == torch.strided
+                and self.weight.layout == torch.strided and self.bias.layout == torch.strided
+                and self.weight.ndim == 4
+                and 1 <= self.weight.shape[-2] <= 2 and 1 <= self.weight.shape[-1] <= 2
                 and not differentiable
+                and polyphase_enabled
+                and not torch.is_autocast_enabled("cuda")
                 and (self.padding == 0 or (
                     self.padding_mode in ("replicate", "reflect", "circular", "constant")
                     and self.padding <= min(x.shape[-2:])
@@ -314,12 +323,15 @@ class Converse2D(nn.Module):
             # The training schema is registered only in CUDA builds. A CPU-only
             # extension's nearest fallback still uses FFTs and cannot skip pad.
             if (_HAS_CONVERSE2D_EXT and hasattr(torch.ops.converse2d, "_training_full_spectral")
-                    and hasattr(torch.ops.converse2d, "_nearest_k2_s2")):
-                # Each LR pixel independently produces its own 2x2 block.
-                # Padding followed by cropping whole blocks cancels exactly.
-                # The inference result is now contiguous instead of a crop view.
-                return torch.ops.converse2d._nearest_k2_s2(
-                    x, self.weight, self.bias, float(self.eps), self.variant)
+                    and hasattr(torch.ops.converse2d, "_nearest_forward")
+                    and not (hasattr(torch.ops.converse2d, "_inference_path")
+                             and torch.ops.converse2d._inference_path() == "legacy")):
+                # Polyphase Path A1 (s in {2,3,4}, kh <= 2, kw <= 2): all active
+                # polyphase offsets are (0, 0), so each LR pixel independently
+                # produces its own s x s block. Valid padding followed by cropping
+                # whole blocks cancels exactly; the output is contiguous (offset 0).
+                return torch.ops.converse2d._nearest_forward(
+                    x, self.weight, self.bias, int(self.scale), float(self.eps), self.variant)
         if (type(self.scale) is int and self.scale == 1 and self.variant == "v7"
                 and type(self.padding) is int and x.ndim == 4
                 and 0 < self.padding <= min(x.shape[-2:]) and x.is_cuda
@@ -368,22 +380,11 @@ class Converse2D(nn.Module):
             use_cuda_backend = _can_use_cuda_backend()
 
         if use_cuda_backend:
-            explicit_nearest = (x.dtype == torch.float32
-                and type(self.scale) is int and self.scale == 2 and self.variant == "v7"
-                and self.weight.ndim == 4 and self.weight.shape[-2:] == (2, 2)
-                and not differentiable
-                and hasattr(torch.ops.converse2d, "_nearest_k2_s2"))
-            if explicit_nearest:
-                # Padding was applied above. Preserve the existing crop below;
-                # only this caller establishes the exact nearest-prior contract.
-                out = torch.ops.converse2d._nearest_k2_s2(
-                    x, self.weight, self.bias, float(self.eps), self.variant)
-            elif (type(self.scale) is int and self.variant == "v7"
+            if (type(self.scale) is int and self.variant == "v7"
                   and hasattr(torch.ops.converse2d, "_nearest_forward")
-                  and ((not differentiable and not torch.is_grad_enabled()
-                        and self.scale in (2, 3, 4)
-                        and (x.dtype == torch.float32 or self.scale in (2, 3)))
-                       or (self.scale in (2, 3) and not differentiable)
+                  and ((not differentiable and self.scale in (2, 3, 4)
+                        and (x.dtype == torch.float32
+                             or (not torch.is_grad_enabled() and self.scale in (2, 3))))
                        or (self.scale in (2, 3)
                            and hasattr(torch.ops.converse2d, "_training_path")
                            and torch.ops.converse2d._training_path() != "full"))):

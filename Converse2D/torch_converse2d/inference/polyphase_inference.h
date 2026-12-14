@@ -28,6 +28,14 @@ namespace converse2d::inference {
 at::Tensor polyphase_nearest(const at::Tensor &x, const at::Tensor &weight,
                              const at::Tensor &bias, int64_t scale, double eps);
 
+#ifdef CONVERSE2D_WITH_CUDA
+// Shared Path A1 pointwise CUDA entry (kh <= 2, kw <= 2, scale in {2, 3, 4},
+// normal-range FP32 eps). Used by both polyphase_nearest and the compatibility
+// _nearest_k2_s2 entry point.
+at::Tensor polyphase_pointwise_cuda(const at::Tensor &x, const at::Tensor &weight,
+                                    const at::Tensor &bias, int64_t scale, double eps);
+#endif
+
 // Clear cached low-resolution Form 1 transfer entries (invoked by clear_cache()).
 void clear_polyphase_cache();
 

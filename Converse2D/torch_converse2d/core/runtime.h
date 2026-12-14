@@ -26,6 +26,7 @@ namespace converse2d::runtime {
 enum class Path : int { Legacy = 0, Folded = 1, Fixed = 2 };
 Path path();
 std::string set_path(const std::string &name); // returns the previous name
+std::string path_name();
 
 // CONVERSE2D_TRAINING_PATH (read at first use; `_set_training_path` overrides):
 //   half    (default) half-spectrum training with Tier H1 + Tier H2 cuFFTDx

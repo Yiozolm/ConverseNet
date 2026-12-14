@@ -149,6 +149,8 @@ class USRNetCUDAGraph:
                               t.is_neg(), t.is_conj()) for t in tensors)
         flags = (os.environ.get("CONVERSE2D_BACKEND", ""),
                  os.environ.get("CONVERSE2D_INFERENCE_PATH", ""),
+                 torch.ops.converse2d._inference_path()
+                 if hasattr(torch.ops.converse2d, "_inference_path") else "",
                  os.environ.get("CONVERSE2D_PERIPHERAL_FUSION", ""),
                  os.environ.get("CONVERSE2D_PERIPHERAL_RECOMPUTE", ""),
                  os.environ.get("CONVERSE2D_L2_SLAB_BUDGET", ""),

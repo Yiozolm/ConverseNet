@@ -36,7 +36,6 @@ CUDA_SOURCES = (
     'core/cufftdx_row_tma.cu',
     'inference/spectral_inference.cu',
     'inference/psf_tables.cu',
-    'inference/nearest_k2_s2.cu',
     'inference/polyphase_kernels.cu',
     'inference/cufftdx_infer_s1_fused.cu',
     'inference/cufftdx_infer_s1_fused_mixed.cu',
