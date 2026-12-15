@@ -1,4 +1,5 @@
 """Production native CUDA polyphase training accuracy, gradient mask, higher-order, and routing gates."""
+import math
 import os
 import unittest
 from unittest.mock import patch
@@ -160,15 +161,315 @@ class PolyphaseTrainingCUDA(CUDATestCase):
             grads = torch.autograd.grad(out, (y_nc, w, b), g_big[..., ::2])
             self.assertTrue(all(torch.isfinite(t).all() for t in grads))
 
-            # Higher-order (create_graph=True) second derivative check
-            y2 = torch.randn(1, 2, 8, 8, device="cuda", requires_grad=True)
-            w2 = (torch.randn(1, 2, 5, 5, device="cuda") * 0.2).requires_grad_(True)
-            b2 = torch.randn(1, 2, 1, 1, device="cuda", requires_grad=True)
-            out2 = ops._nearest_forward(y2, w2, b2, 4, 1e-5, "v7")
-            gy, gw, gb = torch.autograd.grad(out2.square().mean(), (y2, w2, b2), create_graph=True)
-            h_loss = gy.square().sum() + gw.square().sum() + gb.square().sum()
-            hy, hw, hb = torch.autograd.grad(h_loss, (y2, w2, b2))
-            self.assertTrue(all(torch.isfinite(t).all() for t in (hy, hw, hb)))
+            # Higher-order (create_graph=True) exact 2nd-derivative parity across
+            # contiguous, non-contiguous, strided, lazy-neg, leaf & non-leaf inputs,
+            # partial masks, and both Form 1 and Form 2b routes.
+            for env_mode in ("force", "form2b"):
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": env_mode}):
+                    for layout in ("contig", "nc_w", "nc_b", "neg_w", "neg_b", "nc_x", "neg_x",
+                                   "nonleaf_nc_w", "nonleaf_neg_w", "nonleaf_neg_b"):
+                        with self.subTest(higher_order=(env_mode, layout)):
+                            torch.manual_seed(72101)
+                            x_base = torch.randn(1, 2, 8, 8, device="cuda")
+                            w_base = torch.randn(1, 2, 5, 5, device="cuda") * 0.2
+                            b_base = torch.randn(1, 2, 1, 1, device="cuda")
+
+                            def _run_2nd(use_cuda_op):
+                                if layout == "nonleaf_nc_w":
+                                    xl = x_base.clone().requires_grad_(True)
+                                    wl = w_base.clone().requires_grad_(True)
+                                    bl = b_base.clone().requires_grad_(True)
+                                    xv, wv, bv = xl, wl.transpose(-1, -2), bl
+                                elif layout == "nonleaf_neg_w":
+                                    xl = x_base.clone().requires_grad_(True)
+                                    wl = w_base.clone().requires_grad_(True)
+                                    bl = b_base.clone().requires_grad_(True)
+                                    xv, wv, bv = xl, torch._neg_view(wl), bl
+                                elif layout == "nonleaf_neg_b":
+                                    xl = x_base.clone().requires_grad_(True)
+                                    wl = w_base.clone().requires_grad_(True)
+                                    bl = b_base.clone().requires_grad_(True)
+                                    xv, wv, bv = xl, wl, torch._neg_view(bl)
+                                else:
+                                    xv, wv, bv = x_base.clone(), w_base.clone(), b_base.clone()
+                                    if layout == "nc_w":
+                                        wv = wv.transpose(-1, -2)
+                                    elif layout == "nc_b":
+                                        bv = torch.stack((bv, bv), -1)[..., 0]
+                                    elif layout == "neg_w":
+                                        wv = torch._neg_view(wv)
+                                    elif layout == "neg_b":
+                                        bv = torch._neg_view(bv)
+                                    elif layout == "nc_x":
+                                        xv = xv.transpose(-1, -2)
+                                    elif layout == "neg_x":
+                                        xv = torch._neg_view(xv)
+                                    xl = xv.detach().requires_grad_(True)
+                                    wl = wv.detach().requires_grad_(True)
+                                    bl = bv.detach().requires_grad_(True)
+                                    xv, wv, bv = xl, wl, bl
+                                if use_cuda_op:
+                                    out2 = ops._nearest_forward(xv, wv, bv, 4, 1e-5, "v7")
+                                else:
+                                    out2 = converse2d_fp32(
+                                        xv, xv.repeat_interleave(4, -2).repeat_interleave(4, -1),
+                                        wv, bv, 4, 1e-5,
+                                    )
+                                gy, gw, gb = torch.autograd.grad(
+                                    out2.square().mean(), (xl, wl, bl), create_graph=True
+                                )
+                                h_loss = gy.square().sum() + gw.square().sum() + gb.square().sum()
+                                return torch.autograd.grad(h_loss, (xl, wl, bl))
+
+                            ref_h = _run_2nd(False)
+                            got_h = _run_2nd(True)
+                            for got_t, ref_t in zip(got_h, ref_h):
+                                self.assertTrue(torch.isfinite(got_t).all())
+                                torch.testing.assert_close(got_t, ref_t, atol=2e-4, rtol=2e-4)
+
+            # Partial gradient masks with combined non-contiguous + lazy-neg under create_graph=True
+            for mask in ((True, False, False), (False, True, False), (False, False, True),
+                         (True, True, False), (False, True, True)):
+                with self.subTest(higher_order_mask=mask):
+                    y2 = torch._neg_view(torch.randn(1, 2, 8, 8, device="cuda").transpose(-1, -2)).detach().requires_grad_(mask[0])
+                    w2 = torch._neg_view(torch.randn(1, 2, 5, 5, device="cuda").transpose(-1, -2) * 0.2).detach().requires_grad_(mask[1])
+                    b2 = torch._neg_view(torch.stack((torch.randn(1, 2, 1, 1, device="cuda"),) * 2, -1)[..., 0]).detach().requires_grad_(mask[2])
+                    out2 = ops._nearest_forward(y2, w2, b2, 4, 1e-5, "v7")
+                    req = [t for t, m in zip((y2, w2, b2), mask) if m]
+                    gs = torch.autograd.grad(out2.square().mean(), req, create_graph=True)
+                    hs = torch.autograd.grad(sum(t.square().sum() for t in gs), req)
+                    self.assertTrue(all(torch.isfinite(t).all() for t in hs))
+
+    def test_spectral_zero_and_near_zero_form2b_error_gate(self):
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+
+        def _profile_cuda(fn):
+            torch.cuda.synchronize()
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                out = fn()
+                torch.cuda.synchronize()
+            return out, {
+                e.name for e in prof.events()
+                if e.device_type == torch.autograd.DeviceType.CUDA
+            }
+
+        # 1. Verify well-conditioned kernel stays on Form 1 while spectral-zero gates to Form 2b.
+        torch.manual_seed(74001)
+        y64 = torch.randn(1, 4, 64, 64, device=device, requires_grad=True)
+        w_good = (torch.randn(1, 4, 7, 7, device=device) * 0.2).requires_grad_(True)
+        b_good = torch.zeros(1, 4, 1, 1, device=device, requires_grad=True)
+        g_s3 = torch.randn(1, 4, 192, 192, device=device)
+        _, names_good = _profile_cuda(
+            lambda: torch.autograd.grad(ops._nearest_forward(y64, w_good, b_good, 3, 1e-5, "v7"),
+                                        (y64, w_good, b_good), g_s3)
+        )
+        self.assertTrue(any("train_col_fwd_kernel" in n for n in names_good), sorted(names_good))
+        self.assertFalse(any("form2b" in n for n in names_good), sorted(names_good))
+
+        w_box6 = torch.full((1, 4, 6, 6), 1.0 / 36.0, device=device, requires_grad=True)
+        b_m40 = torch.full((1, 4, 1, 1), -40.0, device=device, requires_grad=True)
+        _, names_bad = _profile_cuda(
+            lambda: torch.autograd.grad(ops._nearest_forward(y64, w_box6, b_m40, 3, 1e-8, "v7"),
+                                        (y64, w_box6, b_m40), g_s3)
+        )
+        self.assertTrue(any("poly_train_form2b_fwd_spectral_kernel" in n for n in names_bad), sorted(names_bad))
+        self.assertTrue(any("poly_train_form2b_bwd_spectral_kernel" in n for n in names_bad), sorted(names_bad))
+        self.assertFalse(any("train_col_fwd_kernel" in n for n in names_bad), sorted(names_bad))
+
+        # 2. All 4 weak-reg spectral-zero stress regimes x 8 seeds = 32 cases (out, dy, dk, db).
+        w_2tap = torch.zeros(1, 4, 5, 5, device=device)
+        w_2tap[:, :, 0, 0] = 0.5
+        w_2tap[:, :, 4, 4] = 0.5
+        stress_cases = [
+            ("s2_k6_96_box", 2, 96, 96, torch.full((1, 4, 6, 6), 1.0 / 36.0, device=device)),
+            ("s2_k4_64_box", 2, 64, 64, torch.full((1, 4, 4, 4), 1.0 / 16.0, device=device)),
+            ("s3_k6_64_box", 3, 64, 64, torch.full((1, 4, 6, 6), 1.0 / 36.0, device=device)),
+            ("s4_k5_64_2tap", 4, 64, 64, w_2tap),
+        ]
+        with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "force"}):
+            for cname, s, H, W, w in stress_cases:
+                with self.subTest(stress=cname):
+                    rows = {lbl: [] for lbl in ("out", "dy", "dk", "db")}
+                    for seed in range(SEEDED_MIN_SEEDS):
+                        torch.manual_seed(74100 + s * 100 + seed)
+                        y = torch.randn(1, 4, H, W, device=device)
+                        b = torch.full((1, 4, 1, 1), -40.0, device=device)
+                        g = torch.randn(1, 4, H * s, W * s, device=device)
+                        hi = self._run_vjp(
+                            lambda yt, wt, bt: converse2d_reference(
+                                yt, yt.repeat_interleave(s, -2).repeat_interleave(s, -1), wt, bt, s, 1e-8
+                            ),
+                            y, w, b, g, torch.float64,
+                        )
+                        bs = self._run_vjp(
+                            lambda yt, wt, bt: converse2d_fp32(
+                                yt, yt.repeat_interleave(s, -2).repeat_interleave(s, -1), wt, bt, s, 1e-8
+                            ),
+                            y, w, b, g, torch.float32,
+                        )
+                        gt = self._run_vjp(
+                            lambda yt, wt, bt: ops._nearest_forward(yt, wt, bt, s, 1e-8, "v7"),
+                            y, w, b, g, torch.float32,
+                        )
+                        for idx, lbl in enumerate(("out", "dy", "dk", "db")):
+                            rows[lbl].append(comparison(gt[idx], bs[idx], hi[idx], regime="weak"))
+                    for lbl in ("out", "dy", "dk", "db"):
+                        verdict = seeded_comparison(rows[lbl], regime="weak")
+                        self.assertTrue(verdict["passed"], f"{cname} {lbl}: {verdict}")
+                    for lbl in ("out", "dy"):
+                        med_rel = sorted(r["candidate"]["rel_l2"] for r in rows[lbl])[SEEDED_MIN_SEEDS // 2]
+                        self.assertLess(med_rel, 1e-6, f"{cname} {lbl} med_rel={med_rel}")
+
+            # 3. Irrational-angle zero, 2D diagonal zero, near-zero, normal-reg spectral zero,
+            #    non-dx general cuFFT (36x36) spectral zero, mixed-bias kc=1, w=0, and w=1e20.
+            c3 = float(-2.0 * math.cos(2.0 * math.pi * 3.0 / 64.0))
+            k1 = torch.tensor([1.0, 1.0, c3, c3, 1.0, 1.0], device=device) / 6.0
+            k_irr = (k1[:, None] * k1[None, :]).view(1, 1, 6, 6)
+            k_diag = torch.zeros(1, 1, 6, 6, device=device)
+            k_diag[:, :, 0:2, 0:2] = 0.25
+            k_diag[:, :, 4:6, 4:6] = -0.25
+            k_near = torch.full((1, 2, 6, 6), 1.0 / 36.0, device=device)
+            k_near[:, :, 3, 3] += 1e-4
+            b_m40_2 = torch.full((1, 2, 1, 1), -40.0, device=device)
+            b_zero_2 = torch.zeros(1, 2, 1, 1, device=device)
+            b_mix_2 = torch.tensor([5.0, -40.0], device=device).view(1, 2, 1, 1)
+            extra_cases = [
+                ("irrational_k6_64", 2, 64, 64, k_irr, b_m40_2, 1e-8, "weak"),
+                ("diag_k6_96", 2, 96, 96, k_diag, b_m40_2, 1e-8, "weak"),
+                ("near_zero_96", 2, 96, 96, k_near, b_m40_2, 1e-8, "weak"),
+                ("box6_normal_reg", 2, 96, 96, torch.full((1, 2, 6, 6), 1.0 / 36.0, device=device), b_zero_2, 1e-5, "normal"),
+                ("box6_nondx_36", 2, 36, 36, torch.full((1, 2, 6, 6), 1.0 / 36.0, device=device), b_m40_2, 1e-8, "weak"),
+                ("mixed_bias_kc1", 2, 96, 96, torch.full((1, 1, 6, 6), 1.0 / 36.0, device=device), b_mix_2, 1e-8, "weak"),
+                ("zero_weight_s3", 3, 32, 32, torch.zeros(1, 2, 5, 5, device=device), b_zero_2, 1e-5, "normal"),
+            ]
+            for tag, s, H, W, w, b, eps, regime in extra_cases:
+                with self.subTest(extra=tag):
+                    torch.manual_seed(74500 + H + s)
+                    y = torch.randn(1, 2, H, W, device=device)
+                    g = torch.randn(1, 2, H * s, W * s, device=device)
+                    hi = self._run_vjp(
+                        lambda yt, wt, bt: converse2d_reference(
+                            yt, yt.repeat_interleave(s, -2).repeat_interleave(s, -1), wt, bt, s, eps
+                        ),
+                        y, w, b, g, torch.float64,
+                    )
+                    bs = self._run_vjp(
+                        lambda yt, wt, bt: converse2d_fp32(
+                            yt, yt.repeat_interleave(s, -2).repeat_interleave(s, -1), wt, bt, s, eps
+                        ),
+                        y, w, b, g, torch.float32,
+                    )
+                    gt = self._run_vjp(
+                        lambda yt, wt, bt: ops._nearest_forward(yt, wt, bt, s, eps, "v7"),
+                        y, w, b, g, torch.float32,
+                    )
+                    for idx, lbl in enumerate(("out", "dy", "dk", "db")):
+                        row = comparison(gt[idx], bs[idx], hi[idx], regime=regime)
+                        self.assertTrue(row["passed"], f"{tag} {lbl}: {row}")
+
+            # Extreme finite weight (w=1e20) must route safely to double Form 2b without NaN/Inf.
+            y_s = torch.randn(1, 1, 8, 8, device=device, requires_grad=True)
+            w_h = torch.full((1, 1, 3, 3), 1e20, device=device, requires_grad=True)
+            b_s = torch.zeros(1, 1, 1, 1, device=device, requires_grad=True)
+            o_h = ops._nearest_forward(y_s, w_h, b_s, 3, 1e-5, "v7")
+            gh = torch.autograd.grad(o_h.sum(), (y_s, w_h, b_s))
+            self.assertTrue(torch.isfinite(o_h).all() and all(torch.isfinite(t).all() for t in gh))
+
+    def test_form2b_direct_shapes_masks_and_cuda_graph_capture(self):
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+
+        # 1. Direct Form 2b seeded accuracy on cuFFTDx + general cuFFT + H>256 + odd/rect/broadcast.
+        with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "form2b"}):
+            configs = [
+                (2, 2, 4, 48, 64, 7, 7, 1, 4),   # cuFFTDx s=2 kh=7 (has_p2)
+                (3, 2, 4, 32, 48, 6, 7, 1, 1),   # cuFFTDx s=3 rect + kc=1
+                (4, 2, 4, 32, 32, 7, 7, 1, 4),   # cuFFTDx s=4
+                (2, 2, 4, 17, 23, 5, 6, 2, 1),   # general cuFFT odd + kb=B, kc=1
+                (3, 1, 2, 260, 16, 5, 5, 1, 2),  # general cuFFT H > MAX_TH_SMEM (256)
+                (4, 2, 3, 13, 17, 5, 5, 2, 3),   # general cuFFT odd s=4
+            ]
+            for cid, (s, B, C, H, W, kh, kw, kb, kc) in enumerate(configs):
+                with self.subTest(f2b_cfg=(s, H, W, kh, kw, kb, kc)):
+                    rows = {lbl: [] for lbl in ("out", "dy", "dk", "db")}
+                    for seed in range(SEEDED_MIN_SEEDS):
+                        torch.manual_seed(75000 + cid * 100 + seed)
+                        y = torch.randn(B, C, H, W, device=device)
+                        w = torch.randn(kb, kc, kh, kw, device=device) * 0.2
+                        b = torch.randn(1, C, 1, 1, device=device)
+                        g = torch.randn(B, C, H * s, W * s, device=device)
+                        hi = self._run_vjp(
+                            lambda yt, wt, bt: converse2d_reference(
+                                yt, yt.repeat_interleave(s, -2).repeat_interleave(s, -1), wt, bt, s, 1e-5
+                            ),
+                            y, w, b, g, torch.float64,
+                        )
+                        bs = self._run_vjp(
+                            lambda yt, wt, bt: converse2d_fp32(
+                                yt, yt.repeat_interleave(s, -2).repeat_interleave(s, -1), wt, bt, s, 1e-5
+                            ),
+                            y, w, b, g, torch.float32,
+                        )
+                        gt = self._run_vjp(
+                            lambda yt, wt, bt: ops._nearest_forward(yt, wt, bt, s, 1e-5, "v7"),
+                            y, w, b, g, torch.float32,
+                        )
+                        for idx, lbl in enumerate(("out", "dy", "dk", "db")):
+                            rows[lbl].append(comparison(gt[idx], bs[idx], hi[idx], regime="normal"))
+                    for lbl in ("out", "dy", "dk", "db"):
+                        verdict = seeded_comparison(rows[lbl], regime="normal")
+                        self.assertTrue(verdict["passed"], f"{lbl}: {verdict}")
+
+            # 2. All 7 gradient masks in Form 2b (both cuFFTDx and general cuFFT)
+            for s, H, W in ((2, 32, 32), (3, 17, 21), (4, 32, 32)):
+                torch.manual_seed(75900 + s)
+                y = torch.randn(2, 3, H, W, device=device)
+                w = torch.randn(1, 3, 7, 5, device=device) * 0.2
+                b = torch.randn(1, 3, 1, 1, device=device)
+                g = torch.randn(2, 3, H * s, W * s, device=device)
+                ref = self._run_vjp(
+                    lambda yt, wt, bt: ops._nearest_forward(yt, wt, bt, s, 1e-5, "v7"),
+                    y, w, b, g, torch.float32,
+                )
+                for mask in ((True, False, False), (False, True, False), (False, False, True),
+                             (True, True, False), (True, False, True), (False, True, True)):
+                    yt = y.detach().clone().requires_grad_(mask[0])
+                    wt = w.detach().clone().requires_grad_(mask[1])
+                    bt = b.detach().clone().requires_grad_(mask[2])
+                    out = ops._nearest_forward(yt, wt, bt, s, 1e-5, "v7")
+                    req = [t for t, m in zip((yt, wt, bt), mask) if m]
+                    grads = torch.autograd.grad(out, req, g)
+                    j = 0
+                    for idx, m in enumerate(mask):
+                        if m:
+                            torch.testing.assert_close(grads[j], ref[idx + 1], atol=1e-6, rtol=1e-6)
+                            j += 1
+
+        # 3. CUDA Graph capture of forward in auto mode must NOT sync D2H (routes cleanly to Form 2b).
+        xg = torch.randn(1, 4, 32, 32, device=device, requires_grad=True)
+        wg = (torch.randn(1, 4, 5, 5, device=device) * 0.2).requires_grad_(True)
+        bg = torch.randn(1, 4, 1, 1, device=device, requires_grad=True)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            _ = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out_g = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
+        with torch.no_grad():
+            xg.add_(0.25)
+        graph.replay()
+        torch.cuda.synchronize()
+        with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "form2b"}):
+            out_e = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
+        self.assertTrue(torch.equal(out_g.detach(), out_e.detach()))
+        graph.reset()
 
     def test_usrnet_short_adam_trajectory_parity(self):
         from models.converse_usrnet import ConverseUSRNet

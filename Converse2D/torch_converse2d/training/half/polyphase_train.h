@@ -59,11 +59,41 @@ cudaError_t launch_spectral_backward_fused(
 
 cudaError_t launch_finalize_grads(
     const float *weight, const float *bias,
-    const double *t1_buf, const double *dlam_buf,
+    const double *t1_buf, const double2 *t1_p_buf, const double *dlam_buf,
     const double2 *np_buf, const double2 *qdp_buf,
     float *dk_out, float *db_out,
     int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
     bool need_k, bool need_b, cudaStream_t stream);
+
+// Form 2b (unconditionally stable at spectral zeros / near-zeros, 53-bit double phase DFT):
+cudaError_t launch_form2b_fwd_spectral(
+    const float2 *Y_spec, const float *weight, const float *bias, double eps,
+    float2 *phase_spec_out,
+    int chunk_planes, int plane_offset, int C, int H, int W,
+    int kb, int kc, int kh, int kw, int scale, bool col_major, cudaStream_t stream);
+
+cudaError_t launch_form2b_interleave_add(
+    const float *y, const float *phase_sp, float *out,
+    int chunk_planes, int plane_offset, int H, int W, int scale, cudaStream_t stream);
+
+cudaError_t launch_form2b_deinterleave_g(
+    const float *g, float *g_phases_out, float *dy_skip_out,
+    int chunk_planes, int plane_offset, int H, int W, int scale,
+    bool need_y, cudaStream_t stream);
+
+cudaError_t launch_form2b_bwd_spectral(
+    const float2 *G_spec, const float2 *Y_spec,
+    const float *weight, const float *bias, double eps,
+    float2 *dY_out, double2 *Z_out,
+    double *dlam_buf, double2 *np_buf, double2 *qdp_buf,
+    int chunk_planes, int plane_offset, int C, int H, int W,
+    int kb, int kc, int kh, int kw, int scale,
+    bool col_major, bool need_y, bool need_k, bool need_b, cudaStream_t stream);
+
+cudaError_t launch_form2b_bwd_t1(
+    const float2 *G_spec, const double2 *Z_buf, double2 *t1_p_buf,
+    int chunk_planes, int plane_offset, int C, int H, int W,
+    int kb, int kc, int scale, bool col_major, cudaStream_t stream);
 
 cudaError_t launch_row_r2c(
     const float *in, float2 *spec, int planes, int H, int W, cudaStream_t stream);
@@ -74,6 +104,14 @@ cudaError_t launch_row_c2r(
 cudaError_t launch_row_c2r_add(
     const float2 *spec, const float *skip, float *out, int planes, int H, int W,
     cudaStream_t stream);
+
+cudaError_t launch_col_fft_fwd(
+    const float2 *in_row_major, float2 *out_col_major,
+    int n_planes, int H, int W, cudaStream_t stream);
+
+cudaError_t launch_col_fft_inv(
+    const float2 *in_col_major, float2 *out_row_major,
+    int n_planes, int H, int W, cudaStream_t stream);
 
 cudaError_t launch_col_train_fwd(
     float2 *spec, float2 *Y_spec_out, const float2 *num, const float *dhat,
