@@ -32,6 +32,7 @@ HOST_SOURCES = (
     'peripheral/pointwise_wgrad.cpp',
 )
 CUDA_SOURCES = (
+    'core/fp32_math.cu',
     'core/mixed_io.cu',
     'core/cufftdx_row_tma.cu',
     'inference/spectral_inference.cu',
