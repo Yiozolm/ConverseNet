@@ -25,5 +25,7 @@ bool launch_inference_alias_fused_taps(const at::Tensor &y,
                                        at::Tensor &out, int64_t H, int64_t W,
                                        int64_t s, bool batch_kernels,
                                        int64_t kh, double output_scale,
-                                       cudaStream_t stream);
+                                       cudaStream_t stream,
+                                       const at::Tensor &tab_lo = at::Tensor(),
+                                       const at::Tensor &twid_lo = at::Tensor());
 #endif

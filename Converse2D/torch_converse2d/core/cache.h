@@ -64,6 +64,8 @@ struct TransferEntry {
     bool inference, is_taps;
     size_t bytes;
     uint64_t last_used; // transfer_clock of the latest lookup that used it
+    Tensor tab_lo{};    // exact IEEE-754 low-half residual of tab (nearest_scale > 1)
+    Tensor twid_lo{};   // exact IEEE-754 low-half residual of twid (nearest_scale > 1)
 };
 
 extern std::list<CacheEntry> cache;

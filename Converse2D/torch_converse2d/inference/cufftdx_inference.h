@@ -55,6 +55,13 @@ void launch_fixed_filter_transfer(const at::Tensor &weight,
 void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
                                     at::Tensor &twid, at::Tensor &uz,
                                     int64_t H, int64_t W, int64_t channels,
-                                    int64_t nearest_scale = 1);
+                                    int64_t nearest_scale = 1,
+                                    at::Tensor *tab_lo = nullptr,
+                                    at::Tensor *twid_lo = nullptr);
+void launch_check_alias_taps_safe_cuda(const at::Tensor &tab, const at::Tensor &twid,
+                                       const at::Tensor &lambda, at::Tensor &needs_df64,
+                                       int64_t kb, int64_t channels,
+                                       int64_t H_lr, int64_t W_lr,
+                                       int64_t scale, int64_t kh);
 #endif
 } // namespace converse2d::inference

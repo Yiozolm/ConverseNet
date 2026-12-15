@@ -11,6 +11,7 @@
 // significant bits) and only G is rounded to FP32: its error is then one
 // rounding instead of the FP32 rounding of FB.
 #include "cufftdx_inference.h"
+#include "../core/fp32_math.cuh"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>
@@ -190,16 +191,29 @@ __global__ void transfer(const float4 *__restrict__ r, const float4 *__restrict_
     gt[i] = make_float2(rounded(mul(real, factor)), rounded(mul(imag, factor)));
 }
 
+__device__ __forceinline__ void store_split_complex(
+    Pair re, Pair im, float2 *hi_dst, float2 *lo_dst, long long idx) {
+    const Pair sr = two_sum(re.hi, re.lo);
+    const Pair si = two_sum(im.hi, im.lo);
+    hi_dst[idx] = make_float2(sr.hi, si.hi);
+    if (lo_dst)
+        lo_dst[idx] = make_float2(sr.lo, si.lo);
+}
+
 // Separable tap tables for on-chip H(u, v) recomputation (odd kh in {3, 5, 7},
 // arbitrary kw), computed in two-component FP32 (no device FP64):
 //   S_a(v) = sum_{b=0..kw-1} w[a, b] exp(-2 pi i v (b - kw/2) / W),
 //   tab[kbc, v] = {S_c, A_1, D_1, ..., A_c, D_c}, c = kh / 2,
 //   A_k = S_{c-k} + S_{c+k},  D_k = (Im(S_{c-k} - S_{c+k}), Re(S_{c+k} - S_{c-k})),
 //   twid[u] = exp(-2 pi i u / H).
+// When tab_lo / twid_lo are non-null, writes exact IEEE-754 low-half residuals
+// for adaptive ~48-bit cancellation refinement in eval_taps_df64_stream.
 __global__ void tap_tables_kernel(const float *__restrict__ weight,
                                   float2 *__restrict__ tab,
                                   float2 *__restrict__ twid,
                                   float2 *__restrict__ uz,
+                                  float2 *__restrict__ tab_lo,
+                                  float2 *__restrict__ twid_lo,
                                   long long nearest_scale,
                                   long long total,
                                   long long channels, long long kernel_channels,
@@ -208,7 +222,7 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < H) {
         const Complex t = twiddle(i, H);
-        twid[i] = make_float2(rounded(t.re), rounded(t.im));
+        store_split_complex(t.re, t.im, twid, twid_lo, i);
     }
     if (uz && i < half) {
         Complex sum{{1.f, 0.f}, {0.f, 0.f}};
@@ -236,15 +250,16 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
         sa[a] = sum;
     }
     float2 *out = tab + i * kh;
-    out[0] = make_float2(rounded(sa[center].re), rounded(sa[center].im));
+    float2 *out_lo = tab_lo ? (tab_lo + i * kh) : nullptr;
+    store_split_complex(sa[center].re, sa[center].im, out, out_lo, 0);
     for (long long k = 1; k <= center; ++k) {
         const long long lo = center - k, hi = center + k;
         const Pair ar = add(sa[lo].re, sa[hi].re);
         const Pair ai = add(sa[lo].im, sa[hi].im);
         const Pair dr = add(sa[lo].im, neg(sa[hi].im));
         const Pair di = add(sa[hi].re, neg(sa[lo].re));
-        out[2 * k - 1] = make_float2(rounded(ar), rounded(ai));
-        out[2 * k] = make_float2(rounded(dr), rounded(di));
+        store_split_complex(ar, ai, out, out_lo, 2 * k - 1);
+        store_split_complex(dr, di, out, out_lo, 2 * k);
     }
 }
 } // namespace
@@ -253,18 +268,39 @@ namespace converse2d::inference {
 void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
                                     at::Tensor &twid, at::Tensor &uz,
                                     int64_t H, int64_t W, int64_t channels,
-                                    int64_t nearest_scale) {
+                                    int64_t nearest_scale,
+                                    at::Tensor *tab_lo, at::Tensor *twid_lo) {
     const int64_t kh = weight.size(2), kw = weight.size(3), half = W / 2 + 1;
     TORCH_CHECK(kh == 3 || kh == 5 || kh == 7,
                 "separable tap tables require odd kh in {3, 5, 7}");
     const int64_t total = weight.size(0) * channels * half;
     const int64_t n = total > H ? total : H;
     auto stream = c10::cuda::getCurrentCUDAStream(weight.get_device());
+    float2 *tab_lo_p = (tab_lo && tab_lo->defined())
+        ? reinterpret_cast<float2 *>(tab_lo->data_ptr()) : nullptr;
+    float2 *twid_lo_p = (twid_lo && twid_lo->defined())
+        ? reinterpret_cast<float2 *>(twid_lo->data_ptr()) : nullptr;
     tap_tables_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
         weight.const_data_ptr<float>(), reinterpret_cast<float2 *>(tab.data_ptr()),
         reinterpret_cast<float2 *>(twid.data_ptr()),
         uz.defined() ? reinterpret_cast<float2 *>(uz.data_ptr()) : nullptr,
+        tab_lo_p, twid_lo_p,
         nearest_scale, total, channels, weight.size(1), kh, kw, H, W, half);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_check_alias_taps_safe_cuda(const at::Tensor &tab, const at::Tensor &twid,
+                                       const at::Tensor &lambda, at::Tensor &needs_df64,
+                                       int64_t kb, int64_t channels,
+                                       int64_t H_lr, int64_t W_lr,
+                                       int64_t scale, int64_t kh) {
+    auto stream = c10::cuda::getCurrentCUDAStream(tab.get_device()).stream();
+    converse2d::taps_detail::launch_check_alias_taps_safe(
+        reinterpret_cast<const float2 *>(tab.const_data_ptr()),
+        reinterpret_cast<const float2 *>(twid.const_data_ptr()),
+        lambda.defined() ? lambda.const_data_ptr<float>() : nullptr,
+        needs_df64.data_ptr<int>(),
+        kb, channels, channels, H_lr, W_lr, scale, kh, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

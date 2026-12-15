@@ -19,6 +19,8 @@ struct TapTables {
     const float *lamv = nullptr;
     int kh = 3;
     const void *uz = nullptr;
+    const void *tab_lo = nullptr;
+    const void *twid_lo = nullptr;
 };
 
 // Compiled s=1 planes (NONE when the build has no cuFFTDx):

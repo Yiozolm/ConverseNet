@@ -150,7 +150,7 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
 
 // Lookup/admit cached separable tap tables {tab, twid, lambda, uz} for odd kh in {3, 5, 7}.
 struct CachedTaps {
-    Tensor tab, twid, lambda, uz;
+    Tensor tab, twid, lambda, uz, tab_lo, twid_lo;
     int kh = 0;
     float min_lambda = 0.f;
     bool defined() const { return tab.defined() && twid.defined() && lambda.defined(); }
@@ -163,10 +163,14 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
     const int64_t kh = weight.size(2), half = W / 2 + 1;
     const size_t uz_bytes =
         nearest_scale > 1 ? static_cast<size_t>(half) * sizeof(c10::complex<float>) : 0;
+    const size_t lo_bytes = nearest_scale > 1
+        ? (static_cast<size_t>(weight.size(0) * channels * half * kh) + static_cast<size_t>(H)) *
+              sizeof(c10::complex<float>)
+        : 0;
     const size_t bytes =
         (static_cast<size_t>(weight.size(0) * channels * half * kh) + static_cast<size_t>(H)) *
             sizeof(c10::complex<float>) +
-        uz_bytes + static_cast<size_t>(channels) * sizeof(float) +
+        uz_bytes + lo_bytes + static_cast<size_t>(channels) * sizeof(float) +
         weight.nbytes() + bias.nbytes();
     TransferEntry ephemeral{Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(), Tensor(),
                             Snapshot(weight), Snapshot(bias), eps, H, W, 0, nearest_scale, false, true, bytes, 0};
@@ -179,13 +183,35 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
             auto tab = at::empty({source.size(0), channels, half, kh}, copt);
             auto twid = at::empty({H}, copt);
             auto uz = nearest_scale > 1 ? at::empty({half}, copt) : Tensor();
-            launch_fixed_filter_tap_tables(source, tab, twid, uz, H, W, channels, nearest_scale);
+            auto tab_lo = nearest_scale > 1 ? at::empty({source.size(0), channels, half, kh}, copt) : Tensor();
+            auto twid_lo = nearest_scale > 1 ? at::empty({H}, copt) : Tensor();
+            launch_fixed_filter_tap_tables(
+                source, tab, twid, uz, H, W, channels, nearest_scale,
+                nearest_scale > 1 ? &tab_lo : nullptr,
+                nearest_scale > 1 ? &twid_lo : nullptr);
+            if ((nearest_scale == 2 || nearest_scale == 3) &&
+                H % nearest_scale == 0 && W % nearest_scale == 0) {
+                const bool capturing_now =
+                    c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+                    c10::cuda::CaptureStatus::None;
+                if (!capturing_now) {
+                    auto flag = at::zeros({1}, source.options().dtype(at::kInt));
+                    launch_check_alias_taps_safe_cuda(
+                        tab, twid, lambda, flag, source.size(0), channels,
+                        H / nearest_scale, W / nearest_scale, nearest_scale, kh);
+                    if (flag.item<int>() == 0) {
+                        tab_lo = Tensor();
+                        twid_lo = Tensor();
+                    }
+                }
+            }
             return TransferEntry{weight, bias, Tensor(), tab, twid, lambda, uz,
-                                 ws, bs, eps, H, W, stream, nearest_scale, inference, true, bytes, now};
+                                 ws, bs, eps, H, W, stream, nearest_scale, inference, true, bytes, now,
+                                 tab_lo, twid_lo};
         });
     if (!hit)
         return {};
-    return {hit->tab, hit->twid, hit->lambda, hit->uz, static_cast<int>(kh), min_lambda};
+    return {hit->tab, hit->twid, hit->lambda, hit->uz, hit->tab_lo, hit->twid_lo, static_cast<int>(kh), min_lambda};
 }
 
 bool aligned16(const void *pointer) {
@@ -223,7 +249,7 @@ CachedTaps ephemeral_tap_tables(const Tensor &weight, const Tensor &bias, double
     auto twid = at::empty({H}, copt);
     auto uz = nearest_scale > 1 ? at::empty({half}, copt) : Tensor();
     launch_fixed_filter_tap_tables(source, tab, twid, uz, H, W, channels, nearest_scale);
-    return {tab, twid, lambda, uz, static_cast<int>(kh)};
+    return {tab, twid, lambda, uz, Tensor(), Tensor(), static_cast<int>(kh)};
 }
 
 Tensor ephemeral_transfer_function(const Tensor &weight, const Tensor &bias,
@@ -290,7 +316,9 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
         const double inv_hw = 1.0 / (static_cast<double>(Hs) * static_cast<double>(Ws));
         if (!launch_inference_alias_fused_taps(
                 fy, fx0, ctaps.tab, ctaps.twid, ctaps.uz, ctaps.lambda, fx,
-                H, W, scale, batch_kernels, ctaps.kh, inv_hw, stream))
+                H, W, scale, batch_kernels, ctaps.kh, inv_hw, stream,
+                (io_dt == MixedDtype::Float32 && nearest) ? ctaps.tab_lo : Tensor(),
+                (io_dt == MixedDtype::Float32 && nearest) ? ctaps.twid_lo : Tensor()))
             return Tensor();
         auto out32 = irfft2_unnormalized(fx, Hs, Ws);
         return io_dt == MixedDtype::Float32 ? out32 : out32.to(x.scalar_type());
@@ -298,9 +326,13 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
 
     const int64_t alias_need = ff::alias_smem(Hs, Ws, scale, nearest);
     const bool has_col_float = alias_need > 0 && (hw.max_smem <= 0 || alias_need <= hw.max_smem);
+    const bool use_df64_taps = (io_dt == MixedDtype::Float32) && nearest &&
+                               ctaps.tab_lo.defined() && ctaps.twid_lo.defined();
     ff::TapTables taps{ctaps.tab.const_data_ptr(), ctaps.twid.const_data_ptr(),
                        ctaps.lambda.const_data_ptr<float>(), ctaps.kh,
-                       nearest ? ctaps.uz.const_data_ptr() : nullptr};
+                       nearest ? ctaps.uz.const_data_ptr() : nullptr,
+                       use_df64_taps ? ctaps.tab_lo.const_data_ptr() : nullptr,
+                       use_df64_taps ? ctaps.twid_lo.const_data_ptr() : nullptr};
 
     // Strict-FP32 s in {2, 3} path: preserve existing FP32 dispatch contract verbatim.
     if (io_dt == MixedDtype::Float32) {
