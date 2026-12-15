@@ -38,6 +38,7 @@ class PolyphaseTrainingCUDA(CUDATestCase):
             "CONVERSE2D_BACKEND": "",
             "CONVERSE2D_AMP_MODE": "off",
             "CONVERSE2D_POLYPHASE_TRAIN": "",
+            "CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE": "",
             "CONVERSE2D_ALIAS_COLUMN_TRAIN": "",
         })
         env.start()
@@ -60,19 +61,28 @@ class PolyphaseTrainingCUDA(CUDATestCase):
         w6 = (torch.randn(1, 4, 6, 6, device="cuda") * 0.2).requires_grad_(True)
         b = torch.zeros(1, 4, 1, 1, device="cuda", requires_grad=True)
 
-        # s=4 always routes to PolyphaseNearestTrain in auto mode
+        # s=4 routes to PolyphaseNearestTrain in auto mode (even at tiny B=1, C=4, 32x32)
         x32 = torch.randn(1, 4, 32, 32, device="cuda", requires_grad=True)
         o4 = ops._nearest_forward(x32, w7, b, 4, 1e-5, "v7")
         self.assertIn("PolyphaseNearestTrain", o4.grad_fn.name())
 
-        # s=3 >= 64x64 routes to PolyphaseNearestTrain in auto mode
-        x64 = torch.randn(1, 4, 64, 64, device="cuda", requires_grad=True)
-        o3 = ops._nearest_forward(x64, w7, b, 3, 1e-5, "v7")
-        self.assertIn("PolyphaseNearestTrain", o3.grad_fn.name())
+        # s=3 at realistic C=64, 128x128 beats AliasNearestTrain on sm_80/90/120 -> Polyphase
+        x128 = torch.randn(1, 64, 128, 128, device="cuda", requires_grad=True)
+        w7_64 = (torch.randn(1, 64, 7, 7, device="cuda") * 0.2).requires_grad_(True)
+        b_64 = torch.zeros(1, 64, 1, 1, device="cuda", requires_grad=True)
+        o3_128 = ops._nearest_forward(x128, w7_64, b_64, 3, 1e-5, "v7")
+        self.assertIn("PolyphaseNearestTrain", o3_128.grad_fn.name())
 
-        # s=2 even kernel routes to PolyphaseNearestTrain in auto mode
+        # Tiny s=3 (B=1, C=4, 64x64) avoids gate/sync overhead and stays on a valid half-training fallback
+        x64 = torch.randn(1, 4, 64, 64, device="cuda", requires_grad=True)
+        o3_small = ops._nearest_forward(x64, w7, b, 3, 1e-5, "v7")
+        self.assertNotIn("PolyphaseNearestTrain", o3_small.grad_fn.name())
+        self.assertTrue(has_half_training_node(o3_small))
+
+        # s=2 even kernel in auto mode picks a valid half-training route (cost model chooses
+        # Polyphase on narrow-FP64 GPUs and SpatialSelfOrNearestTrain on high-FP64 GPUs)
         o2e = ops._nearest_forward(x64, w6, b, 2, 1e-5, "v7")
-        self.assertIn("PolyphaseNearestTrain", o2e.grad_fn.name())
+        self.assertTrue(has_half_training_node(o2e))
 
         # Explicit CONVERSE2D_POLYPHASE_TRAIN=0 disables polyphase training
         with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "0"}):
@@ -275,28 +285,30 @@ class PolyphaseTrainingCUDA(CUDATestCase):
                 if e.device_type == torch.autograd.DeviceType.CUDA
             }
 
-        # 1. Verify well-conditioned kernel stays on Form 1 while spectral-zero gates to Form 2b.
+        # 1. Verify well-conditioned kernel stays on Form 1 while spectral-zero gates to Form 2b
+        #    (force mode keeps the tiny C=4, 64x64 gate check inside PolyphaseNearestTrain across all GPUs).
         torch.manual_seed(74001)
         y64 = torch.randn(1, 4, 64, 64, device=device, requires_grad=True)
         w_good = (torch.randn(1, 4, 7, 7, device=device) * 0.2).requires_grad_(True)
         b_good = torch.zeros(1, 4, 1, 1, device=device, requires_grad=True)
         g_s3 = torch.randn(1, 4, 192, 192, device=device)
-        _, names_good = _profile_cuda(
-            lambda: torch.autograd.grad(ops._nearest_forward(y64, w_good, b_good, 3, 1e-5, "v7"),
-                                        (y64, w_good, b_good), g_s3)
-        )
-        self.assertTrue(any("train_col_fwd_kernel" in n for n in names_good), sorted(names_good))
-        self.assertFalse(any("form2b" in n for n in names_good), sorted(names_good))
+        with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "force"}):
+            _, names_good = _profile_cuda(
+                lambda: torch.autograd.grad(ops._nearest_forward(y64, w_good, b_good, 3, 1e-5, "v7"),
+                                            (y64, w_good, b_good), g_s3)
+            )
+            self.assertTrue(any("train_col_fwd_kernel" in n for n in names_good), sorted(names_good))
+            self.assertFalse(any("form2b" in n for n in names_good), sorted(names_good))
 
-        w_box6 = torch.full((1, 4, 6, 6), 1.0 / 36.0, device=device, requires_grad=True)
-        b_m40 = torch.full((1, 4, 1, 1), -40.0, device=device, requires_grad=True)
-        _, names_bad = _profile_cuda(
-            lambda: torch.autograd.grad(ops._nearest_forward(y64, w_box6, b_m40, 3, 1e-8, "v7"),
-                                        (y64, w_box6, b_m40), g_s3)
-        )
-        self.assertTrue(any("poly_train_form2b_fwd_spectral_kernel" in n for n in names_bad), sorted(names_bad))
-        self.assertTrue(any("poly_train_form2b_bwd_spectral_kernel" in n for n in names_bad), sorted(names_bad))
-        self.assertFalse(any("train_col_fwd_kernel" in n for n in names_bad), sorted(names_bad))
+            w_box6 = torch.full((1, 4, 6, 6), 1.0 / 36.0, device=device, requires_grad=True)
+            b_m40 = torch.full((1, 4, 1, 1), -40.0, device=device, requires_grad=True)
+            _, names_bad = _profile_cuda(
+                lambda: torch.autograd.grad(ops._nearest_forward(y64, w_box6, b_m40, 3, 1e-8, "v7"),
+                                            (y64, w_box6, b_m40), g_s3)
+            )
+            self.assertTrue(any("poly_train_form2b_fwd_spectral_kernel" in n for n in names_bad), sorted(names_bad))
+            self.assertTrue(any("poly_train_form2b_bwd_spectral_kernel" in n for n in names_bad), sorted(names_bad))
+            self.assertFalse(any("train_col_fwd_kernel" in n for n in names_bad), sorted(names_bad))
 
         # 2. All 4 weak-reg spectral-zero stress regimes x 8 seeds = 32 cases (out, dy, dk, db).
         w_2tap = torch.zeros(1, 4, 5, 5, device=device)
@@ -499,22 +511,36 @@ class PolyphaseTrainingCUDA(CUDATestCase):
             self.skipTest("extension built without cuFFTDx")
         device = torch.device("cuda")
 
-        # Default strict FP32 auto dispatch across Converse2D and ConvReverseDataNet (64x64, pad=0)
-        for s, k in ((2, 2), (2, 6), (3, 7), (4, 7)):
-            with self.subTest(module_dispatch=(s, k)):
-                x = torch.randn(1, 64, 64, 64, device=device, requires_grad=True)
+        # Default strict FP32 auto dispatch across Converse2D and ConvReverseDataNet (C=64, pad=0):
+        # s=3@128 and s=4@64 must route to PolyphaseNearestTrain on all architectures;
+        # s=2@64 (k=2, k=6) must hit a valid half-training node (and Polyphase under force).
+        for s, k, hw, expect_poly_auto in (
+            (3, 7, 128, True),
+            (4, 7, 64, True),
+            (2, 2, 64, False),
+            (2, 6, 64, False),
+        ):
+            with self.subTest(module_dispatch=(s, k, hw)):
+                x = torch.randn(1, 64, hw, hw, device=device, requires_grad=True)
                 layer = Converse2D(64, 64, k, scale=s, padding=0, backend="cuda").cuda().train()
                 out_c2d = layer(x)
-                self.assertTrue(_has_grad_node(out_c2d, "PolyphaseNearestTrain"), out_c2d.grad_fn)
+                if expect_poly_auto:
+                    self.assertTrue(_has_grad_node(out_c2d, "PolyphaseNearestTrain"), out_c2d.grad_fn)
                 self.assertTrue(has_half_training_node(out_c2d))
                 self.assertFalse(has_full_solve(out_c2d))
 
                 dnet = ConvReverseDataNet(backend="cuda").cuda().train()
                 kw = (torch.randn(1, 64, k, k, device=device) * 0.1).requires_grad_(True)
                 out_d = dnet(x, kw, s)
-                self.assertTrue(_has_grad_node(out_d, "PolyphaseNearestTrain"), out_d.grad_fn)
+                if expect_poly_auto:
+                    self.assertTrue(_has_grad_node(out_d, "PolyphaseNearestTrain"), out_d.grad_fn)
                 self.assertTrue(has_half_training_node(out_d))
                 self.assertFalse(has_full_solve(out_d))
+
+                if not expect_poly_auto:
+                    with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "force"}):
+                        self.assertTrue(_has_grad_node(layer(x), "PolyphaseNearestTrain"))
+                        self.assertTrue(_has_grad_node(dnet(x, kw, s), "PolyphaseNearestTrain"))
 
                 # Explicit CONVERSE2D_POLYPHASE_TRAIN=0 bypasses PolyphaseNearestTrain cleanly
                 with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "0"}):
@@ -542,8 +568,8 @@ class PolyphaseTrainingCUDA(CUDATestCase):
             self.skipTest("extension built without cuFFTDx")
 
         # Verify actual PolyphaseNearestTrain execution inside ConverseUSRNet in auto mode
-        # (sf=3 at 64x64 and sf=4 at 32x32) and force mode (sf=2 at 32x32).
-        for sf, hw, poly_env in ((3, 64, "auto"), (4, 32, "auto"), (2, 32, "force")):
+        # (sf=3 at 128x128 and sf=4 at 32x32) and force mode (sf=2 at 32x32).
+        for sf, hw, poly_env in ((3, 128, "auto"), (4, 32, "auto"), (2, 32, "force")):
             with self.subTest(usrnet_adam=(sf, hw, poly_env)):
                 torch.manual_seed(73001 + sf * 100 + hw)
                 x = torch.rand(1, 3, hw, hw, device="cuda")
@@ -585,6 +611,103 @@ class PolyphaseTrainingCUDA(CUDATestCase):
                 for (name, pr), (_, pp) in zip(m_ref.named_parameters(), m_poly.named_parameters()):
                     rel = float((pp.detach() - pr.detach()).norm() / pr.detach().norm().clamp_min(1e-12))
                     self.assertLess(rel, 1e-4, f"sf={sf} param={name} rel={rel}")
+
+    def test_recompute_modes_parity_masks_and_saved_vram(self):
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+
+        # 1. Exact parity across SaveAll (0), RecomputeYZ (1), and RecomputeAll (all)
+        #    for Form 1 / Form 2b and cuFFTDx / general cuFFT (including non-contiguous & lazy-neg x).
+        cases = [
+            ("f1_dx_s3", "form1", 2, 4, 48, 64, 3, 7, 5, False),
+            ("f1_dx_s3_nc", "form1", 2, 4, 64, 64, 3, 5, 5, True),
+            ("f1_cufft_s2", "form1", 2, 4, 17, 23, 2, 6, 5, False),
+            ("f2b_dx_s4", "form2b", 2, 4, 32, 32, 4, 7, 7, False),
+            ("f2b_cufft_s3", "form2b", 2, 3, 13, 19, 3, 5, 6, False),
+        ]
+        for tag, pmode, B, C, H, W, s, kh, kw, noncontig in cases:
+            with self.subTest(recompute_case=tag):
+                torch.manual_seed(76000 + H + s)
+                x0 = torch.randn(B, C, H, W, device=device)
+                w0 = torch.randn(1, C, kh, kw, device=device) * 0.2
+                b0 = torch.randn(1, C, 1, 1, device=device)
+                g0 = torch.randn(B, C, H * s, W * s, device=device)
+
+                def _run(rmode, mask=(True, True, True)):
+                    with patch.dict(os.environ, {
+                        "CONVERSE2D_POLYPHASE_TRAIN": pmode,
+                        "CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE": rmode,
+                    }):
+                        xv = torch._neg_view(x0.transpose(-1, -2)) if noncontig else x0.clone()
+                        xt = xv.detach().requires_grad_(mask[0])
+                        wt = w0.clone().requires_grad_(mask[1])
+                        bt = b0.clone().requires_grad_(mask[2])
+                        out = ops._nearest_forward(xt, wt, bt, s, 1e-5, "v7")
+                        req = [t for t, m in zip((xt, wt, bt), mask) if m]
+                        gs = torch.autograd.grad(out, req, g0)
+                        return out.detach(), gs
+
+                ref_out, ref_gs = _run("0")
+                for rmode in ("1", "all"):
+                    got_out, got_gs = _run(rmode)
+                    torch.testing.assert_close(got_out, ref_out, atol=0.0, rtol=0.0)
+                    for idx, (gt, rt) in enumerate(zip(got_gs, ref_gs)):
+                        # out/dy/db are deterministic (db/dk use double atomicAdd so allow 1e-6)
+                        tol = 0.0 if idx == 0 else 1e-6
+                        torch.testing.assert_close(gt, rt, atol=tol, rtol=tol)
+
+        # 2. All partial gradient masks under RecomputeAll (Form 1 & Form 2b)
+        torch.manual_seed(76201)
+        x0 = torch.randn(2, 3, 32, 32, device=device)
+        w0 = torch.randn(1, 3, 5, 5, device=device) * 0.2
+        b0 = torch.randn(1, 3, 1, 1, device=device)
+        g0 = torch.randn(2, 3, 96, 96, device=device)
+        for pmode in ("form1", "form2b"):
+            with patch.dict(os.environ, {
+                "CONVERSE2D_POLYPHASE_TRAIN": pmode,
+                "CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE": "0",
+            }):
+                ref = self._run_vjp(lambda yt, wt, bt: ops._nearest_forward(yt, wt, bt, 3, 1e-5, "v7"),
+                                    x0, w0, b0, g0, torch.float32)
+            with patch.dict(os.environ, {
+                "CONVERSE2D_POLYPHASE_TRAIN": pmode,
+                "CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE": "all",
+            }):
+                for mask in ((True, False, False), (False, True, False), (False, False, True),
+                             (True, True, False), (True, False, True), (False, True, True)):
+                    xt = x0.clone().requires_grad_(mask[0])
+                    wt = w0.clone().requires_grad_(mask[1])
+                    bt = b0.clone().requires_grad_(mask[2])
+                    out = ops._nearest_forward(xt, wt, bt, 3, 1e-5, "v7")
+                    req = [t for t, m in zip((xt, wt, bt), mask) if m]
+                    gs = torch.autograd.grad(out, req, g0)
+                    j = 0
+                    for idx, m in enumerate(mask):
+                        if m:
+                            torch.testing.assert_close(gs[j], ref[idx + 1], atol=1e-6, rtol=1e-6)
+                            j += 1
+
+        # 3. Saved-activation memory drops strictly: all (0 B) < 1 (num+dhat only) < 0 (full)
+        xm = torch.randn(2, 32, 128, 128, device=device, requires_grad=True)
+        wm = (torch.randn(1, 32, 7, 7, device=device) * 0.2).requires_grad_(True)
+        bm = torch.zeros(1, 32, 1, 1, device=device, requires_grad=True)
+        saved_bytes = {}
+        for rmode in ("0", "1", "all"):
+            with patch.dict(os.environ, {
+                "CONVERSE2D_POLYPHASE_TRAIN": "form1",
+                "CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE": rmode,
+            }):
+                torch.cuda.synchronize()
+                base = torch.cuda.memory_allocated()
+                out = ops._nearest_forward(xm, wm, bm, 3, 1e-5, "v7")
+                torch.cuda.synchronize()
+                saved_bytes[rmode] = torch.cuda.memory_allocated() - base - out.nbytes
+                del out
+        self.assertEqual(saved_bytes["all"], 0, saved_bytes)
+        self.assertGreater(saved_bytes["1"], 0, saved_bytes)
+        self.assertLess(saved_bytes["1"], saved_bytes["0"], saved_bytes)
 
 
 if __name__ == "__main__":
