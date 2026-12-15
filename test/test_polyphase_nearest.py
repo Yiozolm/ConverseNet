@@ -406,25 +406,28 @@ class PolyphaseNearestCUDA(CUDATestCase):
         _check_nearest_budget(self, ops._nearest_forward(y_pat, k_near, b_m40, 2, 1e-8, "v7"),
                               y_pat, k_near, b_m40, 2, 1e-8, regime="weak")
 
-        # 4. Unified P1 analytical error estimator routing (Form 1 Hot vs Form 2b)
-        ax = torch.arange(7, device=device, dtype=torch.float32) - 3.0
-        xx, yy = torch.meshgrid(ax, ax, indexing="ij")
+        # 4. Unified P1 analytical error estimator routing (Form 1 Hot vs safe HR / Form 2b)
         g = torch.Generator(device=device).manual_seed(51299)
         y64 = torch.randn(1, 2, 64, 64, generator=g, device=device)
-        for tag, sigma, s, bval, eps, expect_tok in [
-            ("gauss_s1_s3_hot", 1.0, 3,   0.0, 1e-5, "poly_col_form1_hot_kernel"),
-            ("gauss_s2_s4_hot", 2.0, 4, -10.0, 1e-6, "poly_col_form1_hot_kernel"),
-            ("gauss_s2_s3_f2b", 2.0, 3, -10.0, 1e-6, "poly_col_form2b_cold_kernel"),
+        for tag, sigma, s, kh, bval, eps, expect_toks in [
+            ("gauss_s1_s3_hot",     1.0, 3, 7,   0.0, 1e-5, ("poly_col_form1_hot_kernel",)),
+            ("gauss_s2_s4_hot",     2.0, 4, 7, -10.0, 1e-6, ("poly_col_form1_hot_kernel",)),
+            ("gauss_s2_s3_k7_safe", 2.0, 3, 7, -10.0, 1e-6, ("poly_col_form2b_cold_kernel", "alias_nearest_column_taps")),
+            ("gauss_s25_s3_k6_f2b", 2.5, 3, 6, -10.0, 1e-6, ("poly_col_form2b_cold_kernel",)),
         ]:
             with self.subTest(p1_route=tag):
+                ax = torch.arange(kh, device=device, dtype=torch.float32) - (kh - 1) * 0.5
+                xx, yy = torch.meshgrid(ax, ax, indexing="ij")
                 kg = torch.exp(-(xx**2 + yy**2) / (2.0 * sigma * sigma))
-                kg = (kg / kg.sum()).view(1, 1, 7, 7).expand(1, 2, 7, 7).contiguous()
+                kg = (kg / kg.sum()).view(1, 1, kh, kh).expand(1, 2, kh, kh).contiguous()
                 w = torch.nn.Parameter(kg)
                 b = torch.nn.Parameter(torch.full((1, 2, 1, 1), bval, device=device))
                 actual, names = _profile_cuda_kernels(
                     lambda: ops._nearest_forward(y64, w, b, s, eps, "v7")
                 )
-                self.assertTrue(any(expect_tok in n for n in names), sorted(names))
+                self.assertTrue(any(any(tok in n for tok in expect_toks) for n in names), sorted(names))
+                if "poly_col_form1_hot_kernel" not in expect_toks:
+                    self.assertFalse(any("poly_col_form1_hot_kernel" in n for n in names), sorted(names))
                 _check_nearest_budget(self, actual, y64, w, b, s, eps)
 
     @torch.no_grad()
@@ -608,6 +611,174 @@ class PolyphaseNearestCUDA(CUDATestCase):
                 graph_out = runner(x, k, sf)
                 self.assertTrue(torch.equal(graph_out, actual))
                 runner.clear()
+
+    @torch.no_grad()
+    def test_spectral_zero_hr_and_cache_history_invariance(self):
+        """P0: odd-kh HR/OTF spectral zeros & strict invariance to batch/cache/graph history."""
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+
+        def make_diag(b, c, h, w, plus=False):
+            hh = torch.arange(h, device=device, dtype=torch.float32)[:, None]
+            ww = torch.arange(w, device=device, dtype=torch.float32)[None, :]
+            phase = (hh / 3.0 + ww / 3.0) if plus else (hh / 3.0 - ww / 3.0)
+            return torch.cos(2.0 * math.pi * phase).view(1, 1, h, w).expand(b, c, h, w).contiguous()
+
+        kd7 = torch.zeros((1, 1, 7, 7), device=device)
+        kd7[:, :, 0:2, 0:2] = 0.25
+        kd7[:, :, 4:6, 4:6] = -0.25
+        kd5 = torch.zeros((1, 1, 5, 5), device=device)
+        for p in (0, 2, 4):
+            kd5[:, :, p, p] = 1.0 / 3.0
+        kd6 = torch.zeros((1, 1, 6, 6), device=device)
+        kd6[:, :, 0:2, 0:2] = 0.25
+        kd6[:, :, 4:6, 4:6] = -0.25
+
+        def rel_l2(a, b):
+            return (a.double() - b.double()).norm().item() / max(b.double().norm().item(), 1e-30)
+
+        # 1. Sweep (H, C, B, bias, eps) across cuFFTDx (48, 96, 192), non-cuFFTDx-polyphase (72, 84),
+        #    and odd height (30, hits spectral_fallback taps kernel) for auto, AliasHR (POLYPHASE=0),
+        #    and dynamic-kernel OTF df64 fallback (even & odd kh).
+        for tag, kw, plus, hw, bsz, ch, bval, eps, fixed, poly_env in [
+            ("k7_48_c1_e8",      kd7, False,  48, 1,  1, -40.0, 1e-8, True,  "auto"),
+            ("k7_48_c32_e8",     kd7, False,  48, 1, 32, -40.0, 1e-8, True,  "auto"),
+            ("k7_48_c64_e8",     kd7, False,  48, 1, 64, -40.0, 1e-8, True,  "auto"),
+            ("k7_96_c1_e8",      kd7, False,  96, 1,  1, -40.0, 1e-8, True,  "auto"),
+            ("k7_192_c1_e8",     kd7, False, 192, 1,  1, -40.0, 1e-8, True,  "auto"),
+            ("k7_192_c3_e8",     kd7, False, 192, 1,  3, -40.0, 1e-8, True,  "auto"),
+            ("k7_48_c1_off_e8",  kd7, False,  48, 1,  1, -40.0, 1e-8, True,  "0"),
+            ("k7_48_c1_b0_e5",   kd7, False,  48, 1,  1,   0.0, 1e-5, True,  "0"),
+            ("k7_72_c1_e8",      kd7, False,  72, 1,  1, -40.0, 1e-8, True,  "auto"),
+            ("k7_84_c1_e8",      kd7, False,  84, 1,  1, -40.0, 1e-8, True,  "auto"),
+            ("k7_30_c1_fb_e8",   kd7, False,  30, 1,  1, -40.0, 1e-8, True,  "0"),
+            ("k7_third_72_e8",   kd7 / 3.0, False, 72, 1, 1, -40.0, 1e-8, True, "0"),
+            ("k5_48_c1_e8",      kd5, True,   48, 1,  1, -40.0, 1e-8, True,  "auto"),
+            ("k5_48_c1_off_e8",  kd5, True,   48, 1,  1, -40.0, 1e-8, True,  "0"),
+            ("k7_72_dyn_otf_e8", kd7, False,  72, 1,  1, -40.0, 1e-8, False, "auto"),
+            ("k6_84_dyn_otf_e8", kd6, False,  84, 1,  1, -40.0, 1e-8, False, "auto"),
+            ("k6_48_off_otf_e8", kd6, False,  48, 1,  1, -40.0, 1e-8, False, "0"),
+        ]:
+            with self.subTest(case=tag):
+                y = make_diag(bsz, ch, hw, hw, plus=plus)
+                w = kw.expand(1, ch, kw.size(2), kw.size(3)).contiguous()
+                b = torch.full((1, ch, 1, 1), bval, device=device)
+                if fixed:
+                    w = torch.nn.Parameter(w)
+                    b = torch.nn.Parameter(b)
+                prior64 = y.double().repeat_interleave(2, -2).repeat_interleave(2, -1)
+                ref = converse2d_reference(y.double(), prior64, w.double(), b.double(), 2, eps)
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": poly_env}):
+                    ops.clear_cache()
+                    got = ops._nearest_forward(y, w, b, 2, eps, "v7")
+                err = rel_l2(got, ref)
+                self.assertLess(err, 2e-6, f"{tag}: rel_l2={err:.3e}")
+
+        # 2. History invariance: B=1 -> B=2 -> B=1, B=2 -> B=1 -> B=2, clear_cache(), and graph cache
+        #    isolation on both adversarial diag_k7 (48x48 C=32) and normal Gaussian (lazy G upgrade).
+        ax = torch.arange(7, device=device, dtype=torch.float32) - 3.0
+        xx, yy = torch.meshgrid(ax, ax, indexing="ij")
+        kg = torch.exp(-(xx ** 2 + yy ** 2) / 4.5)
+        kg = (kg / kg.sum()).view(1, 1, 7, 7).contiguous()
+        for ktag, kw, bval, eps, check_ref in [
+            ("diag_k7", kd7, -40.0, 1e-8, True),
+            ("gauss_upgrade", kg, 0.0, 1e-5, False),
+        ]:
+            with self.subTest(history=ktag):
+                wp = torch.nn.Parameter(kw.expand(1, 32, 7, 7).contiguous())
+                bp = torch.nn.Parameter(torch.full((1, 32, 1, 1), bval, device=device))
+                y1 = make_diag(1, 32, 48, 48)
+                y2 = torch.cat([y1, y1], dim=0).contiguous()
+                ops.clear_cache()
+                a1 = ops._nearest_forward(y1, wp, bp, 2, eps, "v7")
+                a2 = ops._nearest_forward(y2, wp, bp, 2, eps, "v7")
+                a3 = ops._nearest_forward(y1, wp, bp, 2, eps, "v7")
+                self.assertTrue(torch.equal(a1, a3), f"{ktag} eager B=1->2->1 drifted")
+
+                ops.clear_cache()
+                b1 = ops._nearest_forward(y2, wp, bp, 2, eps, "v7")
+                b2 = ops._nearest_forward(y1, wp, bp, 2, eps, "v7")
+                b3 = ops._nearest_forward(y2, wp, bp, 2, eps, "v7")
+                self.assertTrue(torch.equal(a1, b2), f"{ktag} eager B=2->1 drifted B=1")
+                self.assertTrue(torch.equal(a2, b1), f"{ktag} eager B=1->2 drifted B=2")
+                self.assertTrue(torch.equal(b1, b3), f"{ktag} eager B=2->1->2 drifted B=2")
+
+                ops.clear_cache()
+                ops.begin_graph_cache()
+                try:
+                    g1 = ops._nearest_forward(y1, wp, bp, 2, eps, "v7")
+                    g2 = ops._nearest_forward(y2, wp, bp, 2, eps, "v7")
+                    g3 = ops._nearest_forward(y1, wp, bp, 2, eps, "v7")
+                finally:
+                    owned = ops.end_graph_cache()
+                self.assertTrue(torch.equal(g1, a1), f"{ktag} graph_cache drifted B=1")
+                self.assertTrue(torch.equal(g2, a2), f"{ktag} graph_cache drifted B=2")
+                self.assertTrue(torch.equal(g3, a1), f"{ktag} graph_cache B=1->2->1 drifted")
+                del owned
+
+                # Eager cache remains isolated and bit-exact after graph scope closes
+                ops.clear_cache()
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                ops.begin_graph_cache()
+                graph = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.stream(stream):
+                        _ = ops._nearest_forward(y1, wp, bp, 2, eps, "v7")
+                    stream.synchronize()
+                    with torch.cuda.graph(graph, stream=stream):
+                        out_g = ops._nearest_forward(y1, wp, bp, 2, eps, "v7")
+                finally:
+                    owned = ops.end_graph_cache()
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(out_g, a1), f"{ktag} CUDA graph replay drifted")
+                graph.reset()
+                del owned
+
+                if check_ref:
+                    ref1 = converse2d_reference(
+                        y1.double(), y1.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                        wp.double(), bp.double(), 2, eps,
+                    )
+                    self.assertLess(rel_l2(a1, ref1), 2e-6)
+                    self.assertLess(rel_l2(a2[:1], ref1), 2e-6)
+
+        # 3. Large kernel (9x9 > 64 taps) in nearest fallback hits FP64 rfft2 OTF safely;
+        #    s=1 and ordinary forward(x, x0) keep default FP32 OTF unless CONVERSE2D_OTF_PRECISION is set.
+        kd9 = torch.zeros((1, 1, 9, 9), device=device)
+        kd9[:, :, 1:3, 1:3] = 0.25
+        kd9[:, :, 5:7, 5:7] = -0.25
+        y72 = make_diag(1, 1, 72, 72)
+        b_m40 = torch.full((1, 1, 1, 1), -40.0, device=device)
+        ref9 = converse2d_reference(
+            y72.double(), y72.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+            kd9.double(), b_m40.double(), 2, 1e-8,
+        )
+        ops.clear_cache()
+        got9 = ops._nearest_forward(y72, kd9, b_m40, 2, 1e-8, "v7")
+        self.assertLess(rel_l2(got9, ref9), 2e-6, f"kd9 rel_l2={rel_l2(got9, ref9):.3e}")
+
+        y48 = make_diag(1, 1, 48, 48)
+        prior48 = y48.repeat_interleave(2, -2).repeat_interleave(2, -1)
+        ref48 = converse2d_reference(y48.double(), prior48.double(), kd7.double(), b_m40.double(), 2, 1e-8)
+        with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": ""}):
+            ops.clear_cache()
+            fwd_def = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
+            s1_def = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+        with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": "fp32"}):
+            ops.clear_cache()
+            fwd_32 = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
+            s1_32 = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+        self.assertTrue(torch.equal(fwd_def, fwd_32))
+        self.assertTrue(torch.equal(s1_def, s1_32))
+        for mode in ("df64", "fp64"):
+            with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": mode}):
+                ops.clear_cache()
+                fwd_p = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
+                self.assertLess(rel_l2(fwd_p, ref48), 2e-6, (mode, rel_l2(fwd_p, ref48)))
 
 
 if __name__ == "__main__":

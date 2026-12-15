@@ -816,6 +816,68 @@ class PolyphaseTrainingCUDA(CUDATestCase):
         g2 = torch.autograd.grad(sum(t.square().sum() for t in g1), (xs, ws_leaf, bs_leaf))
         self.assertTrue(all(torch.isfinite(t).all() for t in g2))
 
+    def test_odd_kernel_hr_training_spectral_zero_safety(self):
+        """P0: AliasNearestTrain, SpatialSelfOrNearestTrain, and Auto match FP64 on spectral zeros."""
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+        prev_tp = ops._training_path()
+        try:
+            kd7 = torch.zeros((1, 1, 7, 7), device=device)
+            kd7[:, :, 0:2, 0:2] = 0.25
+            kd7[:, :, 4:6, 4:6] = -0.25
+            kd5 = torch.zeros((1, 1, 5, 5), device=device)
+            for p in (0, 2, 4):
+                kd5[:, :, p, p] = 1.0 / 3.0
+
+            def rel_l2(a, b):
+                return (a.double() - b.double()).norm().item() / max(b.double().norm().item(), 1e-30)
+
+            for tag, kw, plus, hw, bval, eps in [
+                ("kd7_48_b0_e5",  kd7, False, 48,   0.0, 1e-5),
+                ("kd7_48_bm40_e8", kd7, False, 48, -40.0, 1e-8),
+                ("kd7_96_bm40_e5", kd7, False, 96, -40.0, 1e-5),
+                ("kd7_96_bm40_e8", kd7, False, 96, -40.0, 1e-8),
+                ("kd5_48_bm40_e8", kd5, True,  48, -40.0, 1e-8),
+            ]:
+                hh = torch.arange(hw, device=device, dtype=torch.float32)[:, None]
+                ww = torch.arange(hw, device=device, dtype=torch.float32)[None, :]
+                phase = (hh / 3.0 + ww / 3.0) if plus else (hh / 3.0 - ww / 3.0)
+                y = torch.cos(2.0 * math.pi * phase).view(1, 1, hw, hw).contiguous()
+                b = torch.full((1, 1, 1, 1), bval, device=device)
+                g = torch.randn(1, 1, hw * 2, hw * 2, generator=torch.Generator(device=device).manual_seed(9001 + hw), device=device)
+                hi = self._run_vjp(
+                    lambda yt, wt, bt: converse2d_reference(
+                        yt, yt.repeat_interleave(2, -2).repeat_interleave(2, -1), wt, bt, 2, eps
+                    ),
+                    y, kw, b, g, torch.float64,
+                )
+                for pname, tp, pe, ae in (
+                    ("alias", "half", "0", "1"),
+                    ("spatial", "half_h1", "0", "0"),
+                    ("auto", "half", "auto", ""),
+                ):
+                    with self.subTest(case=tag, path=pname):
+                        ops._set_training_path(tp)
+                        env = {"CONVERSE2D_POLYPHASE_TRAIN": pe}
+                        if ae:
+                            env["CONVERSE2D_ALIAS_COLUMN_TRAIN"] = ae
+                        else:
+                            env["CONVERSE2D_ALIAS_COLUMN_TRAIN"] = ""
+                        with patch.dict(os.environ, env):
+                            got = self._run_vjp(
+                                lambda yt, wt, bt: ops._nearest_forward(yt, wt, bt, 2, eps, "v7"),
+                                y, kw, b, g, torch.float32,
+                            )
+                        self.assertLess(rel_l2(got[0], hi[0]), 2e-6, f"{tag}/{pname} out")
+                        self.assertLess(rel_l2(got[1], hi[1]), 2e-6, f"{tag}/{pname} dy")
+                        self.assertLess(rel_l2(got[2], hi[2]), 2e-6, f"{tag}/{pname} dk")
+                        # db vanishes (~1e-21) at exact spectral zero; verify bounded absolute error
+                        self.assertLess((got[3].double() - hi[3]).abs().max().item(), 1e-6, f"{tag}/{pname} db")
+        finally:
+            ops._set_training_path(prev_tp)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
