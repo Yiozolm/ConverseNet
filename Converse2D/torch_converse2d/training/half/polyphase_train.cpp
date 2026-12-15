@@ -3,6 +3,7 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "half_training.h"
 #include "../../core/common.h"
+#include "../../core/config.h"
 #include "../../core/runtime.h"
 #include "../../inference/cost_model.h"
 #include <ATen/ATen.h>
@@ -35,51 +36,7 @@ using converse2d::inference::hr_fallback_numerically_safe;
 using converse2d::inference::kForm1MaxErrBound;
 constexpr size_t kNumFwdInputs = 14;
 
-enum class PolyTrainMode : int64_t {
-    Auto = 0,
-    Off = 1,
-    Force = 2,
-    ForceForm1 = 3,
-    ForceForm2b = 4,
-};
-
-std::string lower_env(const char *name) {
-    const char *env = std::getenv(name);
-    if (!env || !env[0]) return {};
-    std::string s(env);
-    for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return s;
-}
-
-PolyTrainMode query_poly_train_mode() {
-    const std::string s = lower_env("CONVERSE2D_POLYPHASE_TRAIN");
-    if (s.empty()) return PolyTrainMode::Auto;
-    if (s == "0" || s == "off" || s == "false" || s == "none") return PolyTrainMode::Off;
-    if (s == "form1" || s == "f1") return PolyTrainMode::ForceForm1;
-    if (s == "form2b" || s == "f2b") return PolyTrainMode::ForceForm2b;
-    if (s == "1" || s == "force" || s == "on" || s == "true") return PolyTrainMode::Force;
-    return PolyTrainMode::Auto;
-}
-
-// Returns -1 for auto (use cost_model recommendation), else castable to PolyTrainRecompute.
-int query_recompute_override() {
-    const std::string s = lower_env("CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE");
-    if (s.empty() || s == "auto") return -1;
-    if (s == "0" || s == "off" || s == "false" || s == "none" || s == "save")
-        return static_cast<int>(PolyTrainRecompute::SaveAll);
-    if (s == "2" || s == "all" || s == "zero")
-        return static_cast<int>(PolyTrainRecompute::RecomputeAll);
-    if (s == "1" || s == "on" || s == "true" || s == "yz")
-        return static_cast<int>(PolyTrainRecompute::RecomputeYZ);
-    return -1;
-}
-
-int query_chunk_override(const char *name) {
-    const char *env = std::getenv(name);
-    if (!env || !env[0]) return 0;
-    const int v = std::atoi(env);
-    return v > 0 ? v : 0;
-}
+using PolyTrainMode = converse2d::config::PolyphaseTrainMode;
 
 int balance_chunk(int planes, int max_chunk) {
     const int cap = std::clamp(max_chunk, 1, std::max(1, planes));
@@ -87,14 +44,8 @@ int balance_chunk(int planes, int max_chunk) {
     return (planes + nchunks - 1) / nchunks;
 }
 
-int choose_form2b_chunk(int planes, int64_t bytes_per_plane, int s2, int dev,
-                        const char *env_name = nullptr) {
+int choose_form2b_chunk(int planes, int64_t bytes_per_plane, int s2, int dev) {
     const int max_grid = std::max(1, 65535 / std::max(1, s2));
-    if (env_name) {
-        const int ov = query_chunk_override(env_name);
-        if (ov > 0)
-            return std::clamp(ov, 1, std::min(planes, max_grid));
-    }
     int l2_bytes = 0;
     cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
     if (l2_bytes <= 0 || bytes_per_plane <= 0)
@@ -189,7 +140,7 @@ class PolyphaseNearestTrain
 
         if (use_form2b) {
             const int max_grid = std::max(1, 65535 / std::max(1, s2));
-            const int f2b_ov_f = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_FWD");
+            const int f2b_ov_f = converse2d::config::internal_diagnostic::polyphase_train_chunk_fwd_override();
             if (use_dx) {
                 const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * ((save_y ? 1 : 2) + 2 * s2) +
                                     static_cast<int64_t>(H) * W * 4 * s2;
@@ -263,7 +214,7 @@ class PolyphaseNearestTrain
             ctx->save_for_backward({x, weight, bias, Tensor(), save_y ? Y_spec : Tensor(), Tensor(), Tensor()});
         } else {
             if (use_dx) {
-                const int ov_f = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_FWD");
+                const int ov_f = converse2d::config::internal_diagnostic::polyphase_train_chunk_fwd_override();
                 const int chunk = ov_f > 0
                     ? std::clamp(ov_f, 1, planes)
                     : std::clamp<int>(
@@ -425,7 +376,7 @@ class PolyphaseNearestTrain
             const bool recomp_y = need_kb && !has_saved_y;
             Tensor y_contig = recomp_y ? x.resolve_neg().contiguous() : Tensor();
             const int max_grid = std::max(1, 65535 / std::max(1, s2));
-            const int f2b_ov_b = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_BWD");
+            const int f2b_ov_b = converse2d::config::internal_diagnostic::polyphase_train_chunk_bwd_override();
 
             if (use_dx) {
                 const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (2 * s2 + (need_y ? 2 : 0) + (recomp_y ? 1 : 0)) +
@@ -578,7 +529,7 @@ class PolyphaseNearestTrain
             if (use_dx) {
                 const bool need_recomp_fwd = need_recomp_y || need_recomp_z;
                 Tensor y_contig = need_recomp_fwd ? x.resolve_neg().contiguous() : Tensor();
-                const int ov_b = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_BWD");
+                const int ov_b = converse2d::config::internal_diagnostic::polyphase_train_chunk_bwd_override();
                 const int chunk = ov_b > 0
                     ? std::clamp(ov_b, 1, planes)
                     : std::clamp<int>(
@@ -720,14 +671,10 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
         H < 4 || W < 4 || B * C > 65535 || H > INT32_MAX / scale || W > INT32_MAX / scale)
         return Tensor();
 
-    const PolyTrainMode mode = query_poly_train_mode();
+    const PolyTrainMode mode = converse2d::config::polyphase_train_mode();
     if (mode == PolyTrainMode::Off)
         return Tensor();
-    int alias_env_ov = -1;
-    if (const char *alias_env = std::getenv("CONVERSE2D_ALIAS_COLUMN_TRAIN")) {
-        if (alias_env[0] == '0' && alias_env[1] == '\0') alias_env_ov = 0;
-        else if (alias_env[0] == '1' && alias_env[1] == '\0') alias_env_ov = 1;
-    }
+    const int alias_env_ov = converse2d::config::alias_column_train_override();
     if (mode == PolyTrainMode::Auto && alias_env_ov >= 0)
         return Tensor();
 
@@ -748,7 +695,7 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
         return Tensor();
     }
 
-    const int rec_ov = query_recompute_override();
+    const int rec_ov = converse2d::config::polyphase_train_recompute_override();
     const int64_t rec_int = (rec_ov >= 0 && rec_ov <= 2)
         ? static_cast<int64_t>(rec_ov)
         : static_cast<int64_t>(plan.recompute);

@@ -3,6 +3,7 @@
 
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../../core/common.h"
+#include "../../core/config.h"
 #include "../../core/mixed_io.h"
 #include "../../core/runtime.h"
 #include <c10/cuda/CUDAException.h>
@@ -20,12 +21,8 @@ namespace {
 using at::Tensor;
 
 bool prefer_alias_column_train(int64_t Hs, int64_t Ws) {
-    if (const char *env = std::getenv("CONVERSE2D_ALIAS_COLUMN_TRAIN")) {
-        if (env[0] == '1' && env[1] == '\0')
-            return true;
-        if (env[0] == '0' && env[1] == '\0')
-            return false;
-    }
+    if (const int ov = converse2d::config::alias_column_train_override(); ov >= 0)
+        return ov != 0;
     return Hs * (Ws / 2 + 1) * static_cast<int64_t>(sizeof(float2)) > 96 * 1024;
 }
 

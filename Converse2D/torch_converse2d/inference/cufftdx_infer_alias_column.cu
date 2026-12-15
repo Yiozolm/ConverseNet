@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
+#include "../core/config.h"
 #include "../core/cufftdx_alias.cuh"
 #include "../core/cufftdx_tma.cuh"
 #include "../core/spectrum_storage.cuh"
@@ -1220,9 +1221,9 @@ KernelStageAttrs alias_column_stage_attrs(int dev, int64_t hs, int64_t w,
                                           int kh, bool use_pdl) {
     if ((scale != 2 && scale != 3) || w < 2 || hs % scale != 0)
         return {};
-    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
-    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
-    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const auto p2_mode = converse2d::config::tma_pipe2_mode();
+    const bool p2_off = p2_mode == converse2d::config::TmaPipe2Mode::Off;
+    const bool p2_force = p2_mode == converse2d::config::TmaPipe2Mode::Force;
     const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
     if (nearest) {
         return visit_alias_column<true>(hs, scale, KernelStageAttrs{}, [&](auto shape) {
@@ -1241,9 +1242,9 @@ KernelStageAttrs alias_column_half_stage_attrs(int dev, int64_t hs, int64_t w,
                                                int kh) {
     if ((scale != 2 && scale != 3) || w < 2 || hs % scale != 0)
         return {};
-    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
-    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
-    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const auto p2_mode = converse2d::config::tma_pipe2_mode();
+    const bool p2_off = p2_mode == converse2d::config::TmaPipe2Mode::Off;
+    const bool p2_force = p2_mode == converse2d::config::TmaPipe2Mode::Force;
     const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
     return visit_alias_column_half(hs, scale, KernelStageAttrs{}, [&](auto shape) {
         if (nearest)

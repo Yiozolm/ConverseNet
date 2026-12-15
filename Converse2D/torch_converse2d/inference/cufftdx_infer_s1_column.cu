@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
+#include "../core/config.h"
 #include "../core/cufftdx_s1.cuh"
 #include "../core/cufftdx_tma.cuh"
 #include "../core/spectrum_storage.cuh"
@@ -782,9 +783,9 @@ int64_t column_smem(int64_t h, bool use_taps) {
 
 KernelStageAttrs column_stage_attrs(int dev, int64_t h, bool use_taps, int kh,
                                     bool batch_kernels, bool use_pdl) {
-    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
-    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
-    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const auto p2_mode = converse2d::config::tma_pipe2_mode();
+    const bool p2_off = p2_mode == converse2d::config::TmaPipe2Mode::Off;
+    const bool p2_force = p2_mode == converse2d::config::TmaPipe2Mode::Force;
     const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
     return visit_column(h, KernelStageAttrs{}, [&](auto col) -> KernelStageAttrs {
         using P = decltype(col);
@@ -823,9 +824,9 @@ KernelStageAttrs column_stage_attrs(int dev, int64_t h, bool use_taps, int kh,
 }
 
 KernelStageAttrs column_half_stage_attrs(int dev, int64_t h, int kh) {
-    const char *p2_mode = std::getenv("CONVERSE2D_TMA_PIPE2");
-    const bool p2_off = p2_mode && std::strcmp(p2_mode, "0") == 0;
-    const bool p2_force = p2_mode && std::strcmp(p2_mode, "force") == 0;
+    const auto p2_mode = converse2d::config::tma_pipe2_mode();
+    const bool p2_off = p2_mode == converse2d::config::TmaPipe2Mode::Off;
+    const bool p2_force = p2_mode == converse2d::config::TmaPipe2Mode::Force;
     const int optin = tma::device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev);
     return visit_column_half(h, KernelStageAttrs{}, [&](auto col) -> KernelStageAttrs {
         using P = decltype(col);

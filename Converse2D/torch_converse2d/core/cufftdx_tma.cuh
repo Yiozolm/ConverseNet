@@ -3,6 +3,7 @@
 // Uses official CUDA 12/13 Runtime APIs (cudaGetDriverEntryPointByVersion, cudaLaunchKernelEx)
 // and CCCL <cuda/ptx>. Compiles cleanly for sm_75/80/89/90/120 fatbinaries with automatic
 // runtime + PTX-version gating so lower-arch PTX binaries never invoke empty TMA stubs.
+#include "config.h"
 #include "cufftdx_s1.cuh"
 #include <cuda.h>
 #include "spectrum_storage.cuh"
@@ -114,20 +115,12 @@ inline int device_cc(int dev) {
     return cc;
 }
 
-inline bool env_flag_default_on(const char *name) {
-    const char *v = std::getenv(name);
-    if (!v || !*v)
-        return true;
-    return !(v[0] == '0' && v[1] == '\0');
-}
-
 inline bool tma_env_enabled() {
-    return env_flag_default_on("CONVERSE2D_TMA");
+    return converse2d::config::tma_enabled();
 }
 
 inline bool pdl_env_enabled() {
-    static const bool enabled = env_flag_default_on("CONVERSE2D_PDL");
-    return enabled;
+    return converse2d::config::pdl_enabled();
 }
 
 template <cudaDeviceAttr Attribute>
@@ -171,14 +164,14 @@ inline int tma_1buf_active_blocks(int dev, unsigned threads, unsigned smem) {
 
 template <class P, auto Kernel>
 inline unsigned pipe2_grid(int dev, unsigned total_items) {
-    const char *mode = std::getenv("CONVERSE2D_TMA_PIPE2");
-    if (mode && std::strcmp(mode, "0") == 0)
+    const auto mode = converse2d::config::tma_pipe2_mode();
+    if (mode == converse2d::config::TmaPipe2Mode::Off)
         return 0;
     const auto sms = static_cast<unsigned>(device_attribute<cudaDevAttrMultiProcessorCount>(dev));
     if (sms == 0 || total_items < 2u * sms ||
         P::smem_pipe2 > static_cast<unsigned>(device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>(dev)))
         return 0;
-    if ((mode && std::strcmp(mode, "force") == 0) ||
+    if (mode == converse2d::config::TmaPipe2Mode::Force ||
         tma_1buf_active_blocks<Kernel>(dev, P::threads, P::smem_1buf) == 1)
         return sms;
     return 0;

@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "cache.h"
+#include "config.h"
 #include "cufftdx_row_tma.h"
 #include "fp32_math.cuh"
 #include "mixed_io.h"
@@ -38,13 +39,7 @@ std::atomic<int> selected_training{-1};
 std::atomic<int> mixed_io_override{-1};
 
 bool env_mixed_io() {
-    const char *amp = std::getenv("CONVERSE2D_AMP_MODE");
-    if (!amp || !*amp)
-        return false;
-    std::string v(amp);
-    for (char &ch : v)
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return v == "io" || v == "branch" || v == "full";
+    return converse2d::config::amp_mode_mixed_io();
 }
 
 int parse(const std::string &name) {
@@ -67,7 +62,7 @@ int parse_training(const std::string &name) {
 Path path() {
     int value = selected.load(std::memory_order_relaxed);
     if (value < 0) {
-        const char *flag = std::getenv("CONVERSE2D_INFERENCE_PATH");
+        const char *flag = converse2d::config::inference_path_env();
         int parsed = parse(flag && *flag ? flag : "fixed");
         selected.compare_exchange_strong(value, parsed);
         value = selected.load();
@@ -91,7 +86,7 @@ std::string path_name() {
 TrainingPath training_path() {
     int value = selected_training.load(std::memory_order_relaxed);
     if (value < 0) {
-        const char *flag = std::getenv("CONVERSE2D_TRAINING_PATH");
+        const char *flag = converse2d::config::training_path_env();
         int parsed = parse_training(flag && *flag ? flag : "half");
         selected_training.compare_exchange_strong(value, parsed);
         value = selected_training.load();

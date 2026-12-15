@@ -1,8 +1,5 @@
 #include "cost_model.h"
-
-#include <cctype>
-#include <cstdlib>
-#include <string>
+#include "../core/config.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../core/cufftdx_row_tma.h"
@@ -23,17 +20,7 @@
 namespace converse2d::inference {
 
 ScaledSpectrumMode scaled_spectrum_mode() {
-    const char *flag = std::getenv("CONVERSE2D_SCALED_SPECTRUM");
-    if (!flag || !*flag)
-        return ScaledSpectrumMode::Auto;
-    std::string v(flag);
-    for (char &ch : v)
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (v == "0" || v == "off" || v == "false" || v == "no")
-        return ScaledSpectrumMode::Off;
-    if (v == "force" || v == "always" || v == "2")
-        return ScaledSpectrumMode::Force;
-    return ScaledSpectrumMode::Auto;
+    return static_cast<ScaledSpectrumMode>(converse2d::config::scaled_spectrum_mode_raw());
 }
 
 #ifdef CONVERSE2D_WITH_CUDA
@@ -1871,19 +1858,18 @@ NearestTrainPlan solve_nearest_train(const NearestTrainProblem &prob,
 // -----------------------------------------------------------------------------
 uint32_t current_env_signature() {
     uint32_t sig = 0;
-    const char *tma = std::getenv("CONVERSE2D_TMA");
-    if (tma && tma[0] == '0' && tma[1] == '\0')
+    if (!converse2d::config::tma_enabled())
         sig |= 1u << 0;
-    const char *row = std::getenv("CONVERSE2D_ROW_CUFFTDX");
-    if (row && *row) {
-        if (std::strcmp(row, "0") == 0) sig |= 1u << 1;
-        else if (std::strcmp(row, "portable") == 0) sig |= 1u << 2;
-        else if (std::strcmp(row, "force") == 0) sig |= 1u << 3;
+    switch (converse2d::config::row_cufftdx_mode()) {
+    case converse2d::config::RowCufftdxMode::Off:      sig |= 1u << 1; break;
+    case converse2d::config::RowCufftdxMode::Portable: sig |= 1u << 2; break;
+    case converse2d::config::RowCufftdxMode::Force:    sig |= 1u << 3; break;
+    case converse2d::config::RowCufftdxMode::Auto:     break;
     }
-    const char *p2 = std::getenv("CONVERSE2D_TMA_PIPE2");
-    if (p2 && *p2) {
-        if (std::strcmp(p2, "0") == 0) sig |= 1u << 4;
-        else if (std::strcmp(p2, "force") == 0) sig |= 1u << 5;
+    switch (converse2d::config::tma_pipe2_mode()) {
+    case converse2d::config::TmaPipe2Mode::Off:   sig |= 1u << 4; break;
+    case converse2d::config::TmaPipe2Mode::Force: sig |= 1u << 5; break;
+    case converse2d::config::TmaPipe2Mode::Auto:  break;
     }
     return sig;
 }

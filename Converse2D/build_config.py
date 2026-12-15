@@ -15,6 +15,7 @@ HOST_SOURCES = (
     'dispatch.cpp',
     'core/runtime.cpp',
     'core/cache.cpp',
+    'core/config.cpp',
     'reference/cpu_reference.cpp',
     'inference/otf_cache.cpp',
     'inference/cost_model.cpp',

@@ -1,5 +1,6 @@
 #include "../core/cache.h"
 #include "../core/common.h"
+#include "../core/config.h"
 #include "spectral_inference.h"
 #include <ATen/core/grad_mode.h>
 #include <c10/core/InferenceMode.h>
@@ -23,17 +24,8 @@ namespace {
 int8_t resolve_otf_mode(bool precise_otf, bool is_cuda, bool real_fft) {
     if (!is_cuda || !real_fft)
         return 0;
-    if (const char *env = std::getenv("CONVERSE2D_OTF_PRECISION"); env && env[0]) {
-        std::string s(env);
-        for (char &ch : s)
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (s == "0" || s == "off" || s == "fp32" || s == "legacy")
-            return 0;
-        if (s == "df64" || s == "1" || s == "pair")
-            return 1;
-        if (s == "fp64" || s == "2" || s == "double")
-            return 2;
-    }
+    if (const int8_t ov = converse2d::config::internal_diagnostic::otf_precision_override(); ov >= 0)
+        return ov;
     return precise_otf ? 1 : 0;
 }
 

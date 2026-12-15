@@ -6,6 +6,7 @@
 #include "cufftdx_row_tma.h"
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
+#include "config.h"
 #include "cufftdx_tma.cuh"
 #include "mixed_io.cuh"
 #include "spectrum_storage.cuh"
@@ -638,8 +639,7 @@ cudaError_t visit_half_row(const void *src, void *dst, ScalePtr scales, int64_t 
 using TmaProbe = RowPlan<256, 8, 8, tma::kTmaDxArch>;
 
 bool use_tma(int dev) {
-    const char *mode = std::getenv("CONVERSE2D_ROW_CUFFTDX");
-    if (mode && std::strcmp(mode, "portable") == 0)
+    if (converse2d::config::row_cufftdx_mode() == converse2d::config::RowCufftdxMode::Portable)
         return false;
     constexpr auto probe = row_r2c_tma_kernel<TmaProbe, float, false>;
     return tma::tma_1d_ready<probe>(dev);
@@ -649,13 +649,13 @@ bool use_tma(int dev) {
 
 bool supported(int dev, int64_t H, int64_t W, MixedDtype dtype,
                const void *spatial_ptr) {
-    const char *mode = std::getenv("CONVERSE2D_ROW_CUFFTDX");
+    const auto mode = converse2d::config::row_cufftdx_mode();
     const int cc = tma::device_cc(dev);
     if (cc < 750 || !sm_supports_mixed_dtype(cc / 10, dtype) ||
-        (mode && std::strcmp(mode, "0") == 0))
+        mode == converse2d::config::RowCufftdxMode::Off)
         return false;
     const bool tma_ready = use_tma(dev);
-    if (dtype == MixedDtype::Float32 && !(mode && std::strcmp(mode, "force") == 0) &&
+    if (dtype == MixedDtype::Float32 && mode != converse2d::config::RowCufftdxMode::Force &&
         (!tma_ready || W < 256))
         return false;
     if (tma_ready && (reinterpret_cast<uintptr_t>(spatial_ptr) & 15u) != 0u)

@@ -4,6 +4,7 @@
 #include "cost_model.h"
 #include "cufftdx_infer.h"
 #include "../core/cache.h"
+#include "../core/config.h"
 #include "../core/cufftdx_row_tma.h"
 #include "../core/runtime.h"
 
@@ -41,26 +42,7 @@ using converse2d::cache::retain_graph_resource;
 constexpr size_t kPolyCacheMaxBytes = 128 * 1024 * 1024;
 constexpr size_t kPolyCacheMaxEntries = 64;
 
-enum class PolyMode { Auto, Off, Form1, Form1Hot, Form2b };
-
-PolyMode query_poly_mode() {
-    const char *env = std::getenv("CONVERSE2D_POLYPHASE");
-    if (!env || !env[0]) return PolyMode::Auto;
-    std::string s(env);
-    for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (s == "0" || s == "off" || s == "false" || s == "none") return PolyMode::Off;
-    if (s == "form1_hot" || s == "f1_hot" || s == "hot") return PolyMode::Form1Hot;
-    if (s == "form1" || s == "f1") return PolyMode::Form1;
-    if (s == "form2b" || s == "f2b") return PolyMode::Form2b;
-    return PolyMode::Auto;
-}
-
-int query_poly_chunk_override() {
-    const char *env = std::getenv("CONVERSE2D_POLYPHASE_CHUNK");
-    if (!env || !env[0]) return 0;
-    const int v = std::atoi(env);
-    return v > 0 ? v : 0;
-}
+using PolyMode = converse2d::config::PolyphaseMode;
 
 struct PolyTransferEntry {
     Tensor weight, bias, G; // G may be undefined when only (err_f1, err_hr) were cached
@@ -194,7 +176,7 @@ Tensor run_form1_hot(
     auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
                          y.options());
     const int64_t bpp = static_cast<int64_t>(H) * WH * 8 + static_cast<int64_t>(H) * W * 4;
-    const int env_ch = query_poly_chunk_override();
+    const int env_ch = converse2d::config::internal_diagnostic::polyphase_chunk_override();
     const int req_ch = env_ch > 0 ? env_ch : chunk_override;
     const int chunk = req_ch > 0
         ? std::clamp(req_ch, 1, planes)
@@ -261,7 +243,7 @@ Tensor run_form2b_cold(
     auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
                          y.options());
     const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (1 + s2);
-    const int env_ch = query_poly_chunk_override();
+    const int env_ch = converse2d::config::internal_diagnostic::polyphase_chunk_override();
     const int req_ch = env_ch > 0 ? env_ch : chunk_override;
     const int chunk = req_ch > 0
         ? std::clamp(req_ch, 1, planes)
@@ -338,7 +320,7 @@ Tensor polyphase_pointwise_cuda(const Tensor &x, const Tensor &weight,
 
 Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
                          const Tensor &bias, int64_t scale, double eps) {
-    const PolyMode mode = query_poly_mode();
+    const PolyMode mode = converse2d::config::polyphase_mode();
     if (mode == PolyMode::Off) return Tensor();
     if (!x.is_cuda() || x.scalar_type() != at::kFloat ||
         weight.scalar_type() != at::kFloat || bias.scalar_type() != at::kFloat)
