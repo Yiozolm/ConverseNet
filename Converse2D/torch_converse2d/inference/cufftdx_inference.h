@@ -43,7 +43,7 @@ at::Tensor fixed_filter_alias(const at::Tensor &x, const at::Tensor &x0,
 at::Tensor fixed_filter_alias_nearest(const at::Tensor &x,
                                       const at::Tensor &weight,
                                       const at::Tensor &bias, int64_t scale,
-                                      double eps);
+                                      double eps, bool pre_verified = false);
 
 // 0: no kernel, 1: fused single pass, 2: row cuFFT + cuFFTDx column pass.
 int64_t fixed_filter_kind(int64_t h, int64_t w);
@@ -55,9 +55,7 @@ void launch_fixed_filter_transfer(const at::Tensor &weight,
 void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
                                     at::Tensor &twid, at::Tensor &uz,
                                     int64_t H, int64_t W, int64_t channels,
-                                    int64_t nearest_scale = 1,
-                                    at::Tensor *tab_lo = nullptr,
-                                    at::Tensor *twid_lo = nullptr);
+                                    int64_t nearest_scale = 1);
 // Pure-FP32 two-component (df64) separable direct-DFT OTF builder for small
 // kernels (kh * kw <= 64, H, W <= 2^22): avoids FP32 rfft2 spectral-zero noise
 // without invoking device FP64 instructions.

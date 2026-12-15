@@ -27,7 +27,8 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
                                    bool alias_eligible = false,
                                    bool safe_spatial = true,
                                    int64_t alias_groups = 0,
-                                   int *chosen_fallback_out = nullptr);
+                                   int *chosen_fallback_out = nullptr,
+                                   bool *alias_pre_verified_out = nullptr);
 
 namespace poly_train_detail {
 

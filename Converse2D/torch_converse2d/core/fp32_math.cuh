@@ -140,11 +140,7 @@ using math::df_sub;
 using math::df_mul;
 using math::df_fma;
 
-// Refine to ~48-bit df64 whenever FP32 vertical evaluation cancels by >= 4 bits
-// (max(|Re FB|, |Im FB|) + lam < M / 16), bounding worst-case |dFB|/(|FB|+lam)
-// to O(u32 / (1/16)) while keeping normal frequencies on the pure FP32 path.
-inline constexpr float kTapsCancelRatio = 0.0625f;
-
+// L1 upper bound on separable vertical tap coefficients (used by check_alias_taps_safe_kernel).
 template <int KH>
 __device__ __forceinline__ float taps_l1_bound(const float2 *ctab) {
     float m = fabsf(ctab[0].x) + fabsf(ctab[0].y);
@@ -152,48 +148,6 @@ __device__ __forceinline__ float taps_l1_bound(const float2 *ctab) {
     for (int k = 1; k < KH; ++k)
         m += fabsf(ctab[k].x) + fabsf(ctab[k].y);
     return m;
-}
-
-// Streams `tab_lo_col` directly from read-only global memory (zero SMEM/array
-// register expansion). `ctab_hi` is already mirrored when `mirrored == true`;
-// `tab_lo_col` stores the unmirrored Hermitian-half residuals.
-template <int KH>
-__device__ __forceinline__ float2 eval_taps_df64_stream(
-    const float2 *ctab_hi, const float2 *tab_lo_col, bool mirrored,
-    float2 t1_hi, float2 t1_lo) {
-    float2 l0 = __ldg(&tab_lo_col[0]);
-    if (mirrored) l0.y = -l0.y;
-    Df64 fr{ctab_hi[0].x, l0.x};
-    Df64 fi{ctab_hi[0].y, l0.y};
-    if constexpr (KH >= 3) {
-        const Df64 c1{t1_hi.x, t1_lo.x};
-        const Df64 s1{t1_hi.y, t1_lo.y};
-        float2 la = __ldg(&tab_lo_col[1]);
-        float2 ld = __ldg(&tab_lo_col[2]);
-        if (mirrored) { la.y = -la.y; ld.x = -ld.x; }
-        fr = df_fma(s1, {ctab_hi[2].x, ld.x}, df_fma(c1, {ctab_hi[1].x, la.x}, fr));
-        fi = df_fma(s1, {ctab_hi[2].y, ld.y}, df_fma(c1, {ctab_hi[1].y, la.y}, fi));
-        if constexpr (KH >= 5) {
-            const Df64 two_c1{__fmul_rn(2.0f, c1.hi), __fmul_rn(2.0f, c1.lo)};
-            Df64 ck = df_sub(df_mul(two_c1, c1), {1.0f, 0.0f});
-            Df64 sk = df_mul(two_c1, s1);
-            la = __ldg(&tab_lo_col[3]);
-            ld = __ldg(&tab_lo_col[4]);
-            if (mirrored) { la.y = -la.y; ld.x = -ld.x; }
-            fr = df_fma(sk, {ctab_hi[4].x, ld.x}, df_fma(ck, {ctab_hi[3].x, la.x}, fr));
-            fi = df_fma(sk, {ctab_hi[4].y, ld.y}, df_fma(ck, {ctab_hi[3].y, la.y}, fi));
-            if constexpr (KH >= 7) {
-                ck = df_sub(df_mul(two_c1, ck), c1);
-                sk = df_sub(df_mul(two_c1, sk), s1);
-                la = __ldg(&tab_lo_col[5]);
-                ld = __ldg(&tab_lo_col[6]);
-                if (mirrored) { la.y = -la.y; ld.x = -ld.x; }
-                fr = df_fma(sk, {ctab_hi[6].x, ld.x}, df_fma(ck, {ctab_hi[5].x, la.x}, fr));
-                fi = df_fma(sk, {ctab_hi[6].y, ld.y}, df_fma(ck, {ctab_hi[5].y, la.y}, fi));
-            }
-        }
-    }
-    return make_float2(__fadd_rn(fr.hi, fr.lo), __fadd_rn(fi.hi, fi.lo));
 }
 
 // Device-side alias-group condition check (zero CPU-GPU sync, CUDA-Graph safe):

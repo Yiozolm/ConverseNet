@@ -139,10 +139,6 @@ std::vector<Tensor> end_graph_cache() {
             owned.push_back(entry.lambda);
         if (entry.uz.defined())
             owned.push_back(entry.uz);
-        if (entry.tab_lo.defined())
-            owned.push_back(entry.tab_lo);
-        if (entry.twid_lo.defined())
-            owned.push_back(entry.twid_lo);
     }
     for (auto &token : graph_resources)
         owned.push_back(std::move(token));

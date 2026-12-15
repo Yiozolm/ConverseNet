@@ -3,6 +3,7 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../planner/cost_model.h"
 #include "cufftdx_infer.h"
+#include "cufftdx_inference.h"
 #include "../core/cache.h"
 #include "../core/config.h"
 #include "../core/cufftdx_row_tma.h"
@@ -470,8 +471,14 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
             const bool form1_safe = std::isfinite(cached_err_f1) && cached_err_f1 <= kForm1MaxErrBound;
             const bool alias_safe = alias_eligible && hr_fallback_numerically_safe(cached_err_hr);
             const auto plan = plan_nearest_fp32(make_problem(alias_safe, form1_safe));
-            if (plan.path == NearestFp32Path::AliasNearest)
-                return Tensor();
+            if (plan.path == NearestFp32Path::AliasNearest) {
+                if (auto out = fixed_filter_alias_nearest(y, weight, bias, scale, eps, /*pre_verified=*/true);
+                    out.defined())
+                    return out;
+                const auto fb_plan = plan_nearest_fp32(make_problem(/*allow_alias=*/false, /*allow_form1=*/false));
+                return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                                       dev, stream, static_cast<int>(fb_plan.chunk));
+            }
             if (plan.path == NearestFp32Path::PolyForm1Hot && form1_safe) {
                 if (!G_cached.defined()) {
                     if (capturing) {

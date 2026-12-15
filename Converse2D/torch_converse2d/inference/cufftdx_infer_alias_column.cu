@@ -551,12 +551,9 @@ __device__ __forceinline__ void alias_half_solve(typename P::complex_type (&reg)
     }
     __syncthreads();
     const unsigned lane = tid / P::TX;
-    const unsigned gplane = a.filter.batch_kernels
-        ? (plane + a.filter.plane_offset)
-        : (plane + a.filter.plane_offset) % a.filter.channels;
     alias_spectral_solve<P, KH, NEAREST>(reg, stab, stwid, suz, fy_smem,
         reinterpret_cast<dx::Part3 *>(work), a.filter, tid % P::TX, lane, lane % G,
-        (plane + a.filter.plane_offset) % a.filter.channels, active, gplane, w0);
+        (plane + a.filter.plane_offset) % a.filter.channels, active);
     typename P::ColI().execute(reg, work);
     __syncthreads();
 }
@@ -892,8 +889,6 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
     a.tab = static_cast<const float2 *>(taps.tab);
     a.twid = static_cast<const float2 *>(taps.twid);
     a.uz = static_cast<const float2 *>(taps.uz);
-    a.tab_lo = static_cast<const float2 *>(taps.tab_lo);
-    a.twid_lo = static_cast<const float2 *>(taps.twid_lo);
     a.lamv = taps.lamv;
     a.pitch = static_cast<unsigned>(p);
     a.H = static_cast<unsigned>(h);
@@ -986,8 +981,6 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
     cudaError_t error;
     const auto kernel = [&] {
         if constexpr (NEAREST) {
-            if (a.tab_lo != nullptr)
-                return dx::configure_kernel<dx::alias_nearest_column_taps_df64<P, KH>>(error, smem, stream, dev);
             return dx::configure_kernel<dx::alias_nearest_column_taps<P, KH>>(error, smem, stream, dev);
         } else {
             return dx::configure_kernel<dx::alias_column_taps<P, KH>>(error, smem, stream, dev);

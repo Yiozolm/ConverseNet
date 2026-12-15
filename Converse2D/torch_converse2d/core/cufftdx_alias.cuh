@@ -80,8 +80,6 @@ struct AliasColArgs {
     unsigned plane_offset;
     float inv_hw;
     bool batch_kernels;
-    const float2 *tab_lo = nullptr;
-    const float2 *twid_lo = nullptr;
 };
 
 template <class P, int KH, bool NEAREST>
@@ -120,12 +118,12 @@ __device__ __forceinline__ void alias_load_taps_smem(
     }
 }
 
-template <class P, int KH, bool NEAREST, bool REFINE = false>
+template <class P, int KH, bool NEAREST>
 __device__ __forceinline__ void alias_spectral_solve(
     typename P::complex_type (&reg)[P::storage], const float2 *stab, const float2 *stwid,
     const float2 *suz, const float2 *fy_smem, Part3 *part_smem,
     const AliasColArgs &a, unsigned tx, unsigned f_lane, unsigned g_lane,
-    unsigned c, bool active, unsigned gplane = 0u, unsigned w0 = 0u) {
+    unsigned c, bool active) {
     using C = typename P::complex_type;
     constexpr unsigned HS = P::height, S = P::S, G = P::G_, F = P::F;
     constexpr unsigned EPT = P::ColF::elements_per_thread;
@@ -161,32 +159,9 @@ __device__ __forceinline__ void alias_spectral_solve(
 #pragma unroll
         for (int k = 0; k < KH; ++k)
             ctab_local[k] = stab[f_lane * KH + k];
-        [[maybe_unused]] float cancel_thresh = -1.0f;
-        if constexpr (NEAREST && REFINE) {
-            if (a.tab_lo != nullptr) {
-                cancel_thresh =
-                    taps_detail::kTapsCancelRatio * taps_detail::taps_l1_bound<KH>(ctab_local) -
-                    __ldg(a.lamv + c);
-            }
-        }
 #pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) {
-            float2 fb = eval_taps<KH>(ctab_local, tw_reg[i]);
-            if constexpr (NEAREST && REFINE) {
-                if (__builtin_expect(a.tab_lo != nullptr && fmaxf(fabsf(fb.x), fabsf(fb.y)) < cancel_thresh, 0)) {
-                    const unsigned b_lane = f_lane / G;
-                    const unsigned Ws = a.W * S;
-                    const unsigned v_full = (w0 + g_lane) + b_lane * a.W;
-                    const bool mirrored = v_full > (Ws / 2u);
-                    const unsigned v_stored = mirrored ? (Ws - v_full) : v_full;
-                    const size_t col = static_cast<size_t>(gplane) * a.hr_half + v_stored;
-                    const unsigned u = tx + i * P::TX;
-                    fb = taps_detail::eval_taps_df64_stream<KH>(
-                        ctab_local, a.tab_lo + col * KH, mirrored, tw_reg[i], __ldg(&a.twid_lo[u]));
-                }
-            }
-            fb_reg[i] = fb;
-        }
+        for (unsigned i = 0; i < EPT; ++i)
+            fb_reg[i] = eval_taps<KH>(ctab_local, tw_reg[i]);
 #pragma unroll
         for (unsigned m = 0; m < K_SUB; ++m) {
             float sr = 0.f, si = 0.f, pw = 0.f;
@@ -247,7 +222,7 @@ __device__ __forceinline__ void alias_spectral_solve(
     __syncthreads();
 }
 
-template <class P, int KH, bool NEAREST, bool REFINE = false>
+template <class P, int KH, bool NEAREST>
 __device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned char *smem) {
     using ColF = typename P::ColF;
     using ColI = typename P::ColI;
@@ -329,8 +304,8 @@ __device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned
         load_fy();
     }
 
-    alias_spectral_solve<P, KH, NEAREST, REFINE>(
-        reg, stab, stwid, suz, fy_smem, part_smem, a, tx, f_lane, g_lane, c, active, gplane, w0);
+    alias_spectral_solve<P, KH, NEAREST>(
+        reg, stab, stwid, suz, fy_smem, part_smem, a, tx, f_lane, g_lane, c, active);
 
     ColI().execute(reg, smem);
     __syncthreads();
@@ -376,14 +351,7 @@ __global__ void __launch_bounds__(P::threads, P::NEAREST_MINB)
 #endif
     alias_nearest_column_taps(const AliasColArgs a) {
     extern __shared__ __align__(16) unsigned char smem[];
-    alias_column_body<P, KH, true, false>(a, smem);
-}
-
-template <class P, int KH>
-__global__ void __launch_bounds__(P::threads, 1)
-    alias_nearest_column_taps_df64(const AliasColArgs a) {
-    extern __shared__ __align__(16) unsigned char smem[];
-    alias_column_body<P, KH, true, true>(a, smem);
+    alias_column_body<P, KH, true>(a, smem);
 }
 
 } // namespace converse2d::dx

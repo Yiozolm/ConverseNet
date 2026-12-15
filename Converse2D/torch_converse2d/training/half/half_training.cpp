@@ -579,7 +579,8 @@ class TapsS1SharedTrain : public torch::autograd::Function<TapsS1SharedTrain> {
 // rebuilt on the backward stream for the requested gradient mask.
 torch::autograd::variable_list alias_forward(
     torch::autograd::AutogradContext *ctx, const Tensor &x, const Tensor &prior,
-    const Tensor &weight, const Tensor &bias, int64_t scale, double eps) {
+    const Tensor &weight, const Tensor &bias, int64_t scale, double eps,
+    bool pre_verified = false) {
     const bool nearest = !prior.defined();
     const int dev = x.get_device();
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
@@ -592,17 +593,19 @@ torch::autograd::variable_list alias_forward(
     C10_CUDA_CHECK(configured);
 
     DxTrainTapPrep prep;
+    if (nearest) {
+        prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, scale, /*check_safety=*/!pre_verified);
+        if (!prep.tab.defined())
+            return {};
+    }
     const auto column = [&](void *z, const void *fy, int64_t count, int64_t first, cudaStream_t s) {
-        if (first == 0)
-            prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, nearest ? scale : 1);
+        if (!nearest && first == 0)
+            prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, 1, false);
         C10_CUDA_CHECK(launch_dx_col_alias_train(
             {z, nullptr, fy, nullptr, prep.tab.const_data_ptr(), prep.twid.const_data_ptr(),
              nearest ? prep.uz.const_data_ptr() : nullptr, prep.lam.const_data_ptr<float>(),
              nullptr, nullptr, count, first, C, H, W, scale,
-             weight.size(0) == B && B > 1, false,
-             (nearest && prep.tab_lo.defined()) ? prep.tab_lo.const_data_ptr() : nullptr,
-             (nearest && prep.twid_lo.defined()) ? prep.twid_lo.const_data_ptr() : nullptr,
-             (nearest && prep.needs_df64.defined()) ? prep.needs_df64.const_data_ptr() : nullptr}, kh, false, s));
+             weight.size(0) == B && B > 1, false}, kh, false, s));
     };
     auto out = at::empty({B, C, Hs, Ws}, x.options());
     if (!converse2d::runtime::run_alias_row_column_forward(
@@ -610,7 +613,7 @@ torch::autograd::variable_list alias_forward(
             dx_col_alias_train_groups(Hs, W, scale), column))
         return {};
     if (nearest)
-        ctx->save_for_backward({x, weight, bias, prep.needs_df64.defined() ? prep.needs_df64 : Tensor()});
+        ctx->save_for_backward({x, weight, bias});
     else
         ctx->save_for_backward({x, prior, weight, bias});
     ctx->saved_data["scale"] = scale;
@@ -630,9 +633,10 @@ torch::autograd::variable_list alias_backward(
     const int dev = x.get_device();
     c10::cuda::CUDAGuard guard(x.device());
     constexpr size_t n_inputs = Nearest ? 3 : 4;
+    constexpr size_t n_extra = Nearest ? 3 : 2;
     const auto reference_vjp = [&](bool create_graph) {
         at::AutoGradMode enable_grad(true);
-        torch::autograd::variable_list result(n_inputs + 2);
+        torch::autograd::variable_list result(n_inputs + n_extra);
         std::vector<Tensor> proxy, requested;
         for (size_t i = 0; i < n_inputs; ++i) {
             proxy.push_back(a[i].view_as(a[i]));
@@ -658,7 +662,7 @@ torch::autograd::variable_list alias_backward(
     const bool need_p = !Nearest && ctx->needs_input_grad(1);
     const bool need_k = ctx->needs_input_grad(wi), need_b = ctx->needs_input_grad(bi);
     const bool need_kb = need_k || need_b;
-    torch::autograd::variable_list result(n_inputs + 2);
+    torch::autograd::variable_list result(n_inputs + n_extra);
     if (!(need_x || need_p || need_kb))
         return result;
 
@@ -680,20 +684,16 @@ torch::autograd::variable_list alias_backward(
                                  x.options().dtype(at::kComplexFloat)) : Tensor();
     auto gd = need_b ? at::empty({B * groups, C},
                                  x.options().dtype(at::kDouble)) : Tensor();
-    const Tensor saved_flag = (Nearest && a.size() > 3) ? a[3] : Tensor();
     DxTrainTapPrep prep;
     const auto column = [&](void *u, const void *p, const void *fy, void *gy,
                             int64_t count, int64_t first, cudaStream_t s) {
         if (first == 0)
-            prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, Nearest ? scale : 1, saved_flag);
+            prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, Nearest ? scale : 1, false);
         C10_CUDA_CHECK(launch_dx_col_alias_train(
             {u, p, fy, gy, prep.tab.const_data_ptr(), prep.twid.const_data_ptr(),
              Nearest ? prep.uz.const_data_ptr() : nullptr, prep.lam.const_data_ptr<float>(),
              need_k ? gt.data_ptr() : nullptr, need_b ? gd.data_ptr<double>() : nullptr,
-             count, first, C, H, W, scale, KB == B && B > 1, need_p,
-             (Nearest && prep.tab_lo.defined()) ? prep.tab_lo.const_data_ptr() : nullptr,
-             (Nearest && prep.twid_lo.defined()) ? prep.twid_lo.const_data_ptr() : nullptr,
-             (Nearest && prep.needs_df64.defined()) ? prep.needs_df64.const_data_ptr() : nullptr}, kh, true, s));
+             count, first, C, H, W, scale, KB == B && B > 1, need_p}, kh, true, s));
     };
     if (!converse2d::runtime::run_alias_row_column_backward(
             need_kb ? column_input(x, 0) : x,
@@ -717,8 +717,8 @@ class AliasNearestTrain : public torch::autograd::Function<AliasNearestTrain> {
   public:
     static torch::autograd::variable_list forward(
         torch::autograd::AutogradContext *ctx, Tensor x, Tensor weight,
-        Tensor bias, int64_t scale, double eps) {
-        return alias_forward(ctx, x, Tensor(), weight, bias, scale, eps);
+        Tensor bias, int64_t scale, double eps, bool pre_verified) {
+        return alias_forward(ctx, x, Tensor(), weight, bias, scale, eps, pre_verified);
     }
 
     static torch::autograd::variable_list backward(
@@ -1186,9 +1186,10 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
     const int64_t alias_groups = alias_supported
         ? dx_col_alias_train_groups(Hs, W, scale) : 0;
     int chosen_fb = -1;
+    bool alias_pre_verified = false;
     if (auto poly_out = polyphase_nearest_train(x, weight, bias, scale, eps, dx_train,
                                                 alias_supported, safe_spatial,
-                                                alias_groups, &chosen_fb);
+                                                alias_groups, &chosen_fb, &alias_pre_verified);
         poly_out.defined()) {
         return poly_out;
     }
@@ -1197,7 +1198,7 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
                                (chosen_fb >= 0 ? (chosen_fb == 0)
                                                : prefer_alias_column_train(Hs, Ws));
         if (use_alias) {
-            auto out = AliasNearestTrain::apply(x, weight, bias, scale, eps);
+            auto out = AliasNearestTrain::apply(x, weight, bias, scale, eps, alias_pre_verified);
             if (!out.empty())
                 return out.front();
         }

@@ -658,9 +658,12 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
                                    double eps, bool dx_train,
                                    bool alias_eligible, bool safe_spatial,
                                    int64_t alias_groups,
-                                   int *chosen_fallback_out) {
+                                   int *chosen_fallback_out,
+                                   bool *alias_pre_verified_out) {
     if (chosen_fallback_out)
         *chosen_fallback_out = -1;
+    if (alias_pre_verified_out)
+        *alias_pre_verified_out = false;
     if (!x.is_cuda() || x.scalar_type() != at::kFloat ||
         weight.scalar_type() != at::kFloat || bias.scalar_type() != at::kFloat)
         return Tensor();
@@ -748,10 +751,21 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
         dhat = Tensor();
         const bool hr_fb = (plan.fallback_path == NearestTrainFallback::AliasNearest ||
                             plan.fallback_path == NearestTrainFallback::SpatialNearest);
-        if (hr_fb && hr_fallback_numerically_safe(err_hr) && plan.fallback_us < plan.poly_f2b_us) {
-            if (chosen_fallback_out)
-                *chosen_fallback_out = static_cast<int>(plan.fallback_path);
-            return Tensor();
+        if (hr_fb) {
+            const float err_hr_32 = err_hr * 16777216.0f; // 2^24 = u32 / u48
+            if (plan.fallback_path == NearestTrainFallback::AliasNearest &&
+                hr_fallback_numerically_safe(err_hr_32) && plan.fallback_us < plan.poly_f2b_us) {
+                if (chosen_fallback_out)
+                    *chosen_fallback_out = static_cast<int>(NearestTrainFallback::AliasNearest);
+                if (alias_pre_verified_out)
+                    *alias_pre_verified_out = true;
+                return Tensor();
+            }
+            if (safe_spatial && hr_fallback_numerically_safe(err_hr) && plan.spatial_us < plan.poly_f2b_us) {
+                if (chosen_fallback_out)
+                    *chosen_fallback_out = static_cast<int>(NearestTrainFallback::SpatialNearest);
+                return Tensor();
+            }
         }
         auto empty_t = at::empty({0}, x.options());
         return PolyphaseNearestTrain::apply(

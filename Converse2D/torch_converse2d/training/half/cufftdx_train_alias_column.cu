@@ -77,9 +77,6 @@ struct Args {
     unsigned channels, W, Ws, lr_half, hr_half, pitch;
     float inv_hw, inv_ws;
     bool batch_kernels, need_p;
-    const float2 *tab_lo;
-    const float2 *twid_lo;
-    const int *needs_df64;
 };
 
 struct Column {
@@ -202,33 +199,6 @@ struct Tables {
         return dx::eval_taps<KH>(tap + f_lane * KH, tw);
     }
 
-    template <bool Refine>
-    __device__ __forceinline__ float cancel_threshold(unsigned f_lane, float lam, bool enabled) const {
-        if constexpr (Nearest && Refine) {
-            if (enabled)
-                return converse2d::taps_detail::kTapsCancelRatio *
-                           converse2d::taps_detail::taps_l1_bound<KH>(tap + f_lane * KH) -
-                       lam;
-        }
-        return -1.0f;
-    }
-
-    template <bool Refine>
-    __device__ __forceinline__ float2 filter_adaptive(
-        unsigned f_lane, float2 tw, unsigned u, const Column &col,
-        int64_t table_plane, const Args &a, float cancel_thresh) const {
-        const float2 *ctab = tap + f_lane * KH;
-        float2 k = dx::eval_taps<KH>(ctab, tw);
-        if constexpr (Nearest && Refine) {
-            if (__builtin_expect(a.tab_lo != nullptr && fmaxf(fabsf(k.x), fabsf(k.y)) < cancel_thresh, 0)) {
-                const auto *src_lo = a.tab_lo + (table_plane * a.hr_half + col.v) * KH;
-                k = converse2d::taps_detail::eval_taps_df64_stream<KH>(
-                    ctab, src_lo, col.mirrored, tw, __ldg(&a.twid_lo[u]));
-            }
-        }
-        return k;
-    }
-
     __device__ __forceinline__ float2 phi(unsigned f_lane, float2 tw) const {
         return dx::cmul(taps_detail::nearest_repeat_factor<P::S>(tw), uz[f_lane]);
     }
@@ -265,22 +235,15 @@ __device__ __forceinline__ unsigned partial_index(unsigned m, unsigned lane, uns
     return (m * P::F + lane) * P::TX + tx;
 }
 
-template <class P, bool Nearest, int KH, bool Refine = false>
+template <class P, bool Nearest, int KH>
 #ifdef __CUDA_ARCH__
 __global__ void __launch_bounds__(
-    P::threads, Refine ? 1 : P::min_blocks(__CUDA_ARCH__, P::template smem_size<Nearest, false>(), 72))
+    P::threads, P::min_blocks(__CUDA_ARCH__, P::template smem_size<Nearest, false>(), 72))
 #else
 __global__ void __launch_bounds__(P::threads)
 #endif
 col_alias_train_fwd_kernel(Args a) {
     extern __shared__ __align__(16) unsigned char work[];
-    if constexpr (Nearest) {
-        if (a.needs_df64 != nullptr) {
-            const bool flag = __ldg(a.needs_df64) != 0;
-            if constexpr (Refine) { if (!flag) return; }
-            else                  { if (flag)  return; }
-        }
-    }
     using ColF = typename P::ColF;
     using C = typename P::C;
     constexpr float inv_s2 = 1.f / (P::S * P::S);
@@ -301,10 +264,6 @@ col_alias_train_fwd_kernel(Args a) {
     load_observation<P>(a, fy, tid, w0);
     __syncthreads();
     const float lam = a.lam[plane % a.channels];
-    [[maybe_unused]] const Column col_f = Column::get<P>(a, w0, f_lane);
-    [[maybe_unused]] const int64_t table_plane = a.batch_kernels ? plane : plane % a.channels;
-    [[maybe_unused]] const float cancel_thresh =
-        active ? tables.template cancel_threshold<Refine>(f_lane, lam, a.tab_lo != nullptr) : -1.0f;
     if (active) {
 #pragma unroll
         for (unsigned m = 0; m < P::K_SUB; ++m) {
@@ -314,8 +273,7 @@ col_alias_train_fwd_kernel(Args a) {
             for (unsigned di = 0; di < P::S; ++di) {
                 const unsigned i = m + di * P::K_SUB;
                 const auto tw = tables.twiddle(tx, i);
-                const auto k = tables.template filter_adaptive<Refine>(
-                    f_lane, tw, tx + i * P::TX, col_f, table_plane, a, cancel_thresh);
+                const auto k = tables.filter(f_lane, tw);
                 const float2 p = Nearest ? tables.phi(f_lane, tw) : make_float2(reg[i].x, reg[i].y);
                 add_product(kp, k, p);
                 power = fmaf(k.x, k.x, fmaf(k.y, k.y, power));
@@ -345,8 +303,7 @@ col_alias_train_fwd_kernel(Args a) {
             for (unsigned di = 0; di < P::S; ++di) {
                 const unsigned i = m + di * P::K_SUB;
                 const auto tw = tables.twiddle(tx, i);
-                const auto k = tables.template filter_adaptive<Refine>(
-                    f_lane, tw, tx + i * P::TX, col_f, table_plane, a, cancel_thresh);
+                const auto k = tables.filter(f_lane, tw);
                 float2 value{};
                 if constexpr (Nearest)
                     value = dx::cmul(y, tables.phi(f_lane, tw));
@@ -401,22 +358,15 @@ __device__ __forceinline__ void reduce_gradients(
     }
 }
 
-template <class P, bool Nearest, int KH, bool Refine = false>
+template <class P, bool Nearest, int KH>
 #ifdef __CUDA_ARCH__
 __global__ void __launch_bounds__(
-    P::threads, Refine ? 1 : P::min_blocks(__CUDA_ARCH__, P::template smem_size<Nearest, true>(), 112))
+    P::threads, P::min_blocks(__CUDA_ARCH__, P::template smem_size<Nearest, true>(), 112))
 #else
 __global__ void __launch_bounds__(P::threads)
 #endif
 col_alias_train_bwd_kernel(Args a) {
     extern __shared__ __align__(16) unsigned char work[];
-    if constexpr (Nearest) {
-        if (a.needs_df64 != nullptr) {
-            const bool flag = __ldg(a.needs_df64) != 0;
-            if constexpr (Refine) { if (!flag) return; }
-            else                  { if (flag)  return; }
-        }
-    }
     using ColF = typename P::ColF;
     using C = typename P::C;
     using Partial = typename P::template Partial<Nearest>;
@@ -457,10 +407,6 @@ col_alias_train_bwd_kernel(Args a) {
         load_observation<P, fy_in_prior>(a, fy, tid, w0);
     // Each lane owns S vertical aliases. Mirrored horizontal aliases were
     // conjugated before the column FFT and are at the same vertical index.
-    const float lam_bwd = a.lam[channel];
-    [[maybe_unused]] const int64_t table_plane_bwd = a.batch_kernels ? plane : plane % a.channels;
-    [[maybe_unused]] const float cancel_thresh_bwd =
-        col.active ? tables.template cancel_threshold<Refine>(f_lane, lam_bwd, a.tab_lo != nullptr) : -1.0f;
     if (col.active) {
 #pragma unroll
         for (unsigned m = 0; m < P::K_SUB; ++m) {
@@ -469,8 +415,7 @@ col_alias_train_bwd_kernel(Args a) {
             for (unsigned di = 0; di < P::S; ++di) {
                 const unsigned i = m + di * P::K_SUB;
                 const auto tw = tables.twiddle(tx, i);
-                const auto k = tables.template filter_adaptive<Refine>(
-                    f_lane, tw, tx + i * P::TX, col, table_plane_bwd, a, cancel_thresh_bwd);
+                const auto k = tables.filter(f_lane, tw);
                 const float2 gt = make_float2(reg[i].x * a.inv_hw, reg[i].y * a.inv_hw);
                 add_product(part.fg, k, gt);
                 part.power = fmaf(k.x, k.x, fmaf(k.y, k.y, part.power));
@@ -541,8 +486,7 @@ col_alias_train_bwd_kernel(Args a) {
                     for (unsigned di = 0; di < P::S; ++di) {
                         const unsigned i = m + di * P::K_SUB;
                         const auto tw = tables.twiddle(tx, i);
-                        const auto k = tables.template filter_adaptive<Refine>(
-                            f_lane, tw, tx + i * P::TX, col, table_plane_bwd, a, cancel_thresh_bwd);
+                        const auto k = tables.filter(f_lane, tw);
                         float2 p;
                         if constexpr (Nearest) {
                             p = dx::cmul(y, tables.phi(f_lane, tw));
@@ -623,12 +567,12 @@ Result visit_shape(int64_t Hs, int64_t scale, Result fallback, Visitor visit) {
     return fallback;
 }
 
-template <class P, bool Nearest, bool Backward, int KH, bool Refine = false>
+template <class P, bool Nearest, bool Backward, int KH>
 constexpr auto alias_kernel() {
     if constexpr (Backward)
-        return col_alias_train_bwd_kernel<P, Nearest, KH, Refine>;
+        return col_alias_train_bwd_kernel<P, Nearest, KH>;
     else
-        return col_alias_train_fwd_kernel<P, Nearest, KH, Refine>;
+        return col_alias_train_fwd_kernel<P, Nearest, KH>;
 }
 
 template <class Visitor>
@@ -711,14 +655,8 @@ cudaError_t configure_dx_col_alias_train(int64_t Hs, int64_t scale, int kh,
         return visit_mode(kh, nearest, backward, [&](auto taps, auto prior, auto pass) {
             constexpr bool N = decltype(prior)::value, B = decltype(pass)::value;
             constexpr int K = decltype(taps)::value;
-            auto err = dx::configure_smem<alias_kernel<P, N, B, K, false>()>(
+            return dx::configure_smem<alias_kernel<P, N, B, K>()>(
                 P::template smem_size<N, B>(), stream, dev);
-            if constexpr (N) {
-                if (err == cudaSuccess)
-                    err = dx::configure_smem<alias_kernel<P, true, B, K, true>()>(
-                        P::template smem_size<true, B>(), stream, dev);
-            }
-            return err;
         });
     });
 }
@@ -736,10 +674,7 @@ cudaError_t launch_dx_col_alias_train(const DxColAliasTrainArgs &args, int kh,
                  static_cast<unsigned>(Ws / 2 + 1),
                  static_cast<unsigned>(converse2d::row_pitch(Ws)),
                  static_cast<float>(1.0 / (static_cast<double>(Hs) * Ws)),
-                 static_cast<float>(1.0 / Ws), args.batch_kernels, args.need_p,
-                 static_cast<const float2 *>(args.tab_lo),
-                 static_cast<const float2 *>(args.twid_lo),
-                 static_cast<const int *>(args.needs_df64)};
+                 static_cast<float>(1.0 / Ws), args.batch_kernels, args.need_p};
     return visit_shape(Hs, args.scale, cudaErrorInvalidValue, [&](auto shape) {
         using P = decltype(shape);
         const dim3 grid((a.lr_half + P::G_ - 1) / P::G_, static_cast<unsigned>(args.count));
@@ -747,16 +682,7 @@ cudaError_t launch_dx_col_alias_train(const DxColAliasTrainArgs &args, int kh,
             constexpr bool N = decltype(prior)::value, B = decltype(pass)::value;
             constexpr int K = decltype(taps)::value;
             constexpr unsigned smem = P::template smem_size<N, B>();
-            if constexpr (N) {
-                if (a.needs_df64 != nullptr) {
-                    alias_kernel<P, true, B, K, false>()<<<grid, P::block_dim, smem, stream>>>(a);
-                    if (const auto err = cudaGetLastError())
-                        return err;
-                    alias_kernel<P, true, B, K, true>()<<<grid, P::block_dim, smem, stream>>>(a);
-                    return cudaGetLastError();
-                }
-            }
-            alias_kernel<P, N, B, K, false>()<<<grid, P::block_dim, smem, stream>>>(a);
+            alias_kernel<P, N, B, K>()<<<grid, P::block_dim, smem, stream>>>(a);
             return cudaGetLastError();
         });
     });

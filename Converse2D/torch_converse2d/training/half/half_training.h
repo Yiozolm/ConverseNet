@@ -53,7 +53,6 @@ void clear_half_training_cache();
 struct PsfGeometry {
     at::Tensor ew64;    // (kw, ws/2 + 1) complex128
     at::Tensor twid;    // (hs) complex64: exp(-2 pi i u / hs)
-    at::Tensor twid_lo; // (hs) complex64: exact IEEE-754 low-half residual of twid
     at::Tensor r64;     // (kh, hs) complex128 (populated only for general kh fallback)
     at::Tensor uz;      // (ws/2 + 1) complex64: U_s(v, ws) for nearest_scale in {2, 3}
 };
@@ -126,16 +125,13 @@ struct DxTrainTapPrep {
     at::Tensor twid;       // (H) complex64 (cached read-only)
     at::Tensor lam;        // (C) float32
     at::Tensor uz;         // (W/2+1) complex64 for implicit nearest
-    at::Tensor tab_lo;     // (KB * C * WH * KH) complex64 residual (nearest_scale in {2, 3})
-    at::Tensor twid_lo;    // (H) complex64 residual (nearest_scale in {2, 3})
-    at::Tensor needs_df64; // (1) int32 device flag (0 = fast FP32 safe, 1 = df64 refine)
 };
 
 DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
                                      const at::Tensor &bias,
                                      int64_t H, int64_t W, int64_t C,
                                      double eps, int64_t nearest_scale = 1,
-                                     const at::Tensor &existing_flag = at::Tensor());
+                                     bool check_safety = false);
 
 std::pair<at::Tensor, at::Tensor> dx_train_finalize_taps_and_bias(
     const at::Tensor &grad_tab_partials, const at::Tensor &grad_lam_partials,

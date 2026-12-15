@@ -130,7 +130,7 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
             auto out = inference::fixed_filter(x, weight, bias, eps);
             if (out.defined())
                 return out;
-        } else if (scale == 2 || scale == 3) {
+        } else if (!precise_otf && (scale == 2 || scale == 3)) {
             auto out = inference::fixed_filter_alias(x, x0, weight, bias, scale, eps);
             if (out.defined())
                 return out;

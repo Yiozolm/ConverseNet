@@ -739,8 +739,9 @@ __global__ void poly_build_transfer_kernel(
             atomicMax(reinterpret_cast<int *>(max_err_bound_out), __float_as_int(bound_f));
         }
         if (max_hr_err_out != nullptr) {
+            // C3 pre-gate: AliasNearest runs pure-FP32 eval_taps (no df64 refine), so gate at u32.
             const double hr_bound = (den > 0.0 && isfinite(den) && isfinite(l1_k))
-                ? (l1_k * kUdf48) / (gx * den)
+                ? (l1_k * kU32) / (gx * den)
                 : 1.0e30;
             const float hr_f = isfinite(hr_bound) ? static_cast<float>(fmax(hr_bound, 0.0)) : 1.0e30f;
             atomicMax(reinterpret_cast<int *>(max_hr_err_out), __float_as_int(hr_f));

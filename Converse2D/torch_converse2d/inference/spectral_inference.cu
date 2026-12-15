@@ -290,8 +290,6 @@ __device__ __forceinline__ void alias_solve_taps_body(
         const float2 *__restrict__ tab,
         const float2 *__restrict__ twid,
         const float2 *__restrict__ uz,
-        const float2 *__restrict__ tab_lo,
-        const float2 *__restrict__ twid_lo,
         const float *__restrict__ lambda,
         c10::complex<float> *__restrict__ out,
         I total, I C, I H, I W, bool batch_kernels,
@@ -336,19 +334,7 @@ __device__ __forceinline__ void alias_solve_taps_body(
                 ctab[2 * k - 1] = ak;
                 ctab[2 * k] = dk;
             }
-            float2 fb = converse2d::taps_detail::eval_taps<KH>(ctab, tw);
-            if constexpr (NEAREST) {
-                if (__builtin_expect(tab_lo != nullptr, 0)) {
-                    const float m = converse2d::taps_detail::taps_l1_bound<KH>(ctab);
-                    if (__builtin_expect(
-                            fmaxf(fabsf(fb.x), fabsf(fb.y)) + __ldg(&lambda[c]) <
-                                converse2d::taps_detail::kTapsCancelRatio * m,
-                            0)) {
-                        fb = converse2d::taps_detail::eval_taps_df64_stream<KH>(
-                            ctab, tab_lo + col * KH, mirrored_col, tw, __ldg(&twid_lo[hh]));
-                    }
-                }
-            }
+            const float2 fb = converse2d::taps_detail::eval_taps<KH>(ctab, tw);
             const z x0 = [&] {
                 if constexpr (NEAREST) {
                     const auto u = converse2d::taps_detail::nearest_repeat_factor<SCALE>(tw);
@@ -400,7 +386,7 @@ __global__ void alias_solve_fused_taps(const c10::complex<float> *fy,
                                        const float *lambda, c10::complex<float> *out,
                                        I total, I C, I H, I W, bool batch_kernels,
                                        float output_scale) {
-    alias_solve_taps_body<SCALE, KH, I, false>(fy, fx0, tab, twid, nullptr, nullptr, nullptr, lambda,
+    alias_solve_taps_body<SCALE, KH, I, false>(fy, fx0, tab, twid, nullptr, lambda,
         out, total, C, H, W, batch_kernels, output_scale);
 }
 
@@ -408,12 +394,11 @@ template <int SCALE, int KH, typename I>
 __global__ void alias_nearest_solve_fused_taps(const c10::complex<float> *fy,
                                                const float2 *tab, const float2 *twid,
                                                const float2 *uz,
-                                               const float2 *tab_lo, const float2 *twid_lo,
                                                const float *lambda,
                                                c10::complex<float> *out, I total, I C,
                                                I H, I W, bool batch_kernels,
                                                float output_scale) {
-    alias_solve_taps_body<SCALE, KH, I, true>(fy, nullptr, tab, twid, uz, tab_lo, twid_lo, lambda,
+    alias_solve_taps_body<SCALE, KH, I, true>(fy, nullptr, tab, twid, uz, lambda,
         out, total, C, H, W, batch_kernels, output_scale);
 }
 
@@ -423,22 +408,16 @@ void launch_alias_fused_taps_typed(const at::Tensor &y, const at::Tensor &prior,
                                    const at::Tensor &uz,
                                    const at::Tensor &lambda, at::Tensor &out,
                                    int64_t h, int64_t w, bool batch_kernels,
-                                   float output_scale, cudaStream_t stream,
-                                   const at::Tensor &tab_lo, const at::Tensor &twid_lo) {
+                                   float output_scale, cudaStream_t stream) {
     using z = c10::complex<float>;
     constexpr int threads = 256;
     const I total = I(y.numel()), C = I(y.size(1));
     const auto blocks = (y.numel() + threads - 1) / threads;
     if (uz.defined()) {
-        const float2 *tlo = (tab_lo.defined() && twid_lo.defined())
-            ? static_cast<const float2 *>(tab_lo.const_data_ptr()) : nullptr;
-        const float2 *wlo = (tab_lo.defined() && twid_lo.defined())
-            ? static_cast<const float2 *>(twid_lo.const_data_ptr()) : nullptr;
         alias_nearest_solve_fused_taps<SCALE, KH, I><<<blocks, threads, 0, stream>>>(
             y.data_ptr<z>(), static_cast<const float2 *>(tab.const_data_ptr()),
             static_cast<const float2 *>(twid.const_data_ptr()),
             static_cast<const float2 *>(uz.const_data_ptr()),
-            tlo, wlo,
             lambda.const_data_ptr<float>(), out.data_ptr<z>(), total, C, I(h), I(w),
             batch_kernels, output_scale);
         return;
@@ -671,19 +650,18 @@ void dispatch_taps_index(const at::Tensor &y, const at::Tensor &prior,
                          const at::Tensor &uz, const at::Tensor &lambda,
                          at::Tensor &out, int64_t H, int64_t W,
                          bool batch_kernels, float output_scale,
-                         cudaStream_t stream,
-                         const at::Tensor &tab_lo, const at::Tensor &twid_lo) {
+                         cudaStream_t stream) {
     constexpr int threads = 256;
     const bool small = out.numel() <= INT_MAX - threads &&
                        H * SCALE <= INT_MAX && W * SCALE <= INT_MAX;
     if (small)
         launch_alias_fused_taps_typed<SCALE, KH, int>(
             y, prior, tab, twid, uz, lambda, out, H, W, batch_kernels,
-            output_scale, stream, tab_lo, twid_lo);
+            output_scale, stream);
     else
         launch_alias_fused_taps_typed<SCALE, KH, int64_t>(
             y, prior, tab, twid, uz, lambda, out, H, W, batch_kernels,
-            output_scale, stream, tab_lo, twid_lo);
+            output_scale, stream);
 }
 
 template <int SCALE>
@@ -692,20 +670,19 @@ void dispatch_taps_kh(const at::Tensor &y, const at::Tensor &prior,
                       const at::Tensor &uz, const at::Tensor &lambda,
                       at::Tensor &out, int64_t H, int64_t W,
                       bool batch_kernels, int64_t kh, float output_scale,
-                      cudaStream_t stream,
-                      const at::Tensor &tab_lo, const at::Tensor &twid_lo) {
+                      cudaStream_t stream) {
     switch (kh) {
     case 3:
         dispatch_taps_index<SCALE, 3>(y, prior, tab, twid, uz, lambda, out, H, W,
-                                      batch_kernels, output_scale, stream, tab_lo, twid_lo);
+                                      batch_kernels, output_scale, stream);
         break;
     case 5:
         dispatch_taps_index<SCALE, 5>(y, prior, tab, twid, uz, lambda, out, H, W,
-                                      batch_kernels, output_scale, stream, tab_lo, twid_lo);
+                                      batch_kernels, output_scale, stream);
         break;
     case 7:
         dispatch_taps_index<SCALE, 7>(y, prior, tab, twid, uz, lambda, out, H, W,
-                                      batch_kernels, output_scale, stream, tab_lo, twid_lo);
+                                      batch_kernels, output_scale, stream);
         break;
     default:
         TORCH_CHECK(false, "unsupported kh for alias_fused_taps");
@@ -722,9 +699,7 @@ bool launch_inference_alias_fused_taps(const at::Tensor &y,
                                        at::Tensor &out, int64_t H, int64_t W,
                                        int64_t s, bool batch_kernels,
                                        int64_t kh, double output_scale,
-                                       cudaStream_t stream,
-                                       const at::Tensor &tab_lo,
-                                       const at::Tensor &twid_lo) {
+                                       cudaStream_t stream) {
     if ((s != 2 && s != 3) || (kh != 3 && kh != 5 && kh != 7))
         return false;
     TORCH_CHECK(std::isfinite(output_scale) && output_scale >= 0.0,
@@ -733,10 +708,10 @@ bool launch_inference_alias_fused_taps(const at::Tensor &y,
         output_scale == 0.0 ? 1.0f : static_cast<float>(output_scale);
     if (s == 2)
         dispatch_taps_kh<2>(y, prior, tab, twid, uz, lambda, out, H, W,
-                            batch_kernels, kh, scale_f, stream, tab_lo, twid_lo);
+                            batch_kernels, kh, scale_f, stream);
     else
         dispatch_taps_kh<3>(y, prior, tab, twid, uz, lambda, out, H, W,
-                            batch_kernels, kh, scale_f, stream, tab_lo, twid_lo);
+                            batch_kernels, kh, scale_f, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return true;
 }

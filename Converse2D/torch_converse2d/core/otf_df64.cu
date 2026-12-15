@@ -85,7 +85,7 @@ std::pair<at::Tensor, at::Tensor> build_pair_tables_df64(
     const bool has_bias = bias.defined() && lam_out != nullptr && lam_C > 0;
     auto b = has_bias ? bias.resolve_conj().resolve_neg().contiguous() : at::Tensor();
     c10::cuda::CUDAGuard guard(source.device());
-    auto stream = c10::cuda::getCurrentCUDAStream(source.device());
+    auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
     const int64_t kb = source.size(0), kc = source.size(1);
     const int64_t kh = source.size(2), kw = source.size(3), half = W / 2 + 1;
     const int64_t planes = kb * channels;
@@ -119,7 +119,7 @@ std::pair<at::Tensor, at::Tensor> build_otf_and_lam(
     at::Tensor lam;
     if (!force_fp64 && kh * kw <= kMaxDf64Taps && H <= kMaxDf64Dim && W <= kMaxDf64Dim) {
         c10::cuda::CUDAGuard guard(source.device());
-        auto stream = c10::cuda::getCurrentCUDAStream(source.device());
+        auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
         auto [r, s] = build_pair_tables_df64(source, H, W, kc, bias, C, eps, has_bias ? &lam : nullptr);
         auto fb = at::empty({kb, kc, H, half}, source.options().dtype(at::kComplexFloat));
         otf_from_pair_kernel<<<grid_256(fb.numel()), 256, 0, stream>>>(
