@@ -368,6 +368,15 @@ HardwareProfile query_hardware(int dev) {
     cudaDeviceGetAttribute(&hw.mem_clock_khz, cudaDevAttrMemoryClockRate, dev);
     cudaDeviceGetAttribute(&hw.mem_bus_width, cudaDevAttrGlobalMemoryBusWidth, dev);
     hw.cores_per_sm = (major == 7 || (major == 8 && minor == 0)) ? 64 : 128;
+    if (cudaDeviceGetAttribute(&hw.fp64_perf_ratio,
+                               cudaDevAttrSingleToDoublePrecisionPerfRatio,
+                               dev) != cudaSuccess ||
+        hw.fp64_perf_ratio <= 0) {
+        cudaGetLastError();
+        hw.fp64_perf_ratio = (major == 7 && minor == 5)
+            ? 32
+            : (((major == 8 && minor == 0) || major == 9) ? 2 : 64);
+    }
     cudaDeviceGetAttribute(&hw.win_max, cudaDevAttrMaxAccessPolicyWindowSize, dev);
     cudaDeviceGetAttribute(&hw.persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev);
     hw.l2_per_sm = hw.sm_count > 0 ? static_cast<int64_t>(hw.l2_bytes) / hw.sm_count : 0;

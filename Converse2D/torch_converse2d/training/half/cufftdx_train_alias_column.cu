@@ -618,6 +618,39 @@ int64_t dx_col_alias_train_groups(int64_t Hs, int64_t W, int64_t scale) {
     });
 }
 
+AliasTrainStageAttrs dx_col_alias_train_stage_attrs(int64_t Hs, int64_t scale,
+                                                    int kh, bool nearest) {
+    AliasTrainStageAttrs out{};
+    if ((scale != 2 && scale != 3) || (kh != 3 && kh != 5 && kh != 7))
+        return out;
+    auto query_one = [&](bool backward) -> KernelStageAttrs {
+        KernelStageAttrs a{};
+        visit_shape(Hs, scale, 0, [&](auto shape) {
+            using P = decltype(shape);
+            visit_mode(kh, nearest, backward, [&](auto taps, auto prior, auto pass) {
+                constexpr bool N = decltype(prior)::value, B = decltype(pass)::value;
+                cudaFuncAttributes fa{};
+                const auto kernel = alias_kernel<P, N, B, decltype(taps)::value>();
+                if (cudaFuncGetAttributes(&fa, kernel) == cudaSuccess) {
+                    a.threads = static_cast<int>(P::threads);
+                    a.num_regs = fa.numRegs;
+                    a.static_smem = static_cast<int>(fa.sharedSizeBytes);
+                    a.dynamic_smem = static_cast<int>(P::template smem_size<N, B>());
+                    a.rows_or_cols = static_cast<int>(P::F);
+                } else {
+                    cudaGetLastError();
+                }
+                return cudaSuccess;
+            });
+            return 0;
+        });
+        return a;
+    };
+    out.col_fwd = query_one(false);
+    out.col_bwd = query_one(true);
+    return out;
+}
+
 cudaError_t configure_dx_col_alias_train(int64_t Hs, int64_t scale, int kh,
                                        bool nearest, bool backward,
                                        cudaStream_t stream, int dev) {
@@ -664,6 +697,9 @@ bool dx_col_alias_train_supported(int64_t, int64_t, int64_t, int64_t, bool, int)
     return false;
 }
 int64_t dx_col_alias_train_groups(int64_t, int64_t, int64_t) { return 0; }
+AliasTrainStageAttrs dx_col_alias_train_stage_attrs(int64_t, int64_t, int, bool) {
+    return {};
+}
 cudaError_t configure_dx_col_alias_train(int64_t, int64_t, int, bool, bool,
                                          cudaStream_t, int) {
     return cudaErrorNotSupported;

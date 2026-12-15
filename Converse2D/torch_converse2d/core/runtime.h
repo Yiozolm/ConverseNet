@@ -69,6 +69,7 @@ struct HardwareProfile {
     int mem_clock_khz = 0;
     int mem_bus_width = 0;
     int cores_per_sm = 128;
+    int fp64_perf_ratio = 2;
     int win_max = 0;
     int persist_max = 0;
     int64_t l2_per_sm = 0;

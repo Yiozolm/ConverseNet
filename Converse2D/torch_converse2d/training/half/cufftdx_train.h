@@ -111,9 +111,16 @@ struct DxColAliasTrainArgs {
     bool batch_kernels, need_p;
 };
 
+struct AliasTrainStageAttrs {
+    KernelStageAttrs col_fwd{};
+    KernelStageAttrs col_bwd{};
+};
+
 bool dx_col_alias_train_supported(int64_t Hs, int64_t Ws, int64_t scale,
                                   int64_t kh, bool nearest, int dev);
 int64_t dx_col_alias_train_groups(int64_t Hs, int64_t W, int64_t scale);
+AliasTrainStageAttrs dx_col_alias_train_stage_attrs(int64_t Hs, int64_t scale,
+                                                    int kh, bool nearest);
 cudaError_t configure_dx_col_alias_train(int64_t Hs, int64_t scale, int kh,
                                        bool nearest, bool backward,
                                        cudaStream_t stream, int dev);
