@@ -262,6 +262,25 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
         store_split_complex(dr, di, out, out_lo, 2 * k);
     }
 }
+
+// Coalesced half-spectrum OTF[kbc, u, v] = round_f32(sum_a R[a, u] S[kbc, a, v])
+// in pure-FP32 two-component arithmetic (zero FP64 instructions).
+__global__ void otf_from_pair_kernel(const float4 *__restrict__ r,
+                                     const float4 *__restrict__ s,
+                                     float2 *__restrict__ fb_out,
+                                     long long total, long long kh,
+                                     long long H, long long half) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total)
+        return;
+    const long long v = i % half, rest = i / half;
+    const long long u = rest % H, kbc = rest / H;
+    const float4 *column = s + kbc * kh * half + v;
+    Complex fb{{0.f, 0.f}, {0.f, 0.f}};
+    for (long long a = 0; a < kh; ++a)
+        fb = multiply_add(unpack(r[a * H + u]), unpack(column[a * half]), fb);
+    fb_out[i] = make_float2(rounded(fb.re), rounded(fb.im));
+}
 } // namespace
 
 namespace converse2d::inference {
@@ -302,6 +321,33 @@ void launch_check_alias_taps_safe_cuda(const at::Tensor &tab, const at::Tensor &
         needs_df64.data_ptr<int>(),
         kb, channels, channels, H_lr, W_lr, scale, kh, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+at::Tensor launch_fixed_filter_otf_df64(const at::Tensor &weight, int64_t H, int64_t W) {
+    const int64_t kb = weight.size(0), kc = weight.size(1);
+    const int64_t kh = weight.size(2), kw = weight.size(3), half = W / 2 + 1;
+    const int64_t planes = kb * kc;
+    auto source = weight.resolve_conj().resolve_neg().contiguous();
+    auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
+    auto options = source.options();
+    auto r = at::empty({kh, H, 4}, options);
+    auto s = at::empty({planes, kh, half, 4}, options);
+    auto fb = at::empty({kb, kc, H, half}, options.dtype(at::kComplexFloat));
+    auto blocks = [](int64_t n) { return static_cast<unsigned>((n + 255) / 256); };
+    row_twiddles<<<blocks(kh * H), 256, 0, stream>>>(
+        reinterpret_cast<float4 *>(r.data_ptr<float>()), kh, H);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    const int64_t sums = planes * kh * half;
+    column_sums<<<blocks(sums), 256, 0, stream>>>(
+        source.const_data_ptr<float>(), reinterpret_cast<float4 *>(s.data_ptr<float>()),
+        sums, kc, kc, kh, kw, W, half);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    otf_from_pair_kernel<<<blocks(fb.numel()), 256, 0, stream>>>(
+        reinterpret_cast<const float4 *>(r.const_data_ptr<float>()),
+        reinterpret_cast<const float4 *>(s.const_data_ptr<float>()),
+        reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return fb;
 }
 
 void launch_fixed_filter_transfer(const at::Tensor &weight, const at::Tensor &lambda,

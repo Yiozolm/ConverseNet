@@ -43,6 +43,7 @@ struct CacheEntry {
     int64_t h, w, scale, stream;
     bool real_fft, inference;
     size_t bytes;
+    int8_t otf_mode = 0; // 0 = FP32 rfft2, 1 = df64 separable (FP64 rfft2 if >64 taps), 2 = FP64 rfft2
 };
 
 // Trainable leaves retain a version counter even during inference mode.

@@ -5,7 +5,8 @@
 // miss prepares only FB; a later hit that needs the power spectrum adds it.
 std::pair<at::Tensor, at::Tensor> spectrum(const at::Tensor &,
                                            const at::Tensor &, int64_t, int64_t,
-                                           int64_t, bool, bool power = true);
+                                           int64_t, bool, bool power = true,
+                                           bool precise_otf = false);
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 #include <cuda_runtime.h>
 // output_scale (0 = none) multiplies the corrected spectrum (s=1, or fused

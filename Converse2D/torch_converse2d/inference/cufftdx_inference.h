@@ -58,10 +58,15 @@ void launch_fixed_filter_tap_tables(const at::Tensor &weight, at::Tensor &tab,
                                     int64_t nearest_scale = 1,
                                     at::Tensor *tab_lo = nullptr,
                                     at::Tensor *twid_lo = nullptr);
+// Pure-FP32 two-component (df64) separable direct-DFT OTF builder for small
+// kernels (kh * kw <= 64, H, W <= 2^22): avoids FP32 rfft2 spectral-zero noise
+// without invoking device FP64 instructions.
 void launch_check_alias_taps_safe_cuda(const at::Tensor &tab, const at::Tensor &twid,
                                        const at::Tensor &lambda, at::Tensor &needs_df64,
                                        int64_t kb, int64_t channels,
                                        int64_t H_lr, int64_t W_lr,
                                        int64_t scale, int64_t kh);
+at::Tensor launch_fixed_filter_otf_df64(const at::Tensor &weight,
+                                        int64_t H, int64_t W);
 #endif
 } // namespace converse2d::inference

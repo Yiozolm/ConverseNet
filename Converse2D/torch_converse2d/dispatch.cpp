@@ -70,9 +70,9 @@ static void check_problem(const Tensor &x, const Tensor &weight, const Tensor &b
     }
 }
 
-Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
-                          int64_t scale, double eps,
-                          const std::string &variant) {
+static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor bias,
+                                      int64_t scale, double eps,
+                                      const std::string &variant, bool precise_otf) {
     check_problem(x, weight, bias, scale, eps, variant);
     auto B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t Hs = H * scale, Ws = W * scale;
@@ -139,7 +139,7 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     if (x.scalar_type() != at::kFloat) {
         auto x32 = x.to(at::kFloat);
         auto x032 = same_prior ? x32 : x0.to(at::kFloat);
-        return converse2d_forward(x32, x032, weight, bias, scale, eps, variant)
+        return converse2d_forward_impl(x32, x032, weight, bias, scale, eps, variant, precise_otf)
             .to(x.scalar_type());
     }
     // Folded pipeline (exact v4.0.0 bytes):
@@ -160,11 +160,11 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     if (x.scalar_type() != at::kFloat) {
         auto x32 = x.to(at::kFloat);
         auto x032 = same_prior ? x32 : x0.to(at::kFloat);
-        return converse2d_forward(x32, x032, weight, bias, scale, eps, variant)
+        return converse2d_forward_impl(x32, x032, weight, bias, scale, eps, variant, precise_otf)
             .to(x.scalar_type());
     }
     auto lambda = at::sigmoid(bias - 9.0) + eps;
-    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1);
+    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1, precise_otf);
     auto fb = spectra.first, invw = spectra.second;
     auto fy = real_fft ? at::fft_rfft2(x) : at::fft_fft2(x);
     auto fx0 =
@@ -190,6 +190,13 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
     auto out = real_fft ? at::fft_irfft2(fx, at::IntArrayRef({Hs, Ws}))
                         : at::real(at::fft_ifft2(fx));
     return out;
+}
+
+Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
+                          int64_t scale, double eps,
+                          const std::string &variant) {
+    return converse2d_forward_impl(std::move(x), std::move(x0), std::move(weight),
+                                   std::move(bias), scale, eps, variant, /*precise_otf=*/false);
 }
 
 // Explicit nearest-prior API for s in {2, 3} with odd kh in {3, 5, 7}:
@@ -231,7 +238,17 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
 #endif
     auto prior = at::upsample_nearest2d(
         x, at::IntArrayRef({scale * x.size(2), scale * x.size(3)}));
-    return converse2d_forward(x, prior, weight, bias, scale, eps, variant);
+    bool precise_otf = false;
+#ifdef CONVERSE2D_WITH_CUDA
+    precise_otf = x.is_cuda() && !differentiable && !at::GradMode::is_enabled() &&
+                  x.scalar_type() == at::kFloat &&
+                  !at::autocast::is_autocast_enabled(at::kCUDA) &&
+                  converse2d::runtime::path() != converse2d::runtime::Path::Legacy &&
+                  std::isfinite(eps) &&
+                  eps >= static_cast<double>(std::numeric_limits<float>::min()) &&
+                  eps <= static_cast<double>(std::numeric_limits<float>::max());
+#endif
+    return converse2d_forward_impl(x, prior, weight, bias, scale, eps, variant, precise_otf);
 }
 
 // An explicit nearest-prior API: ordinary forward(x, x0, ...) never guesses
