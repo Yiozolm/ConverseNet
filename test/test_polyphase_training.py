@@ -481,26 +481,37 @@ class PolyphaseTrainingCUDA(CUDATestCase):
                             torch.testing.assert_close(grads[j], ref[idx + 1], atol=1e-6, rtol=1e-6)
                             j += 1
 
-        # 3. CUDA Graph capture of forward in auto mode must NOT sync D2H (routes cleanly to Form 2b).
+        # 3. CUDA Graph capture of forward must NOT sync D2H:
+        #    (a) in `force` mode, PolyphaseNearestTrain skips the D2H gate and matches Form 2b bit-for-bit;
+        #    (b) in `auto` mode, the cost model chooses Form 2b vs fallback safely with zero D2H sync.
         xg = torch.randn(1, 4, 32, 32, device=device, requires_grad=True)
         wg = (torch.randn(1, 4, 5, 5, device=device) * 0.2).requires_grad_(True)
         bg = torch.randn(1, 4, 1, 1, device=device, requires_grad=True)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            _ = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
-        stream.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            out_g = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
-        with torch.no_grad():
-            xg.add_(0.25)
-        graph.replay()
-        torch.cuda.synchronize()
         with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "form2b"}):
-            out_e = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
-        self.assertTrue(torch.equal(out_g.detach(), out_e.detach()))
-        graph.reset()
+            out_e_pre = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
+            del out_e_pre
+        for cap_env, bit_exact in (("force", True), ("auto", False)):
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": cap_env}):
+                with torch.cuda.stream(stream):
+                    _ = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    out_g = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
+            with torch.no_grad():
+                xg.add_(0.25)
+            graph.replay()
+            torch.cuda.synchronize()
+            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "form2b"}):
+                out_e = ops._nearest_forward(xg, wg, bg, 4, 1e-5, "v7")
+            if bit_exact:
+                self.assertIn("PolyphaseNearestTrain", out_g.grad_fn.name())
+                self.assertTrue(torch.equal(out_g.detach(), out_e.detach()))
+            else:
+                torch.testing.assert_close(out_g.detach(), out_e.detach(), atol=2e-5, rtol=2e-5)
+            graph.reset()
 
     def test_module_training_dispatch_converse2d_and_usrnet(self):
         from models.converse_usrnet import ConvReverseDataNet
@@ -568,15 +579,23 @@ class PolyphaseTrainingCUDA(CUDATestCase):
             self.skipTest("extension built without cuFFTDx")
 
         # Verify actual PolyphaseNearestTrain execution inside ConverseUSRNet in auto mode
-        # (sf=3 at 128x128 and sf=4 at 32x32) and force mode (sf=2 at 32x32).
-        for sf, hw, poly_env in ((3, 128, "auto"), (4, 32, "auto"), (2, 32, "force")):
-            with self.subTest(usrnet_adam=(sf, hw, poly_env)):
+        # (well-conditioned alpha=9.0 so untrained kernelnet passes err_est <= 1e-6 Form 1 gate
+        # at sf=3 128x128 and sf=4 32x32), force mode (sf=2 32x32 at alpha=0.0, covering Form 2b),
+        # and auto two-stage safe fallback (sf=3 128x128 at alpha=0.0 where est_f1 ~ 1.18e-6).
+        for sf, hw, poly_env, alpha_init, expect_poly in (
+            (3, 128, "auto",  9.0, True),
+            (4,  32, "auto",  9.0, True),
+            (2,  32, "force", 0.0, True),
+            (3, 128, "auto",  0.0, False),
+        ):
+            with self.subTest(usrnet_adam=(sf, hw, poly_env, alpha_init)):
                 torch.manual_seed(73001 + sf * 100 + hw)
                 x = torch.rand(1, 3, hw, hw, device="cuda")
                 tgt = torch.rand(1, 3, hw * sf, hw * sf, device="cuda")
                 k = torch.randn(1, 1, 49, device="cuda").softmax(-1).view(1, 1, 7, 7)
 
                 m_ref = ConverseUSRNet(num_iterations=1, num_blocks=1, backend="cuda").cuda().train()
+                m_ref.d.alpha.data.fill_(alpha_init)
                 m_poly = ConverseUSRNet(num_iterations=1, num_blocks=1, backend="cuda").cuda().train()
                 m_poly.load_state_dict(m_ref.state_dict())
                 opt_ref = torch.optim.Adam(m_ref.parameters(), lr=1e-4)
@@ -598,10 +617,11 @@ class PolyphaseTrainingCUDA(CUDATestCase):
                         opt_poly.zero_grad()
                         out_poly = m_poly(x, k, sf)
                         if step == 0:
-                            self.assertTrue(
-                                _has_grad_node(out_poly, "PolyphaseNearestTrain"),
-                                f"sf={sf} env={poly_env}: poly did NOT hit PolyphaseNearestTrain",
-                            )
+                            if expect_poly:
+                                self.assertTrue(
+                                    _has_grad_node(out_poly, "PolyphaseNearestTrain"),
+                                    f"sf={sf} env={poly_env}: poly did NOT hit PolyphaseNearestTrain",
+                                )
                             self.assertTrue(has_half_training_node(out_poly))
                         l_poly = F.mse_loss(out_poly, tgt)
                         l_poly.backward()
@@ -708,6 +728,93 @@ class PolyphaseTrainingCUDA(CUDATestCase):
         self.assertEqual(saved_bytes["all"], 0, saved_bytes)
         self.assertGreater(saved_bytes["1"], 0, saved_bytes)
         self.assertLess(saved_bytes["1"], saved_bytes["0"], saved_bytes)
+
+    def test_two_stage_post_gate_dispatch_and_planner_ops(self):
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+
+        # 1. Read-only planner & hardware introspection ops return coherent values
+        hw = ops._hardware_profile(0)
+        self.assertEqual(len(hw), 20)
+        self.assertGreater(hw[1], 0)  # sm_count
+        self.assertGreater(hw[13], 0)  # fp64_perf_ratio
+        occ = ops._nearest_stage_occ(0, 128, 128, 3, 7)
+        self.assertEqual(len(occ), 17 * 5)
+
+        # Eager vs Graph inference plans keep path unified (bit-exact replay) & disable persist under capture
+        for s, kh, f1_el in ((2, 7, True), (2, 7, False), (3, 7, True), (4, 7, True)):
+            pe = ops._plan_nearest_fp32(0, 1, 64, 128, 128, s, kh, kh, True, f1_el, False)
+            pg = ops._plan_nearest_fp32(0, 1, 64, 128, 128, s, kh, kh, True, f1_el, True)
+            self.assertEqual(pe[0], pg[0], (s, kh, f1_el, pe, pg))
+            self.assertFalse(pg[2], pg)
+            self.assertGreater(pe[3], 0.0)
+            self.assertGreater(pg[3], 0.0)
+
+        # 2. Two-stage post-gate dispatch on Auto s3 k7 128x128 Gaussian runs build_num_den ONCE (reused)
+        yy = torch.arange(7, device=device, dtype=torch.float32) - 3.0
+        kg = torch.exp(-(yy[None, None, :, None] ** 2 + yy[None, None, None, :] ** 2) / 2.0)
+        kg = (kg / kg.sum()).expand(1, 64, 7, 7).contiguous().requires_grad_(True)
+        y128 = torch.randn(1, 64, 128, 128, device=device, requires_grad=True)
+        b64 = torch.zeros(1, 64, 1, 1, device=device, requires_grad=True)
+        g384 = torch.randn(1, 64, 384, 384, device=device)
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as pr:
+            o = ops._nearest_forward(y128, kg, b64, 3, 1e-5, "v7")
+            torch.autograd.grad(o, (y128, kg, b64), g384)
+            torch.cuda.synchronize()
+        bnd_count = sum(1 for e in pr.events() if e.device_type == torch.autograd.DeviceType.CUDA
+                        and "poly_train_build_num_den_kernel" in e.name)
+        self.assertEqual(bnd_count, 1)
+
+        # 3. Two-stage post-gate fallback: when Form 1 rejects (1e-6 < err_est <= 1e-5) and fallback < Form 2b,
+        #    Auto safely bails out to the fallback (matching Form 2b within FP32 tolerance).
+        pl = ops._plan_nearest_train(0, 1, 64, 128, 128, 2, 1, 64, 6, 6, True, False, True)
+        bd_us, _ = ops._nearest_train_breakdown(0, 1, 64, 128, 128, 2, 1, 64, 6, 6, True, False, True)
+        if pl[0] and pl[5] < bd_us[6]:  # use_polyphase and fallback_us < f2b_us
+            gen = torch.Generator(device=device).manual_seed(10000)
+            w_trig = (torch.randn(1, 64, 6, 6, generator=gen, device=device) * 0.2).requires_grad_(True)
+            g256 = torch.randn(1, 64, 256, 256, device=device)
+            o_auto = ops._nearest_forward(y128, w_trig, b64, 2, 1e-5, "v7")
+            self.assertIn("SpatialSelfOrNearestTrain", o_auto.grad_fn.name())
+            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "form2b"}):
+                o_f2b = ops._nearest_forward(y128, w_trig, b64, 2, 1e-5, "v7")
+            torch.testing.assert_close(o_auto, o_f2b, atol=2e-5, rtol=2e-5)
+            ga = torch.autograd.grad(o_auto, (y128, w_trig, b64), g256)
+            self.assertTrue(all(torch.isfinite(t).all() for t in ga))
+
+        # 4. 2D diagonal spectral zero (err_est > 1e-5) MUST stay on Form 2b (never fall back to Alias/Spatial)
+        hh = torch.arange(96, device=device, dtype=torch.float32)[:, None]
+        ww = torch.arange(96, device=device, dtype=torch.float32)[None, :]
+        yd = torch.cos(2.0 * math.pi * (hh / 3.0 - ww / 3.0)).view(1, 1, 96, 96).contiguous()
+        kd7 = torch.zeros((1, 1, 7, 7), device=device)
+        kd7[:, :, 0:2, 0:2] = 0.25
+        kd7[:, :, 4:6, 4:6] = -0.25
+        for bval, eps in ((0.0, 1e-5), (-40.0, 1e-5), (-40.0, 1e-8)):
+            with torch.no_grad():
+                wp = torch.nn.Parameter(kd7.clone())
+                bp = torch.nn.Parameter(torch.full((1, 1, 1, 1), bval, device=device))
+                ops.clear_cache()
+                got_i = ops._nearest_forward(yd, wp, bp, 2, eps, "v7")
+                ref_i = converse2d_reference(
+                    yd.double(), yd.repeat_interleave(2, -2).repeat_interleave(2, -1).double(),
+                    kd7.double(), bp.double(), 2, eps,
+                )
+                rel = (got_i.double() - ref_i).norm().item() / ref_i.norm().item()
+                self.assertLess(rel, 2e-6, (bval, eps, rel))
+
+        # 5. Higher-order (create_graph=True) with non-contiguous weight via Auto two-stage prebuilt (num, dhat)
+        torch.manual_seed(77301)
+        xs = torch.randn(1, 2, 32, 32, device=device, requires_grad=True)
+        ws_leaf = (torch.randn(1, 2, 5, 5, device=device) * 0.1).requires_grad_(True)
+        bs_leaf = torch.zeros(1, 2, 1, 1, device=device, requires_grad=True)
+        ws_nc = ws_leaf.transpose(-1, -2)
+        oa = ops._nearest_forward(xs, ws_nc, bs_leaf, 4, 1e-5, "v7")
+        self.assertIn("PolyphaseNearestTrain", oa.grad_fn.name())
+        g1 = torch.autograd.grad(oa.square().mean(), (xs, ws_leaf, bs_leaf), create_graph=True)
+        g2 = torch.autograd.grad(sum(t.square().sum() for t in g1), (xs, ws_leaf, bs_leaf))
+        self.assertTrue(all(torch.isfinite(t).all() for t in g2))
 
 
 if __name__ == "__main__":

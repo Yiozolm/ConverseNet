@@ -400,9 +400,23 @@ class DefaultHalfSpectrumCUDA(CUDATestCase):
                 w = (0.05 * torch.randn(1, 2, 3, 3, device="cuda")).requires_grad_(True)
                 b = torch.zeros(1, 2, 1, 1, device="cuda", requires_grad=True)
                 with self.subTest(inference_path=inf_name):
+                    # In default auto mode, _nearest_forward uses the unified cost model (decoupled
+                    # from inference_path) while explicit-prior forward() and POLYPHASE_TRAIN=0 retain
+                    # the static 96 KB alias-column threshold.
                     out_ns = torch.ops.converse2d._nearest_forward(xs, w, b, 2, 1e-5, "v7")
                     out_is = torch.ops.converse2d.forward(xs, ps, w, b, 2, 1e-5, "v7")
-                    self.assertIn("SpatialSelfOrNearestTrain", out_ns.grad_fn.name())
+                    self.assertTrue(
+                        "SpatialSelfOrNearestTrain" in out_ns.grad_fn.name()
+                        or "AliasNearestTrain" in out_ns.grad_fn.name(),
+                        out_ns.grad_fn.name(),
+                    )
+                    if inf_name == "fixed":
+                        ref_ns_name = out_ns.grad_fn.name()
+                    else:
+                        self.assertEqual(out_ns.grad_fn.name(), ref_ns_name)
+                    with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "0"}):
+                        out_ns_leg = torch.ops.converse2d._nearest_forward(xs, w, b, 2, 1e-5, "v7")
+                        self.assertIn("SpatialSelfOrNearestTrain", out_ns_leg.grad_fn.name())
                     self.assertIn("SpatialIndepTrain", out_is.grad_fn.name())
                     if torch.ops.converse2d._fixed_filter_kind(100, 100):
                         out_nl = torch.ops.converse2d._nearest_forward(xl, w, b, 2, 1e-5, "v7")
