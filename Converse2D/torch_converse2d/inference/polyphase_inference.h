@@ -38,6 +38,8 @@ at::Tensor polyphase_pointwise_cuda(const at::Tensor &x, const at::Tensor &weigh
 
 // Clear cached low-resolution Form 1 transfer entries (invoked by clear_cache()).
 void clear_polyphase_cache();
+// Clear per-capture warmed AliasNearest bypass markers (invoked by end_graph_cache()).
+void clear_polyphase_graph_bypasses();
 
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 namespace polyphase_detail {
