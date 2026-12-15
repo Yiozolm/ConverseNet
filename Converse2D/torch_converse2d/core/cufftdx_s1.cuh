@@ -226,7 +226,7 @@ struct FactorizedColumnFFT {
                     const int quadrant = (phase + height / 2) / height;
                     const int reduced = phase - quadrant * height;
                     float sn, cs;
-                    __sincosf((1.5707963267948966f / height) * reduced, &sn, &cs);
+                    sincospif(static_cast<float>(reduced) / static_cast<float>(2 * height), &sn, &cs);
                     if (quadrant & 1) {
                         const float real = cs;
                         cs = -sn;

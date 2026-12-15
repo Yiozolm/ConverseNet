@@ -1105,7 +1105,8 @@ __global__ void poly_train_spectral_bwd_kernel(
     if (need_b) {
         const double col_q = reduce_col(dlam_acc);
         if (ty == 0 && valid) {
-            atomicAdd(dlam_buf + c_idx, -mult * col_q * static_cast<double>(inv_hw));
+            const double inv_hw_d = 1.0 / (static_cast<double>(H) * static_cast<double>(W));
+            atomicAdd(dlam_buf + c_idx, -mult * col_q * inv_hw_d);
         }
     }
     if (need_k) {
@@ -2290,7 +2291,8 @@ __global__ void train_col_bwd_kernel(
                 }
                 if (tx == 0 && active) {
                     const double mult = (w_col == 0 || ((W & 1) == 0 && w_col == WH - 1)) ? 1.0 : 2.0;
-                    atomicAdd(dlam_buf + c_idx, -mult * col_q * static_cast<double>(inv_hw));
+                    const double inv_hw_d = 1.0 / (static_cast<double>(H) * static_cast<double>(W));
+                    atomicAdd(dlam_buf + c_idx, -mult * col_q * inv_hw_d);
                 }
             }
             if (need_k) {
