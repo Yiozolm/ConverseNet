@@ -59,11 +59,11 @@ const TransferEntry *lookup_or_admit_transfer(
                e.nearest_scale == nearest_scale && e.stream == stream &&
                e.inference == inference && dev_holder.device() == weight.device();
     };
-    auto evict_for_budget = [&](uint64_t now) {
-        if (bytes > TRANSFER_BYTES_LIMIT)
+    auto evict_for_budget = [&](uint64_t now, size_t needed) {
+        if (needed > TRANSFER_BYTES_LIMIT)
             return false;
         while (!transfers.empty() &&
-               (transfer_bytes + bytes > TRANSFER_BYTES_LIMIT ||
+               (transfer_bytes + needed > TRANSFER_BYTES_LIMIT ||
                 transfers.size() >= TRANSFER_ENTRIES_LIMIT)) {
             const uint64_t age = now >= transfers.back().last_used
                                      ? now - transfers.back().last_used
@@ -97,7 +97,7 @@ const TransferEntry *lookup_or_admit_transfer(
             }
             ++it;
         }
-        if (!graph_cache_active && !evict_for_budget(now))
+        if (!graph_cache_active && !evict_for_budget(now, bytes))
             return nullptr;
     }
 
@@ -117,10 +117,10 @@ const TransferEntry *lookup_or_admit_transfer(
     }
     if (!graph_cache_active) {
         now = transfer_clock;
-        if (!evict_for_budget(now))
+        if (!evict_for_budget(now, ephemeral_out.bytes))
             return &ephemeral_out;
         ephemeral_out.last_used = now;
-        transfer_bytes += bytes;
+        transfer_bytes += ephemeral_out.bytes;
     }
     entries.push_front(std::move(ephemeral_out));
     return &(*entries.begin());
@@ -205,8 +205,9 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
                     }
                 }
             }
+            const size_t actual_bytes = tab_lo.defined() ? bytes : (bytes - lo_bytes);
             return TransferEntry{weight, bias, Tensor(), tab, twid, lambda, uz,
-                                 ws, bs, eps, H, W, stream, nearest_scale, inference, true, bytes, now,
+                                 ws, bs, eps, H, W, stream, nearest_scale, inference, true, actual_bytes, now,
                                  tab_lo, twid_lo};
         });
     if (!hit)

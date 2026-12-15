@@ -92,6 +92,8 @@ class CUDAGraphSignatureCPU(unittest.TestCase):
             ('CONVERSE2D_TMA_PIPE2', '0', 'force'),
             ('CONVERSE2D_POLYPHASE', '0', 'auto'),
             ('CONVERSE2D_POLYPHASE', 'form1', 'form2b'),
+            ('CONVERSE2D_POLYPHASE_CHUNK', '0', '16'),
+            ('CONVERSE2D_OTF_PRECISION', 'fp32', 'df64'),
         ):
             with self.subTest(env_key=env_key):
                 with patch.dict(os.environ, {env_key: val_a}):

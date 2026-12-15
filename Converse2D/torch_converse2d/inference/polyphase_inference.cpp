@@ -411,6 +411,8 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
         return run_form1_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
     }
     if (mode == PolyMode::Form1Hot && fixed_parameter(weight) && fixed_parameter(bias)) {
+        const bool cap_h = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+                           c10::cuda::CaptureStatus::None;
         const int64_t sid = stream.id();
         const bool infer_mode = c10::InferenceMode::is_enabled();
         Tensor G_cached;
@@ -421,7 +423,7 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
             const Snapshot ws(weight), bs(bias);
             const int WH = Wi / 2 + 1;
             G_cached = at::empty({kb, C, H, WH}, y.options().dtype(at::kComplexFloat));
-            if (hit_h) {
+            if (hit_h || cap_h) {
                 C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
                     w.data_ptr<float>(), b.data_ptr<float>(), eps,
                     reinterpret_cast<float2 *>(G_cached.data_ptr()), nullptr,
@@ -438,13 +440,13 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
                 cached_err_f1 = ec[0];
                 cached_err_hr = ec[1];
             }
-            admit_or_upgrade_cached_transfer(
-                weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode,
-                G_cached, cached_err_f1, cached_err_hr);
+            if (hit_h || !cap_h) {
+                admit_or_upgrade_cached_transfer(
+                    weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode,
+                    G_cached, cached_err_f1, cached_err_hr);
+            }
             if (graph_cache_active) retain_graph_resource(G_cached);
         }
-        const bool cap_h = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
-                           c10::cuda::CaptureStatus::None;
         const auto plan_h = plan_nearest_fp32(NearestFp32Problem{
             dev, B, C, H, W, scale, khi, kwi, false, true, false, cap_h});
         return run_form1_hot(y, w, G_cached, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
