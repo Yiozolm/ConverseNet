@@ -75,7 +75,7 @@ class ConvReverseDataNet(nn.Module):
         if available:
             if (type(sf) is int
                     and hasattr(torch.ops.converse2d, "_nearest_forward")
-                    and ((not differentiable and not torch.is_grad_enabled()
+                    and ((not differentiable
                           and sf in (2, 3, 4)
                           and (x.dtype == torch.float32 or (allow_mixed and sf in (2, 3))))
                          or (differentiable and sf in (2, 3, 4)

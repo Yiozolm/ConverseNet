@@ -780,6 +780,114 @@ class PolyphaseNearestCUDA(CUDATestCase):
                 fwd_p = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
                 self.assertLess(rel_l2(fwd_p, ref48), 2e-6, (mode, rel_l2(fwd_p, ref48)))
 
+    def test_frozen_gradmode_nearest_matches_safe_inference(self):
+        """Frozen GradMode explicit nearest (op, Converse2D, ConvReverseDataNet) uses safe inference."""
+        import math
+        from models.converse_usrnet import ConvReverseDataNet
+        from models.util_converse import Converse2D
+        from models.converse_core import converse2d_reference
+
+        ops = torch.ops.converse2d
+        device = "cuda"
+
+        def rel_l2(got, ref64):
+            return (got.double() - ref64).norm().item() / max(ref64.norm().item(), 1e-30)
+
+        def make_diag(H, W):
+            hh = torch.arange(H, device=device, dtype=torch.float32)[:, None]
+            ww = torch.arange(W, device=device, dtype=torch.float32)[None, :]
+            return torch.cos(2.0 * math.pi * (hh / 3.0 - ww / 3.0)).view(1, 1, H, W).contiguous()
+
+        pat96 = torch.tensor([1.0, -1.0, 0.0], device=device).repeat(32)
+        yh96 = pat96.view(1, 1, 1, 96).expand(1, 1, 96, 96).contiguous()
+        yv96 = pat96.view(1, 1, 96, 1).expand(1, 1, 96, 96).contiguous()
+        wb6 = torch.full((1, 1, 6, 6), 1.0 / 36.0, device=device)
+        kd6 = torch.zeros((1, 1, 6, 6), device=device)
+        kd6[:, :, 0:2, 0:2] = 0.25; kd6[:, :, 4:6, 4:6] = -0.25
+        kd7 = torch.zeros((1, 1, 7, 7), device=device)
+        kd7[:, :, 0:2, 0:2] = 0.25; kd7[:, :, 4:6, 4:6] = -0.25
+        kd9 = torch.zeros((1, 1, 9, 9), device=device)
+        kd9[:, :, 0:2, 0:2] = 0.25; kd9[:, :, 4:6, 4:6] = -0.25
+        sh5 = torch.zeros((1, 1, 5, 5), device=device)
+        sh5[:, :, 0, 0] = 0.5; sh5[:, :, 4, 0] = 0.5
+        k2 = torch.full((1, 1, 2, 2), 0.25, device=device)
+        gen = torch.Generator(device=device).manual_seed(62000)
+        yr64 = (torch.randn(1, 1, 64, 64, generator=gen, device=device) * 1e-3).contiguous()
+        b_m40 = torch.full((1, 1, 1, 1), -40.0, device=device)
+
+        cases = [
+            ("s2_96_box6_h", 2, yh96, wb6, 1e-8),
+            ("s2_96_box6_v", 2, yv96, wb6, 1e-8),
+            ("s2_48_diag_k7", 2, make_diag(48, 48), kd7, 1e-8),
+            ("s2_192_diag_k7", 2, make_diag(192, 192), kd7, 1e-8),
+            ("s2_72_diag_k7_ndx", 2, make_diag(72, 72), kd7, 1e-8),
+            ("s2_84_diag_k6_ndx", 2, make_diag(84, 84), kd6, 1e-8),
+            ("s2_72_diag_k9_ndx", 2, make_diag(72, 72), kd9, 1e-8),
+            ("s3_64_box6", 3, yr64, wb6, 1e-8),
+            ("s4_64_shifted5", 4, yr64, sh5, 1e-8),
+        ]
+        with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": "", "CONVERSE2D_POLYPHASE": "auto", "CONVERSE2D_BACKEND": "cuda"}):
+            for tag, s, x, w, eps in cases:
+                with self.subTest(op=tag):
+                    ref = converse2d_reference(
+                        x.double(), x.double().repeat_interleave(s, -2).repeat_interleave(s, -1),
+                        w.double(), b_m40.double(), s, eps,
+                    )
+                    ops.clear_cache()
+                    with torch.enable_grad():
+                        out_fg = ops._nearest_forward(x, w, b_m40, s, eps, "v7")
+                        self.assertTrue(torch.is_grad_enabled())
+                    self.assertFalse(out_fg.requires_grad)
+                    self.assertLess(rel_l2(out_fg, ref), 2e-6, f"{tag} rel_l2={rel_l2(out_fg, ref):.3e}")
+                    with torch.no_grad():
+                        out_ng = ops._nearest_forward(x, w, b_m40, s, eps, "v7")
+                    self.assertTrue(torch.equal(out_fg, out_ng), f"{tag} frozen GradMode != no_grad")
+
+            # Converse2D and ConvReverseDataNet frozen modules match no_grad and FP64 reference.
+            for tag, s, x, w in [
+                ("s2_k2", 2, make_diag(48, 48), k2),
+                ("s2_48_diag_k7", 2, make_diag(48, 48), kd7),
+                ("s2_72_diag_k7", 2, make_diag(72, 72), kd7),
+                ("s2_96_box6", 2, yh96, wb6),
+                ("s3_64_box6", 3, yr64, wb6),
+                ("s4_64_sh5", 4, yr64, sh5),
+            ]:
+                ref = converse2d_reference(
+                    x.double(), x.double().repeat_interleave(s, -2).repeat_interleave(s, -1),
+                    w.double(), b_m40.double(), s, 1e-8,
+                )
+                c2d = Converse2D(1, 1, w.shape[2], scale=s, padding=0, eps=1e-8, backend="cuda").cuda()
+                c2d.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+                c2d.bias = torch.nn.Parameter(b_m40.clone(), requires_grad=False)
+                dnet = ConvReverseDataNet(backend="cuda", eps=1e-8).cuda()
+                dnet.alpha = torch.nn.Parameter(b_m40.clone(), requires_grad=False)
+                for mtag, fn in [("c2d", lambda: c2d(x)), ("dnet", lambda: dnet(x, w, s))]:
+                    with self.subTest(mod=f"{mtag}_{tag}"):
+                        ops.clear_cache()
+                        with torch.enable_grad():
+                            out_fg = fn()
+                            self.assertTrue(torch.is_grad_enabled())
+                        self.assertFalse(out_fg.requires_grad)
+                        self.assertLess(rel_l2(out_fg, ref), 2e-6)
+                        with torch.no_grad():
+                            out_ng = fn()
+                        self.assertTrue(torch.equal(out_fg, out_ng))
+
+            # Ordinary forward(x, x0) under frozen GradMode retains legacy FP32 OTF contract.
+            y48 = make_diag(48, 48)
+            p48 = y48.repeat_interleave(2, -2).repeat_interleave(2, -1)
+            ops.clear_cache()
+            with torch.enable_grad():
+                f_def = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
+                s1_def = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+            with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": "fp32"}):
+                ops.clear_cache()
+                with torch.enable_grad():
+                    f_32 = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
+                    s1_32 = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+            self.assertTrue(torch.equal(f_def, f_32))
+            self.assertTrue(torch.equal(s1_def, s1_32))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

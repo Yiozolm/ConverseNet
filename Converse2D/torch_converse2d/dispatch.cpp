@@ -216,6 +216,11 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
                 tp == converse2d::runtime::TrainingPath::Half);
         }
     }
+    // Explicit nearest-prior CUDA calls with all-frozen inputs share the safe
+    // inference semantics (matching no_grad / inference_mode) for scale >= 2,
+    // leaving s=1 and ordinary forward(x, x0) contracts unchanged.
+    at::AutoGradMode grad_guard(
+        at::GradMode::is_enabled() && !(x.is_cuda() && !differentiable && scale >= 2));
     if (x.is_cuda() && !differentiable &&
         x.scalar_type() == at::kFloat && (scale == 2 || scale == 3 || scale == 4)) {
         auto out = converse2d::inference::polyphase_nearest(x, weight, bias, scale, eps);

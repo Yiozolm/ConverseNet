@@ -362,9 +362,8 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
         return polyphase_pointwise_cuda(x, weight, bias, scale, eps);
     }
 
-    // Path A2 & Path B/C keep the existing frozen GradMode FFT fallback contract.
-    if (at::GradMode::is_enabled())
-        return Tensor();
+    // Caller verified !differentiable; keep frozen GradMode inputs inference-only.
+    at::NoGradGuard no_grad;
 
     c10::cuda::CUDAGuard guard(x.device());
     const int dev = x.get_device();
