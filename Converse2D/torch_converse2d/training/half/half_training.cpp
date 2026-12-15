@@ -1166,19 +1166,27 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
     }
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t KB = weight.size(0), lr_plane = H * (W / 2 + 1);
+    const int dev = x.get_device();
     c10::cuda::CUDAGuard guard(x.device());
-    if (auto poly_out = polyphase_nearest_train(x, weight, bias, scale, eps, dx_train);
+    const bool safe_spatial = (scale == 2 || scale == 3) &&
+                              lr_plane <= INT32_MAX - 256 &&
+                              H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
+                              KB * C <= 65535 && B <= INT32_MAX;
+    const int64_t Hs = H * scale, Ws = W * scale;
+    const bool alias_active = safe_spatial && dx_train &&
+                              prefer_alias_column_train(Hs, Ws) &&
+                              dx_col_alias_train_supported(Hs, Ws, scale, weight.size(2),
+                                                           true, dev);
+    const int64_t alias_groups = alias_active
+        ? dx_col_alias_train_groups(Hs, W, scale) : 0;
+    const int fallback_kind = alias_active ? 0 : (safe_spatial ? 1 : 2);
+    if (auto poly_out = polyphase_nearest_train(x, weight, bias, scale, eps, dx_train,
+                                                fallback_kind, alias_groups);
         poly_out.defined()) {
         return poly_out;
     }
-    if ((scale == 2 || scale == 3) && lr_plane <= INT32_MAX - 256 &&
-        H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
-        KB * C <= 65535 && B <= INT32_MAX) {
-        const int64_t Hs = H * scale, Ws = W * scale;
-        const bool prefer_alias_col = prefer_alias_column_train(Hs, Ws);
-        if (dx_train && prefer_alias_col &&
-            dx_col_alias_train_supported(Hs, Ws, scale, weight.size(2),
-                                         true, x.get_device())) {
+    if (safe_spatial) {
+        if (alias_active) {
             auto out = AliasNearestTrain::apply(x, weight, bias, scale, eps);
             if (!out.empty())
                 return out.front();

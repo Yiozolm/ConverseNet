@@ -3,6 +3,7 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../../core/common.h"
 #include "../../core/runtime.h"
+#include "../../inference/cost_model.h"
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
@@ -22,11 +23,16 @@ namespace converse2d::half_training {
 namespace {
 
 using at::Tensor;
+using converse2d::inference::NearestTrainFallback;
+using converse2d::inference::NearestTrainPlan;
+using converse2d::inference::NearestTrainProblem;
+using converse2d::inference::PolyTrainRecompute;
 
 // Unified first-principles FP32 forward/backward error ceiling matching inference
 // (polyphase_inference.cpp). Form 1 is admitted iff max_err_est <= 1e-6; otherwise
 // (and during CUDA Graph capture for zero D2H sync) we route to Form 2b training.
 constexpr float kForm1MaxErrBound = 1.0e-6f;
+constexpr size_t kNumFwdInputs = 10;
 
 enum class PolyTrainMode : int64_t {
     Auto = 0,
@@ -36,11 +42,17 @@ enum class PolyTrainMode : int64_t {
     ForceForm2b = 4,
 };
 
-PolyTrainMode query_poly_train_mode() {
-    const char *env = std::getenv("CONVERSE2D_POLYPHASE_TRAIN");
-    if (!env || !env[0]) return PolyTrainMode::Auto;
+std::string lower_env(const char *name) {
+    const char *env = std::getenv(name);
+    if (!env || !env[0]) return {};
     std::string s(env);
     for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+PolyTrainMode query_poly_train_mode() {
+    const std::string s = lower_env("CONVERSE2D_POLYPHASE_TRAIN");
+    if (s.empty()) return PolyTrainMode::Auto;
     if (s == "0" || s == "off" || s == "false" || s == "none") return PolyTrainMode::Off;
     if (s == "form1" || s == "f1") return PolyTrainMode::ForceForm1;
     if (s == "form2b" || s == "f2b") return PolyTrainMode::ForceForm2b;
@@ -48,24 +60,37 @@ PolyTrainMode query_poly_train_mode() {
     return PolyTrainMode::Auto;
 }
 
-int choose_train_l2_chunk(int planes, int64_t bytes_per_plane, int dev) {
-    int l2_bytes = 0;
-    cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
-    if (l2_bytes <= 0 || bytes_per_plane <= 0) return planes;
-    const int64_t budget = static_cast<int64_t>(l2_bytes) / 2;
-    const int chunk = static_cast<int>(std::max<int64_t>(1, budget / bytes_per_plane));
-    return std::min(planes, std::max(chunk, 8));
+// Returns -1 for auto (use cost_model recommendation), else castable to PolyTrainRecompute.
+int query_recompute_override() {
+    const std::string s = lower_env("CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE");
+    if (s.empty() || s == "auto") return -1;
+    if (s == "0" || s == "off" || s == "false" || s == "none" || s == "save")
+        return static_cast<int>(PolyTrainRecompute::SaveAll);
+    if (s == "2" || s == "all" || s == "zero")
+        return static_cast<int>(PolyTrainRecompute::RecomputeAll);
+    if (s == "1" || s == "on" || s == "true" || s == "yz")
+        return static_cast<int>(PolyTrainRecompute::RecomputeYZ);
+    return -1;
+}
+
+int balance_chunk(int planes, int max_chunk) {
+    const int cap = std::clamp(max_chunk, 1, std::max(1, planes));
+    const int nchunks = (planes + cap - 1) / cap;
+    return (planes + nchunks - 1) / nchunks;
 }
 
 int choose_form2b_chunk(int planes, int64_t bytes_per_plane, int s2, int dev) {
     const int max_grid = std::max(1, 65535 / std::max(1, s2));
     int l2_bytes = 0;
     cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
-    if (l2_bytes <= 0 || bytes_per_plane <= 0) return std::min(planes, max_grid);
+    if (l2_bytes <= 0 || bytes_per_plane <= 0)
+        return balance_chunk(planes, max_grid);
     const int64_t budget = std::max<int64_t>(static_cast<int64_t>(l2_bytes) / 2, 16ll << 20);
     const int chunk = static_cast<int>(std::max<int64_t>(1, budget / bytes_per_plane));
-    return std::min({planes, max_grid, chunk});
+    return balance_chunk(planes, std::min(max_grid, chunk));
 }
+
+int64_t align_even(int64_t n) { return (n + 1) & ~int64_t{1}; }
 
 // Differentiable reference for higher-order autograd (create_graph=True).
 Tensor nearest_half_reference(const Tensor &x, const Tensor &weight,
@@ -95,11 +120,14 @@ class PolyphaseNearestTrain
   public:
     static Tensor forward(torch::autograd::AutogradContext *ctx,
                           Tensor x, Tensor weight, Tensor bias,
-                          int64_t scale, double eps, bool dx_train, int64_t mode_int) {
+                          int64_t scale, double eps, bool dx_train,
+                          int64_t mode_int, int64_t recompute_int,
+                          int64_t chunk_fwd_hint, int64_t chunk_bwd_hint) {
         c10::cuda::CUDAGuard guard(x.device());
         const int dev = x.get_device();
         auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
         const auto mode = static_cast<PolyTrainMode>(mode_int);
+        const auto rec = static_cast<PolyTrainRecompute>(recompute_int);
 
         auto y = x.resolve_neg().contiguous();
         auto w = weight.resolve_neg().contiguous();
@@ -114,6 +142,7 @@ class PolyphaseNearestTrain
         const int kh = static_cast<int>(w.size(2));
         const int kw = static_cast<int>(w.size(3));
         const int WH = W / 2 + 1;
+        const size_t plane_sz = static_cast<size_t>(H) * WH;
         const int planes = B * C;
         const int s = static_cast<int>(scale);
         const int s2 = s * s;
@@ -121,6 +150,11 @@ class PolyphaseNearestTrain
         const bool use_dx = dx_train && poly_train_detail::dx_train_supported(H, W);
         const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                                c10::cuda::CaptureStatus::None;
+        const bool need_k_fwd = weight.requires_grad();
+        const bool need_kb_fwd = need_k_fwd || bias.requires_grad();
+        const bool save_y = (rec == PolyTrainRecompute::SaveAll) && need_kb_fwd;
+        const bool save_z = (rec == PolyTrainRecompute::SaveAll) && need_k_fwd;
+        const bool save_nd = (rec != PolyTrainRecompute::RecomputeAll);
 
         bool use_form2b = (mode == PolyTrainMode::ForceForm2b) || capturing;
         Tensor num, dhat;
@@ -156,27 +190,29 @@ class PolyphaseNearestTrain
 
         if (use_form2b) {
             if (use_dx) {
-                Y_spec = at::empty({B, C, WH, H}, y.options().dtype(at::kComplexFloat));
-                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (1 + 2 * s2) +
+                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * ((save_y ? 1 : 2) + 2 * s2) +
                                     static_cast<int64_t>(H) * W * 4 * s2;
                 const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
-                auto y_row_spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
+                if (save_y)
+                    Y_spec = at::empty({B, C, WH, H}, y.options().dtype(at::kComplexFloat));
+                auto Y_chunk = save_y ? Tensor() : at::empty({chunk, WH, H}, y.options().dtype(at::kComplexFloat));
                 auto phase_col = at::empty({chunk, s2, WH, H}, y.options().dtype(at::kComplexFloat));
                 auto phase_row = at::empty({chunk, s2, H, WH}, y.options().dtype(at::kComplexFloat));
                 auto phase_sp = at::empty({chunk, s2, H, W}, y.options());
                 for (int off = 0; off < planes; off += chunk) {
                     const int cnt = std::min(chunk, planes - off);
                     const float *y_ptr = y.data_ptr<float>() + static_cast<size_t>(off) * H * W;
-                    float2 *Y_off = reinterpret_cast<float2 *>(Y_spec.data_ptr()) +
-                                    static_cast<size_t>(off) * WH * H;
+                    float2 *Y_ptr = save_y
+                        ? (reinterpret_cast<float2 *>(Y_spec.data_ptr()) + static_cast<size_t>(off) * plane_sz)
+                        : reinterpret_cast<float2 *>(Y_chunk.data_ptr());
+                    // Reuse phase_row's first `cnt` planes as temporary row-R2C buffer (dead until col_fft_inv).
+                    auto *y_row_ptr = reinterpret_cast<float2 *>(phase_row.data_ptr());
                     C10_CUDA_CHECK(poly_train_detail::launch_row_r2c(
-                        y_ptr, reinterpret_cast<float2 *>(y_row_spec.data_ptr()), cnt, H, W, stream));
+                        y_ptr, y_row_ptr, cnt, H, W, stream));
                     C10_CUDA_CHECK(poly_train_detail::launch_col_fft_fwd(
-                        reinterpret_cast<const float2 *>(y_row_spec.data_ptr()),
-                        Y_off, cnt, H, W, stream));
+                        y_row_ptr, Y_ptr, cnt, H, W, stream));
                     C10_CUDA_CHECK(poly_train_detail::launch_form2b_fwd_spectral(
-                        reinterpret_cast<const float2 *>(Y_spec.data_ptr()),
-                        w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                        Y_ptr, w.data_ptr<float>(), b.data_ptr<float>(), eps,
                         reinterpret_cast<float2 *>(phase_col.data_ptr()),
                         cnt, off, C, H, W, kb, kc, kh, kw, s, /*col_major=*/true, stream));
                     C10_CUDA_CHECK(poly_train_detail::launch_col_fft_inv(
@@ -191,16 +227,23 @@ class PolyphaseNearestTrain
                         cnt, off, H, W, s, stream));
                 }
             } else {
-                Y_spec = converse2d::runtime::own_rfft2(y);
-                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * s2 +
+                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (s2 + (save_y ? 0 : 1)) +
                                     static_cast<int64_t>(H) * W * 4 * s2;
                 const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
+                if (save_y)
+                    Y_spec = converse2d::runtime::own_rfft2(y);
+                auto y_flat = save_y ? Tensor() : y.view({planes, 1, H, W});
                 for (int off = 0; off < planes; off += chunk) {
                     const int cnt = std::min(chunk, planes - off);
+                    Tensor Y_chunk = save_y
+                        ? Tensor()
+                        : converse2d::runtime::own_rfft2(y_flat.narrow(0, off, cnt));
+                    const float2 *Y_ptr = save_y
+                        ? (reinterpret_cast<const float2 *>(Y_spec.data_ptr()) + static_cast<size_t>(off) * plane_sz)
+                        : reinterpret_cast<const float2 *>(Y_chunk.data_ptr());
                     auto phase_spec = at::empty({cnt, s2, H, WH}, y.options().dtype(at::kComplexFloat));
                     C10_CUDA_CHECK(poly_train_detail::launch_form2b_fwd_spectral(
-                        reinterpret_cast<const float2 *>(Y_spec.data_ptr()),
-                        w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                        Y_ptr, w.data_ptr<float>(), b.data_ptr<float>(), eps,
                         reinterpret_cast<float2 *>(phase_spec.data_ptr()),
                         cnt, off, C, H, W, kb, kc, kh, kw, s, /*col_major=*/false, stream));
                     auto phase_sp = converse2d::runtime::direct_irfft2_unscaled(phase_spec, W);
@@ -209,24 +252,31 @@ class PolyphaseNearestTrain
                         cnt, off, H, W, s, stream));
                 }
             }
-            // Save original (x, weight, bias) to preserve autograd graph for non-contiguous / lazy-neg inputs.
-            ctx->save_for_backward({x, weight, bias, Y_spec});
+            // Save original (x, weight, bias) to preserve autograd graph and in-place version counters.
+            ctx->save_for_backward({x, weight, bias, Tensor(), save_y ? Y_spec : Tensor(), Tensor(), Tensor()});
         } else {
             if (use_dx) {
-                Y_spec = at::empty({B, C, WH, H}, y.options().dtype(at::kComplexFloat));
-                z = at::empty({B, C, H, W}, y.options());
-                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 + static_cast<int64_t>(H) * W * 4;
-                const int chunk = choose_train_l2_chunk(planes, bpp, dev);
+                const int chunk = std::clamp<int>(
+                    static_cast<int>(chunk_fwd_hint > 0 ? chunk_fwd_hint : planes), 1, planes);
+                if (save_y)
+                    Y_spec = at::empty({B, C, WH, H}, y.options().dtype(at::kComplexFloat));
+                if (save_z)
+                    z = at::empty({B, C, H, W}, y.options());
                 auto spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
+                auto z_chunk = save_z ? Tensor() : at::empty({chunk, H, W}, y.options());
                 for (int off = 0; off < planes; off += chunk) {
                     const int cnt = std::min(chunk, planes - off);
                     const float *y_ptr = y.data_ptr<float>() + static_cast<size_t>(off) * H * W;
-                    float *z_ptr = z.data_ptr<float>() + static_cast<size_t>(off) * H * W;
+                    float2 *Y_ptr = save_y
+                        ? (reinterpret_cast<float2 *>(Y_spec.data_ptr()) + static_cast<size_t>(off) * plane_sz)
+                        : nullptr;
+                    float *z_ptr = save_z
+                        ? (z.data_ptr<float>() + static_cast<size_t>(off) * H * W)
+                        : z_chunk.data_ptr<float>();
                     C10_CUDA_CHECK(poly_train_detail::launch_row_r2c(
                         y_ptr, reinterpret_cast<float2 *>(spec.data_ptr()), cnt, H, W, stream));
                     C10_CUDA_CHECK(poly_train_detail::launch_col_train_fwd(
-                        reinterpret_cast<float2 *>(spec.data_ptr()),
-                        reinterpret_cast<float2 *>(Y_spec.data_ptr()),
+                        reinterpret_cast<float2 *>(spec.data_ptr()), Y_ptr,
                         reinterpret_cast<const float2 *>(num.data_ptr()),
                         dhat.data_ptr<float>(), b.data_ptr<float>(), eps,
                         cnt, off, C, H, W, kb, kc, stream));
@@ -245,19 +295,29 @@ class PolyphaseNearestTrain
                     dhat.data_ptr<float>(), b.data_ptr<float>(), eps,
                     reinterpret_cast<float2 *>(Z_spec.data_ptr()),
                     B, C, H, W, kb, kc, stream));
+                if (!save_y)
+                    Y_spec = Tensor();
                 z = converse2d::runtime::direct_irfft2_unscaled(Z_spec, W);
+                Z_spec = Tensor();
                 C10_CUDA_CHECK(poly_train_detail::launch_spatial_reconstruct(
                     y.data_ptr<float>(), z.data_ptr<float>(), w.data_ptr<float>(), out.data_ptr<float>(),
                     planes, 0, C, H, W, kb, kc, kh, kw, s, stream));
             }
-            // Save original (x, weight, bias) to preserve autograd graph for non-contiguous / lazy-neg inputs.
-            ctx->save_for_backward({x, weight, bias, z, Y_spec, num, dhat});
+            // Save original (x, weight, bias) to preserve autograd graph and in-place version counters.
+            ctx->save_for_backward({
+                x, weight, bias,
+                save_z ? z : Tensor(),
+                save_y ? Y_spec : Tensor(),
+                save_nd ? num : Tensor(),
+                save_nd ? dhat : Tensor(),
+            });
         }
 
         ctx->saved_data["scale"] = scale;
         ctx->saved_data["eps"] = eps;
         ctx->saved_data["dx_train"] = use_dx;
         ctx->saved_data["use_form2b"] = use_form2b;
+        ctx->saved_data["chunk_bwd"] = chunk_bwd_hint;
         return out;
     }
 
@@ -270,9 +330,10 @@ class PolyphaseNearestTrain
         const double eps = ctx->saved_data["eps"].toDouble();
         const bool use_dx = ctx->saved_data["dx_train"].toBool();
         const bool use_form2b = ctx->saved_data["use_form2b"].toBool();
+        const int64_t chunk_bwd_hint = ctx->saved_data["chunk_bwd"].toInt();
 
         c10::cuda::CUDAGuard guard(x.device());
-        torch::autograd::variable_list result(7);
+        torch::autograd::variable_list result(kNumFwdInputs);
 
         if (at::GradMode::is_enabled()) {
             std::vector<Tensor> proxy = {x.view_as(x), weight.view_as(weight), bias.view_as(bias)};
@@ -294,7 +355,8 @@ class PolyphaseNearestTrain
         const bool need_y = ctx->needs_input_grad(0);
         const bool need_k = ctx->needs_input_grad(1);
         const bool need_b = ctx->needs_input_grad(2);
-        if (!(need_y || need_k || need_b))
+        const bool need_kb = need_k || need_b;
+        if (!(need_y || need_kb))
             return result;
 
         const int dev = x.get_device();
@@ -312,41 +374,77 @@ class PolyphaseNearestTrain
         const int kh = static_cast<int>(w.size(2));
         const int kw = static_cast<int>(w.size(3));
         const int WH = W / 2 + 1;
+        const size_t plane_sz = static_cast<size_t>(H) * WH;
         const int planes = B * C;
         const int s = static_cast<int>(scale);
         const int s2 = s * s;
 
-        auto dlam_buf = need_b ? at::zeros({C}, w.options().dtype(at::kDouble)) : Tensor();
-        auto np_buf = need_k ? at::zeros({kb, kc, WH, 4}, w.options().dtype(at::kComplexDouble)) : Tensor();
-        auto qdp_buf = need_k ? at::zeros({kb, kc, WH, 4}, w.options().dtype(at::kComplexDouble)) : Tensor();
+        // Consolidate all FP64/complex128 reduction accumulators into one 16-byte-aligned zero allocation.
+        const int n_p = (s == 4) ? 2 : ((s == 3) ? 3 : 4);
+        const int64_t n_dlam = need_b ? align_even(C) : 0;
+        const int64_t n_np = need_k ? (static_cast<int64_t>(kb) * kc * WH * 8) : 0;
+        const int64_t n_qdp = need_k ? (static_cast<int64_t>(kb) * kc * WH * 8) : 0;
+        const int64_t n_t1 = need_k
+            ? (use_form2b
+                ? (static_cast<int64_t>(kb) * kc * WH * s2 * n_p * 2)
+                : align_even(static_cast<int64_t>(kb) * kc * kh * kw))
+            : 0;
+        const int64_t total_acc = n_dlam + n_np + n_qdp + n_t1;
+        Tensor acc_buf = total_acc > 0 ? at::zeros({total_acc}, w.options().dtype(at::kDouble)) : Tensor();
+        double *acc_ptr = total_acc > 0 ? acc_buf.data_ptr<double>() : nullptr;
+        double *dlam_ptr = need_b ? acc_ptr : nullptr;
+        double2 *np_ptr = need_k ? reinterpret_cast<double2 *>(acc_ptr + n_dlam) : nullptr;
+        double2 *qdp_ptr = need_k ? reinterpret_cast<double2 *>(acc_ptr + n_dlam + n_np) : nullptr;
+        double *t1_ptr = (need_k && !use_form2b) ? (acc_ptr + n_dlam + n_np + n_qdp) : nullptr;
+        double2 *t1_p_ptr = (need_k && use_form2b)
+            ? reinterpret_cast<double2 *>(acc_ptr + n_dlam + n_np + n_qdp) : nullptr;
+
+        // `dy` stores the nearest-neighbor skip sum first and accumulates irfft(dY) in-place.
         Tensor dy = need_y ? at::empty({B, C, H, W}, w.options()) : Tensor();
         Tensor dk = need_k ? at::empty({kb, kc, kh, kw}, w.options()) : Tensor();
         Tensor db = need_b ? at::empty({1, C, 1, 1}, b.options()) : Tensor();
 
+        const Tensor &saved_z = saved[3];
+        const Tensor &saved_Y = saved[4];
+
         if (use_form2b) {
-            const Tensor &Y_spec = saved[3];
-            const int n_p = (s == 4) ? 2 : ((s == 3) ? 3 : 4);
-            auto dy_skip = need_y ? at::empty({B, C, H, W}, w.options()) : Tensor();
-            auto t1_p_buf = need_k
-                ? at::zeros({kb, kc, WH, s2, n_p}, w.options().dtype(at::kComplexDouble))
-                : Tensor();
+            const bool has_saved_y = saved_Y.defined();
+            const bool recomp_y = need_kb && !has_saved_y;
+            Tensor y_contig = recomp_y ? x.resolve_neg().contiguous() : Tensor();
 
             if (use_dx) {
-                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (2 * s2 + (need_y ? 2 : 0)) +
+                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (2 * s2 + (need_y ? 2 : 0) + (recomp_y ? 1 : 0)) +
                                     static_cast<int64_t>(H) * W * 4 * s2 +
                                     (need_k ? static_cast<int64_t>(H) * WH * 16 : 0);
                 const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
                 auto g_phases = at::empty({chunk, s2, H, W}, w.options());
                 auto g_row_spec = at::empty({chunk, s2, H, WH}, w.options().dtype(at::kComplexFloat));
                 auto G_col_spec = at::empty({chunk, s2, WH, H}, w.options().dtype(at::kComplexFloat));
+                auto Y_chunk = recomp_y ? at::empty({chunk, WH, H}, w.options().dtype(at::kComplexFloat)) : Tensor();
                 auto dY_col = need_y ? at::empty({chunk, WH, H}, w.options().dtype(at::kComplexFloat)) : Tensor();
                 auto dY_row = need_y ? at::empty({chunk, H, WH}, w.options().dtype(at::kComplexFloat)) : Tensor();
                 auto Z_buf = need_k ? at::empty({chunk, WH, H}, w.options().dtype(at::kComplexDouble)) : Tensor();
                 for (int off = 0; off < planes; off += chunk) {
                     const int cnt = std::min(chunk, planes - off);
+                    const float2 *Y_ptr = nullptr;
+                    if (need_kb) {
+                        if (recomp_y) {
+                            const float *y_ptr = y_contig.data_ptr<float>() + static_cast<size_t>(off) * H * W;
+                            auto *tmp_row = reinterpret_cast<float2 *>(g_row_spec.data_ptr());
+                            C10_CUDA_CHECK(poly_train_detail::launch_row_r2c(
+                                y_ptr, tmp_row, cnt, H, W, stream));
+                            C10_CUDA_CHECK(poly_train_detail::launch_col_fft_fwd(
+                                tmp_row, reinterpret_cast<float2 *>(Y_chunk.data_ptr()),
+                                cnt, H, W, stream));
+                            Y_ptr = reinterpret_cast<const float2 *>(Y_chunk.data_ptr());
+                        } else {
+                            Y_ptr = reinterpret_cast<const float2 *>(saved_Y.data_ptr()) +
+                                    static_cast<size_t>(off) * plane_sz;
+                        }
+                    }
                     C10_CUDA_CHECK(poly_train_detail::launch_form2b_deinterleave_g(
                         g.data_ptr<float>(), g_phases.data_ptr<float>(),
-                        need_y ? dy_skip.data_ptr<float>() : nullptr,
+                        need_y ? dy.data_ptr<float>() : nullptr,
                         cnt, off, H, W, s, need_y, stream));
                     C10_CUDA_CHECK(poly_train_detail::launch_row_r2c(
                         g_phases.data_ptr<float>(),
@@ -357,158 +455,214 @@ class PolyphaseNearestTrain
                         reinterpret_cast<float2 *>(G_col_spec.data_ptr()),
                         cnt * s2, H, W, stream));
                     C10_CUDA_CHECK(poly_train_detail::launch_form2b_bwd_spectral(
-                        reinterpret_cast<const float2 *>(G_col_spec.data_ptr()),
-                        reinterpret_cast<const float2 *>(Y_spec.data_ptr()),
+                        reinterpret_cast<const float2 *>(G_col_spec.data_ptr()), Y_ptr,
                         w.data_ptr<float>(), b.data_ptr<float>(), eps,
                         need_y ? reinterpret_cast<float2 *>(dY_col.data_ptr()) : nullptr,
                         need_k ? reinterpret_cast<double2 *>(Z_buf.data_ptr()) : nullptr,
-                        need_b ? dlam_buf.data_ptr<double>() : nullptr,
-                        need_k ? reinterpret_cast<double2 *>(np_buf.data_ptr()) : nullptr,
-                        need_k ? reinterpret_cast<double2 *>(qdp_buf.data_ptr()) : nullptr,
+                        dlam_ptr, np_ptr, qdp_ptr,
                         cnt, off, C, H, W, kb, kc, kh, kw, s,
                         /*col_major=*/true, need_y, need_k, need_b, stream));
                     if (need_k) {
                         C10_CUDA_CHECK(poly_train_detail::launch_form2b_bwd_t1(
                             reinterpret_cast<const float2 *>(G_col_spec.data_ptr()),
                             reinterpret_cast<const double2 *>(Z_buf.data_ptr()),
-                            reinterpret_cast<double2 *>(t1_p_buf.data_ptr()),
-                            cnt, off, C, H, W, kb, kc, s, /*col_major=*/true, stream));
+                            t1_p_ptr, cnt, off, C, H, W, kb, kc, s, /*col_major=*/true, stream));
                     }
                     if (need_y) {
                         C10_CUDA_CHECK(poly_train_detail::launch_col_fft_inv(
                             reinterpret_cast<const float2 *>(dY_col.data_ptr()),
                             reinterpret_cast<float2 *>(dY_row.data_ptr()),
                             cnt, H, W, stream));
-                        const float *skip_ptr = dy_skip.data_ptr<float>() + static_cast<size_t>(off) * H * W;
                         float *dy_ptr = dy.data_ptr<float>() + static_cast<size_t>(off) * H * W;
-                        C10_CUDA_CHECK(poly_train_detail::launch_row_c2r_add(
+                        C10_CUDA_CHECK(poly_train_detail::launch_row_c2r_add_inplace(
                             reinterpret_cast<const float2 *>(dY_row.data_ptr()),
-                            skip_ptr, dy_ptr, cnt, H, W, stream));
+                            dy_ptr, cnt, H, W, stream));
                     }
                 }
             } else {
-                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (s2 + (need_y ? 1 : 0)) +
+                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (s2 + (need_y ? 1 : 0) + (recomp_y ? 1 : 0)) +
                                     static_cast<int64_t>(H) * W * 4 * s2 +
                                     (need_k ? static_cast<int64_t>(H) * WH * 16 : 0);
                 const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
                 auto dy_flat = need_y ? dy.view({planes, H, W}) : Tensor();
-                auto skip_flat = need_y ? dy_skip.view({planes, H, W}) : Tensor();
+                auto y_flat = recomp_y ? y_contig.view({planes, 1, H, W}) : Tensor();
                 for (int off = 0; off < planes; off += chunk) {
                     const int cnt = std::min(chunk, planes - off);
+                    Tensor Y_chunk;
+                    const float2 *Y_ptr = nullptr;
+                    if (need_kb) {
+                        if (recomp_y) {
+                            Y_chunk = converse2d::runtime::own_rfft2(y_flat.narrow(0, off, cnt));
+                            Y_ptr = reinterpret_cast<const float2 *>(Y_chunk.data_ptr());
+                        } else {
+                            Y_ptr = reinterpret_cast<const float2 *>(saved_Y.data_ptr()) +
+                                    static_cast<size_t>(off) * plane_sz;
+                        }
+                    }
                     auto g_phases = at::empty({cnt, s2, H, W}, w.options());
                     C10_CUDA_CHECK(poly_train_detail::launch_form2b_deinterleave_g(
                         g.data_ptr<float>(), g_phases.data_ptr<float>(),
-                        need_y ? dy_skip.data_ptr<float>() : nullptr,
+                        need_y ? dy.data_ptr<float>() : nullptr,
                         cnt, off, H, W, s, need_y, stream));
                     auto G_spec = converse2d::runtime::own_rfft2(g_phases);
+                    g_phases = Tensor();
                     auto dY_spec = need_y ? at::empty({cnt, 1, H, WH}, w.options().dtype(at::kComplexFloat)) : Tensor();
                     auto Z_buf = need_k ? at::empty({cnt, H, WH}, w.options().dtype(at::kComplexDouble)) : Tensor();
                     C10_CUDA_CHECK(poly_train_detail::launch_form2b_bwd_spectral(
-                        reinterpret_cast<const float2 *>(G_spec.data_ptr()),
-                        reinterpret_cast<const float2 *>(Y_spec.data_ptr()),
+                        reinterpret_cast<const float2 *>(G_spec.data_ptr()), Y_ptr,
                         w.data_ptr<float>(), b.data_ptr<float>(), eps,
                         need_y ? reinterpret_cast<float2 *>(dY_spec.data_ptr()) : nullptr,
                         need_k ? reinterpret_cast<double2 *>(Z_buf.data_ptr()) : nullptr,
-                        need_b ? dlam_buf.data_ptr<double>() : nullptr,
-                        need_k ? reinterpret_cast<double2 *>(np_buf.data_ptr()) : nullptr,
-                        need_k ? reinterpret_cast<double2 *>(qdp_buf.data_ptr()) : nullptr,
+                        dlam_ptr, np_ptr, qdp_ptr,
                         cnt, off, C, H, W, kb, kc, kh, kw, s,
                         /*col_major=*/false, need_y, need_k, need_b, stream));
                     if (need_k) {
                         C10_CUDA_CHECK(poly_train_detail::launch_form2b_bwd_t1(
                             reinterpret_cast<const float2 *>(G_spec.data_ptr()),
                             reinterpret_cast<const double2 *>(Z_buf.data_ptr()),
-                            reinterpret_cast<double2 *>(t1_p_buf.data_ptr()),
-                            cnt, off, C, H, W, kb, kc, s, /*col_major=*/false, stream));
+                            t1_p_ptr, cnt, off, C, H, W, kb, kc, s, /*col_major=*/false, stream));
                     }
                     if (need_y) {
                         auto dy_solve = converse2d::runtime::direct_irfft2_unscaled(dY_spec, W).view({cnt, H, W});
-                        auto dy_dst = dy_flat.narrow(0, off, cnt);
-                        at::add_out(dy_dst, skip_flat.narrow(0, off, cnt), dy_solve);
+                        dy_flat.narrow(0, off, cnt).add_(dy_solve);
                     }
                 }
             }
 
-            if (need_k || need_b) {
+            if (need_kb) {
                 C10_CUDA_CHECK(poly_train_detail::launch_finalize_grads(
                     w.data_ptr<float>(), b.data_ptr<float>(),
-                    nullptr,
-                    need_k ? reinterpret_cast<const double2 *>(t1_p_buf.data_ptr()) : nullptr,
-                    need_b ? dlam_buf.data_ptr<double>() : nullptr,
-                    need_k ? reinterpret_cast<const double2 *>(np_buf.data_ptr()) : nullptr,
-                    need_k ? reinterpret_cast<const double2 *>(qdp_buf.data_ptr()) : nullptr,
+                    nullptr, t1_p_ptr, dlam_ptr, np_ptr, qdp_ptr,
                     need_k ? dk.data_ptr<float>() : nullptr,
                     need_b ? db.data_ptr<float>() : nullptr,
                     C, H, W, kb, kc, kh, kw, s, need_k, need_b, stream));
             }
         } else {
-            const Tensor &z = saved[3], &Y_spec = saved[4], &num = saved[5], &dhat = saved[6];
-            auto dy_skip = need_y ? at::empty({B, C, H, W}, z.options()) : Tensor();
-            auto dz = at::empty({B, C, H, W}, z.options());
-            auto t1_buf = need_k ? at::zeros({kb, kc, kh, kw}, z.options().dtype(at::kDouble)) : Tensor();
+            Tensor num = saved[5];
+            Tensor dhat = saved[6];
+            if (!num.defined() || !dhat.defined()) {
+                num = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, w.options().dtype(at::kComplexFloat));
+                dhat = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, w.options());
+                C10_CUDA_CHECK(poly_train_detail::launch_build_num_den(
+                    w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                    reinterpret_cast<float2 *>(num.data_ptr()), dhat.data_ptr<float>(), nullptr,
+                    C, H, W, kb, kc, kh, kw, s, use_dx, stream));
+            }
 
-            // Stage 1: Fused spatial backward (dy_skip + dz + t1) in ONE pass over HR g.
-            C10_CUDA_CHECK(poly_train_detail::launch_spatial_backward_fused(
-                g.data_ptr<float>(), z.data_ptr<float>(), w.data_ptr<float>(),
-                need_y ? dy_skip.data_ptr<float>() : nullptr,
-                dz.data_ptr<float>(),
-                need_k ? t1_buf.data_ptr<double>() : nullptr,
-                B, C, H, W, kb, kc, kh, kw, s, need_y, need_k, stream));
+            const bool has_saved_y = saved_Y.defined();
+            const bool has_saved_z = saved_z.defined();
+            const bool need_recomp_y = need_kb && !has_saved_y;
+            const bool need_recomp_z = need_k && !has_saved_z;
 
             if (use_dx) {
-                const int64_t bpp = static_cast<int64_t>(H) * WH * 8 + static_cast<int64_t>(H) * W * 4;
-                const int chunk = choose_train_l2_chunk(planes, bpp, dev);
-                auto spec = at::empty({chunk, H, WH}, z.options().dtype(at::kComplexFloat));
+                const bool need_recomp_fwd = need_recomp_y || need_recomp_z;
+                Tensor y_contig = need_recomp_fwd ? x.resolve_neg().contiguous() : Tensor();
+                const int chunk = std::clamp<int>(
+                    static_cast<int>(chunk_bwd_hint > 0 ? chunk_bwd_hint : planes), 1, planes);
+                auto spec = at::empty({chunk, H, WH}, w.options().dtype(at::kComplexFloat));
+                auto dz_chunk = at::empty({chunk, H, W}, w.options());
+                auto Y_chunk = need_recomp_y ? at::empty({chunk, WH, H}, w.options().dtype(at::kComplexFloat)) : Tensor();
+                auto z_chunk = need_recomp_z ? at::empty({chunk, H, W}, w.options()) : Tensor();
+
                 for (int off = 0; off < planes; off += chunk) {
                     const int cnt = std::min(chunk, planes - off);
-                    const float *dz_ptr = dz.data_ptr<float>() + static_cast<size_t>(off) * H * W;
+                    if (need_recomp_fwd) {
+                        const float *y_ptr = y_contig.data_ptr<float>() + static_cast<size_t>(off) * H * W;
+                        C10_CUDA_CHECK(poly_train_detail::launch_row_r2c(
+                            y_ptr, reinterpret_cast<float2 *>(spec.data_ptr()), cnt, H, W, stream));
+                        C10_CUDA_CHECK(poly_train_detail::launch_col_train_fwd(
+                            reinterpret_cast<float2 *>(spec.data_ptr()),
+                            need_recomp_y ? reinterpret_cast<float2 *>(Y_chunk.data_ptr()) : nullptr,
+                            reinterpret_cast<const float2 *>(num.data_ptr()),
+                            dhat.data_ptr<float>(), b.data_ptr<float>(), eps,
+                            cnt, off, C, H, W, kb, kc, stream));
+                        if (need_recomp_z) {
+                            C10_CUDA_CHECK(poly_train_detail::launch_row_c2r(
+                                reinterpret_cast<const float2 *>(spec.data_ptr()),
+                                z_chunk.data_ptr<float>(), cnt, H, W, stream));
+                        }
+                    }
+                    const float *z_ptr = !need_k
+                        ? nullptr
+                        : (has_saved_z
+                            ? (saved_z.data_ptr<float>() + static_cast<size_t>(off) * H * W)
+                            : z_chunk.data_ptr<float>());
+                    C10_CUDA_CHECK(poly_train_detail::launch_spatial_backward_fused(
+                        g.data_ptr<float>(), z_ptr, w.data_ptr<float>(),
+                        need_y ? dy.data_ptr<float>() : nullptr,
+                        dz_chunk.data_ptr<float>(), t1_ptr,
+                        cnt, off, C, H, W, kb, kc, kh, kw, s, need_y, need_k, stream));
                     C10_CUDA_CHECK(poly_train_detail::launch_row_r2c(
-                        dz_ptr, reinterpret_cast<float2 *>(spec.data_ptr()), cnt, H, W, stream));
+                        dz_chunk.data_ptr<float>(), reinterpret_cast<float2 *>(spec.data_ptr()),
+                        cnt, H, W, stream));
+                    const float2 *Y_ptr = !need_kb
+                        ? nullptr
+                        : (has_saved_y
+                            ? (reinterpret_cast<const float2 *>(saved_Y.data_ptr()) + static_cast<size_t>(off) * plane_sz)
+                            : reinterpret_cast<const float2 *>(Y_chunk.data_ptr()));
                     C10_CUDA_CHECK(poly_train_detail::launch_col_train_bwd(
-                        reinterpret_cast<float2 *>(spec.data_ptr()),
-                        reinterpret_cast<const float2 *>(Y_spec.data_ptr()),
+                        reinterpret_cast<float2 *>(spec.data_ptr()), Y_ptr,
                         reinterpret_cast<const float2 *>(num.data_ptr()),
                         dhat.data_ptr<float>(), b.data_ptr<float>(), eps,
-                        need_b ? dlam_buf.data_ptr<double>() : nullptr,
-                        need_k ? reinterpret_cast<double2 *>(np_buf.data_ptr()) : nullptr,
-                        need_k ? reinterpret_cast<double2 *>(qdp_buf.data_ptr()) : nullptr,
+                        dlam_ptr, np_ptr, qdp_ptr,
                         cnt, off, C, H, W, kb, kc, s,
                         need_y, need_k, need_b, stream));
                     if (need_y) {
-                        const float *skip_ptr = dy_skip.data_ptr<float>() + static_cast<size_t>(off) * H * W;
                         float *dy_ptr = dy.data_ptr<float>() + static_cast<size_t>(off) * H * W;
-                        C10_CUDA_CHECK(poly_train_detail::launch_row_c2r_add(
+                        C10_CUDA_CHECK(poly_train_detail::launch_row_c2r_add_inplace(
                             reinterpret_cast<const float2 *>(spec.data_ptr()),
-                            skip_ptr, dy_ptr, cnt, H, W, stream));
+                            dy_ptr, cnt, H, W, stream));
                     }
                 }
             } else {
+                Tensor Y_work = saved_Y;
+                Tensor z_work = saved_z;
+                if (need_kb && !Y_work.defined()) {
+                    auto y_contig = x.resolve_neg().contiguous();
+                    Y_work = converse2d::runtime::own_rfft2(y_contig);
+                }
+                if (need_k && !z_work.defined()) {
+                    auto Z_spec = at::empty_like(Y_work);
+                    C10_CUDA_CHECK(poly_train_detail::launch_fwd_spectral_solve(
+                        reinterpret_cast<const float2 *>(Y_work.data_ptr()),
+                        reinterpret_cast<const float2 *>(num.data_ptr()),
+                        dhat.data_ptr<float>(), b.data_ptr<float>(), eps,
+                        reinterpret_cast<float2 *>(Z_spec.data_ptr()),
+                        B, C, H, W, kb, kc, stream));
+                    z_work = converse2d::runtime::direct_irfft2_unscaled(Z_spec, W);
+                }
+                auto dz = at::empty({B, C, H, W}, w.options());
+                C10_CUDA_CHECK(poly_train_detail::launch_spatial_backward_fused(
+                    g.data_ptr<float>(), need_k ? z_work.data_ptr<float>() : nullptr, w.data_ptr<float>(),
+                    need_y ? dy.data_ptr<float>() : nullptr,
+                    dz.data_ptr<float>(), t1_ptr,
+                    planes, 0, C, H, W, kb, kc, kh, kw, s, need_y, need_k, stream));
+                if (!has_saved_z)
+                    z_work = Tensor();
                 auto dZ = converse2d::runtime::own_rfft2(dz);
+                dz = Tensor();
                 auto dY = need_y ? at::empty_like(dZ) : Tensor();
                 C10_CUDA_CHECK(poly_train_detail::launch_spectral_backward_fused(
                     reinterpret_cast<const float2 *>(dZ.data_ptr()),
-                    reinterpret_cast<const float2 *>(Y_spec.data_ptr()),
+                    need_kb ? reinterpret_cast<const float2 *>(Y_work.data_ptr()) : nullptr,
                     reinterpret_cast<const float2 *>(num.data_ptr()),
                     dhat.data_ptr<float>(), b.data_ptr<float>(), eps,
                     need_y ? reinterpret_cast<float2 *>(dY.data_ptr()) : nullptr,
-                    need_b ? dlam_buf.data_ptr<double>() : nullptr,
-                    need_k ? reinterpret_cast<double2 *>(np_buf.data_ptr()) : nullptr,
-                    need_k ? reinterpret_cast<double2 *>(qdp_buf.data_ptr()) : nullptr,
+                    dlam_ptr, np_ptr, qdp_ptr,
                     B, C, H, W, kb, kc, s, need_y, need_k, need_b, stream));
+                if (!has_saved_y)
+                    Y_work = Tensor();
+                dZ = Tensor();
                 if (need_y) {
                     auto dy_solve = converse2d::runtime::direct_irfft2_unscaled(dY, W);
-                    dy = dy_skip + dy_solve;
+                    dy.add_(dy_solve);
                 }
             }
 
-            if (need_k || need_b) {
+            if (need_kb) {
                 C10_CUDA_CHECK(poly_train_detail::launch_finalize_grads(
                     w.data_ptr<float>(), b.data_ptr<float>(),
-                    need_k ? t1_buf.data_ptr<double>() : nullptr,
-                    nullptr,
-                    need_b ? dlam_buf.data_ptr<double>() : nullptr,
-                    need_k ? reinterpret_cast<const double2 *>(np_buf.data_ptr()) : nullptr,
-                    need_k ? reinterpret_cast<const double2 *>(qdp_buf.data_ptr()) : nullptr,
+                    t1_ptr, nullptr, dlam_ptr, np_ptr, qdp_ptr,
                     need_k ? dk.data_ptr<float>() : nullptr,
                     need_b ? db.data_ptr<float>() : nullptr,
                     C, H, W, kb, kc, kh, kw, s, need_k, need_b, stream));
@@ -524,52 +678,55 @@ class PolyphaseNearestTrain
 
 } // namespace
 
-bool should_use_polyphase_train(int64_t H, int64_t W, int64_t scale,
-                                int64_t kh, int64_t kw, bool dx_train) {
-    if (scale < 2 || scale > 4 || kh < 1 || kw < 1 || kh > 7 || kw > 7)
-        return false;
-    const PolyTrainMode mode = query_poly_train_mode();
-    if (mode == PolyTrainMode::Off)
-        return false;
-    if (mode == PolyTrainMode::Force || mode == PolyTrainMode::ForceForm1 ||
-        mode == PolyTrainMode::ForceForm2b)
-        return true;
-    // Respect explicit alias-column override in Auto mode.
-    if (const char *alias_env = std::getenv("CONVERSE2D_ALIAS_COLUMN_TRAIN")) {
-        if ((alias_env[0] == '0' || alias_env[0] == '1') && alias_env[1] == '\0')
-            return false;
-    }
-    // Auto policy:
-    //   - s == 4: always use Polyphase (zero-HR-FFT, -82% VRAM).
-    //   - s == 3: use Polyphase when cuFFTDx LR is compiled and >= 64x64.
-    //   - s == 2: keep fused AliasNearestTrain for odd square kernels; use Polyphase for even/rect
-    //             kernels not supported by AliasNearestTrain (or when CONVERSE2D_POLYPHASE_TRAIN=force).
-    if (scale == 4)
-        return true;
-    if (scale == 3)
-        return dx_train && poly_train_detail::dx_train_supported(static_cast<int>(H), static_cast<int>(W)) &&
-               H * W >= 64 * 64;
-    // scale == 2: even/rectangular kernels not eligible for odd-tap AliasNearestTrain
-    const bool odd_sq = (kh == kw) && (kh == 3 || kh == 5 || kh == 7);
-    return dx_train && !odd_sq &&
-           poly_train_detail::dx_train_supported(static_cast<int>(H), static_cast<int>(W));
-}
-
 at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
                                    at::Tensor bias, int64_t scale,
-                                   double eps, bool dx_train) {
+                                   double eps, bool dx_train,
+                                   int fallback_kind, int64_t alias_groups) {
     if (!x.is_cuda() || x.scalar_type() != at::kFloat ||
         weight.scalar_type() != at::kFloat || bias.scalar_type() != at::kFloat)
         return Tensor();
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+    const int64_t kb = weight.size(0), kc = weight.size(1);
     const int64_t kh = weight.size(2), kw = weight.size(3);
-    if (H < 4 || W < 4 || B * C > 65535 || H > INT32_MAX / scale || W > INT32_MAX / scale)
+    if (scale < 2 || scale > 4 || kh < 1 || kw < 1 || kh > 7 || kw > 7 ||
+        H < 4 || W < 4 || B * C > 65535 || H > INT32_MAX / scale || W > INT32_MAX / scale)
         return Tensor();
-    if (!should_use_polyphase_train(H, W, scale, kh, kw, dx_train))
-        return Tensor();
+
     const PolyTrainMode mode = query_poly_train_mode();
+    if (mode == PolyTrainMode::Off)
+        return Tensor();
+    if (mode == PolyTrainMode::Auto) {
+        if (const char *alias_env = std::getenv("CONVERSE2D_ALIAS_COLUMN_TRAIN")) {
+            if ((alias_env[0] == '0' || alias_env[0] == '1') && alias_env[1] == '\0')
+                return Tensor();
+        }
+    }
+
+    const int dev = x.get_device();
+    const bool use_dx = dx_train && poly_train_detail::dx_train_supported(
+        static_cast<int>(H), static_cast<int>(W));
+    const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
+                           c10::cuda::CaptureStatus::None;
+    const bool need_kb = weight.requires_grad() || bias.requires_grad();
+    const auto fb = (fallback_kind == 0)
+        ? NearestTrainFallback::AliasNearest
+        : (fallback_kind == 1 ? NearestTrainFallback::SpatialNearest
+                              : NearestTrainFallback::AtenHalfSolve);
+    const NearestTrainPlan plan = converse2d::inference::plan_nearest_train(NearestTrainProblem{
+        dev, B, C, H, W, scale, kb, kc, static_cast<int>(kh), static_cast<int>(kw),
+        use_dx, capturing, need_kb, fb, alias_groups});
+
+    if (mode == PolyTrainMode::Auto && !plan.use_polyphase)
+        return Tensor();
+
+    const int rec_ov = query_recompute_override();
+    const int64_t rec_int = (rec_ov >= 0) ? rec_ov : static_cast<int64_t>(plan.recompute);
+    const int64_t cb_hint = (rec_ov >= 1 && plan.recompute == PolyTrainRecompute::SaveAll)
+        ? balance_chunk(static_cast<int>(B * C), std::max<int>(1, static_cast<int>(plan.chunk_bwd) / 2))
+        : plan.chunk_bwd;
     return PolyphaseNearestTrain::apply(
-        x, weight, bias, scale, eps, dx_train, static_cast<int64_t>(mode));
+        x, weight, bias, scale, eps, dx_train,
+        static_cast<int64_t>(mode), rec_int, plan.chunk_fwd, cb_hint);
 }
 
 } // namespace converse2d::half_training

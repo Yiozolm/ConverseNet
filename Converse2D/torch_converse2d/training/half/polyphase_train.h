@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+#include "../../core/mixed_io.h"
 #include <cuda_runtime.h>
 #endif
 
@@ -14,19 +15,29 @@ namespace converse2d::half_training {
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 
 // Autograd entry point called from half_training::nearest_spatial.
-// Returns undefined Tensor if ineligible (caller falls back to existing path).
+// `fallback_kind` mirrors converse2d::inference::NearestTrainFallback
+// (0 = AliasNearest, 1 = SpatialNearest, 2 = AtenHalfSolve).
+// Returns undefined Tensor if ineligible or cost model selects fallback.
 at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
                                    at::Tensor bias, int64_t scale,
-                                   double eps, bool dx_train);
-
-// Query whether CONVERSE2D_POLYPHASE_TRAIN permits polyphase training for this shape.
-// Respects CONVERSE2D_POLYPHASE_TRAIN={auto,1,force,0,off} and CONVERSE2D_ALIAS_COLUMN_TRAIN.
-bool should_use_polyphase_train(int64_t H, int64_t W, int64_t scale,
-                                int64_t kh, int64_t kw, bool dx_train);
+                                   double eps, bool dx_train,
+                                   int fallback_kind = 1,
+                                   int64_t alias_groups = 0);
 
 namespace poly_train_detail {
 
+struct PolyTrainStageAttrs {
+    KernelStageAttrs row_r2c{};
+    KernelStageAttrs row_c2r{};
+    KernelStageAttrs col_fwd{};
+    KernelStageAttrs col_bwd{};
+    KernelStageAttrs spatial_recon{};
+    KernelStageAttrs spatial_bwd{};
+    KernelStageAttrs build_num_den{};
+};
+
 bool dx_train_supported(int H, int W);
+PolyTrainStageAttrs query_stage_attrs(int H, int W, int scale);
 
 cudaError_t launch_build_num_den(
     const float *weight, const float *bias, double eps,
@@ -45,9 +56,10 @@ cudaError_t launch_spatial_reconstruct(
     int kb, int kc, int kh, int kw, int scale, cudaStream_t stream);
 
 cudaError_t launch_spatial_backward_fused(
-    const float *g, const float *z, const float *weight,
-    float *dy_skip, float *dz, double *t1_buf,
-    int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    const float *g, const float *z_chunk, const float *weight,
+    float *dy_skip, float *dz_chunk, double *t1_buf,
+    int chunk_planes, int plane_offset, int C, int H, int W,
+    int kb, int kc, int kh, int kw, int scale,
     bool need_y, bool need_k, cudaStream_t stream);
 
 cudaError_t launch_spectral_backward_fused(
@@ -101,8 +113,8 @@ cudaError_t launch_row_r2c(
 cudaError_t launch_row_c2r(
     const float2 *spec, float *out, int planes, int H, int W, cudaStream_t stream);
 
-cudaError_t launch_row_c2r_add(
-    const float2 *spec, const float *skip, float *out, int planes, int H, int W,
+cudaError_t launch_row_c2r_add_inplace(
+    const float2 *spec, float *out, int planes, int H, int W,
     cudaStream_t stream);
 
 cudaError_t launch_col_fft_fwd(

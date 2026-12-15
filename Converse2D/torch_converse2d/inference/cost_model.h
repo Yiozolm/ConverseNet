@@ -118,6 +118,48 @@ struct NearestFp32Plan {
     double pred_us = 0.0;
 };
 
+enum class NearestTrainFallback : int {
+    AliasNearest = 0,   // AliasNearestTrain (HR row cuFFT + cuFFTDx alias column)
+    SpatialNearest = 1, // SpatialSelfOrNearestTrain (HR cuFFT + fused spectral kernels)
+    AtenHalfSolve = 2,  // upsample_nearest2d + SeparablePSF + own_rfft2 + HalfSolve + irfft2
+};
+
+enum class PolyTrainRecompute : int {
+    SaveAll = 0,      // Save {x, w, b, z, Y_spec, num, dhat}
+    RecomputeYZ = 1,  // Save {x, w, b, num, dhat}; recompute (Y_spec, z) per chunk in backward
+    RecomputeAll = 2, // Save {x, w, b} only (0 extra saved bytes); also recompute (num, dhat)
+};
+
+struct NearestTrainProblem {
+    int dev = 0;
+    int64_t B = 1;
+    int64_t C = 1;
+    int64_t H = 0;
+    int64_t W = 0;
+    int64_t scale = 2;
+    int64_t kb = 1;
+    int64_t kc = 1;
+    int kh = 3;
+    int kw = 3;
+    bool use_dx = false;
+    bool capturing = false;
+    bool need_kb = true;
+    NearestTrainFallback fallback = NearestTrainFallback::SpatialNearest;
+    int64_t alias_groups = 0;
+};
+
+struct NearestTrainPlan {
+    bool use_polyphase = false;
+    PolyTrainRecompute recompute = PolyTrainRecompute::SaveAll;
+    int64_t chunk_fwd = 1;
+    int64_t chunk_bwd = 1;
+    bool use_persist = false;
+    size_t window_bytes = 0;
+    double poly_us = 0.0;
+    double fallback_us = 0.0;
+    double pred_us = 0.0;
+};
+
 // Exact resource-limited CTA residency per SM (no device state mutation, Graph-safe).
 int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
                                  const KernelStageAttrs &attrs);
@@ -131,8 +173,9 @@ int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
 S1Plan plan_s1_mixed(const S1Problem &prob);
 AliasPlan plan_alias_mixed(const AliasProblem &prob);
 NearestFp32Plan plan_nearest_fp32(const NearestFp32Problem &prob);
+NearestTrainPlan plan_nearest_train(const NearestTrainProblem &prob);
 
-// Clear the host-side O(1) decision caches (s=1, s=2/3 mixed, and strict-FP32 nearest).
+// Clear the host-side O(1) decision caches (s=1, s=2/3 mixed, and strict-FP32 nearest infer/train).
 void clear_plan_cache();
 
 #endif

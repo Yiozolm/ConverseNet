@@ -775,12 +775,13 @@ __global__ void poly_train_spatial_reconstruct_kernel(
 template <int S, int BH, int BW>
 __global__ void poly_train_spatial_bwd_kernel(
     const float *__restrict__ g,
-    const float *__restrict__ z,
+    const float *__restrict__ z_chunk,
     const float *__restrict__ weight,
     float *__restrict__ dy_skip,
-    float *__restrict__ dz,
+    float *__restrict__ dz_chunk,
     double *__restrict__ t1_buf,
-    int C, int H, int W, int kb, int kc, int kh, int kw,
+    int chunk_planes, int plane_offset, int C, int H, int W,
+    int kb, int kc, int kh, int kw,
     bool need_y, bool need_k) {
 
     constexpr int ROWS_PER_THR = (S == 2) ? 4 : 2;
@@ -806,7 +807,9 @@ __global__ void poly_train_spatial_bwd_kernel(
     __shared__ unsigned char s_tap_zp[49];
     __shared__ unsigned char s_tap_zt[49];
 
-    const int bc = static_cast<int>(blockIdx.z);
+    const int local_plane = static_cast<int>(blockIdx.z);
+    if (local_plane >= chunk_planes) return;
+    const int bc = local_plane + plane_offset;
     const int b_idx = bc / C;
     const int c_idx = bc - b_idx * C;
     const int kbc = (kb == 1 ? 0 : b_idx) * kc + (kc == 1 ? 0 : c_idx);
@@ -881,7 +884,7 @@ __global__ void poly_train_spatial_bwd_kernel(
     }
 
     if (need_k) {
-        const float *z_plane = z + static_cast<size_t>(bc) * H * W;
+        const float *z_plane = z_chunk + static_cast<size_t>(local_plane) * H * W;
         #pragma unroll 1
         for (int dy = ty; dy < ZH; dy += BH) {
             const int ghh = nonneg_mod(h0 + dy - ZOFF, H);
@@ -929,7 +932,7 @@ __global__ void poly_train_spatial_bwd_kernel(
         #pragma unroll
         for (int ri = 0; ri < ROWS_PER_THR; ++ri) {
             const int gh = h0 + ty + ri * BH;
-            if (gh < H) dz[static_cast<size_t>(bc) * H * W + static_cast<size_t>(gh) * W + gw] = dz_r[ri];
+            if (gh < H) dz_chunk[static_cast<size_t>(local_plane) * H * W + static_cast<size_t>(gh) * W + gw] = dz_r[ri];
         }
     }
 
@@ -1028,7 +1031,7 @@ __global__ void poly_train_spectral_bwd_kernel(
 
     if (valid) {
         const float2 *dZ_p = dZ + static_cast<size_t>(bc) * plane_sz + w_col;
-        const float2 *Y_p  = Y  + static_cast<size_t>(bc) * plane_sz + w_col;
+        const float2 *Y_p  = Y ? (Y + static_cast<size_t>(bc) * plane_sz + w_col) : nullptr;
         const float2 *num_p = num + static_cast<size_t>(kbc) * plane_sz + w_col;
         const float  *dh_p  = dhat + static_cast<size_t>(kbc) * plane_sz + w_col;
         float2 *dY_p = need_y ? (dY_out + static_cast<size_t>(bc) * plane_sz + w_col) : nullptr;
@@ -1394,7 +1397,7 @@ __global__ void poly_train_form2b_fwd_spectral_kernel(
     const double d_lam = s_lam;
     const double inv_hw = 1.0 / (static_cast<double>(H) * static_cast<double>(W));
     const size_t plane_sz = static_cast<size_t>(H) * WH;
-    const float2 *Y_plane = Y_spec + static_cast<size_t>(global_plane) * plane_sz;
+    const float2 *Y_plane = Y_spec ? (Y_spec + static_cast<size_t>(local_plane) * plane_sz) : nullptr;
     float2 *P_base = phase_spec_out + static_cast<size_t>(local_plane) * (S * S) * plane_sz;
 
     for (int h = ty; h < H; h += ROW_THREADS) {
@@ -1665,7 +1668,7 @@ __global__ void poly_train_form2b_bwd_spectral_kernel(
 
     if (valid) {
         const float2 *G_base = G_spec + static_cast<size_t>(local_plane) * (S * S) * plane_sz;
-        const float2 *Y_plane = Y_spec + static_cast<size_t>(global_plane) * plane_sz;
+        const float2 *Y_plane = Y_spec ? (Y_spec + static_cast<size_t>(local_plane) * plane_sz) : nullptr;
         float2 *dY_plane = need_y ? (dY_out + static_cast<size_t>(local_plane) * plane_sz) : nullptr;
         double2 *Z_plane = need_k ? (Z_out + static_cast<size_t>(local_plane) * plane_sz) : nullptr;
 
@@ -1989,9 +1992,9 @@ __global__ void train_row_r2c_kernel(const float *__restrict__ in, float2 *__res
     }
 }
 
-template <unsigned W, bool ADD_SKIP>
+template <unsigned W, bool ADD_INPLACE>
 __global__ void train_row_c2r_kernel(
-    const float2 *__restrict__ spec, const float *__restrict__ skip,
+    const float2 *__restrict__ spec,
     float *__restrict__ out, int total_rows) {
     using FFT = typename MakeRowFFT<W, cufftdx::fft_type::c2r>::type;
     using C = typename FFT::value_type;
@@ -2021,13 +2024,12 @@ __global__ void train_row_c2r_kernel(
         if constexpr (kRowFolded<W>) {
             const auto *res = reinterpret_cast<const typename FFT::output_type *>(reg);
             float2 *op2 = reinterpret_cast<float2 *>(out + static_cast<size_t>(row) * W);
-            [[maybe_unused]] const float2 *skp2 = ADD_SKIP ? reinterpret_cast<const float2 *>(skip + static_cast<size_t>(row) * W) : nullptr;
             #pragma unroll
             for (unsigned i = 0; i < FFT::output_ept; ++i) {
                 const unsigned k = tx + i * FFT::stride;
                 if (k < FFT::output_length) {
-                    if constexpr (ADD_SKIP) {
-                        const float2 sk = __ldg(skp2 + k);
+                    if constexpr (ADD_INPLACE) {
+                        const float2 sk = op2[k];
                         op2[k] = make_float2(__fadd_rn(res[i].x, sk.x), __fadd_rn(res[i].y, sk.y));
                     } else {
                         op2[k] = make_float2(res[i].x, res[i].y);
@@ -2037,12 +2039,11 @@ __global__ void train_row_c2r_kernel(
         } else {
             const auto *rreg = reinterpret_cast<const typename FFT::output_type *>(reg);
             float *op = out + static_cast<size_t>(row) * W;
-            [[maybe_unused]] const float *skp = ADD_SKIP ? (skip + static_cast<size_t>(row) * W) : nullptr;
             #pragma unroll
             for (unsigned i = 0; i < FFT::output_ept; ++i) {
                 const unsigned k = tx + i * FFT::stride;
                 if (k < FFT::output_length) {
-                    op[k] = ADD_SKIP ? __fadd_rn(rreg[i], __ldg(skp + k)) : rreg[i];
+                    op[k] = ADD_INPLACE ? __fadd_rn(rreg[i], op[k]) : rreg[i];
                 }
             }
         }
@@ -2108,15 +2109,17 @@ __global__ void train_col_fwd_kernel(
     if (active) {
         const float lam = lam_f32_from_bias(__ldg(bias + c_idx), eps_hi, eps_lo);
         const float inv_hw = 1.0f / static_cast<float>(static_cast<I>(H) * W);
-        // Column-major [*, WH, H] layout -> 100% coalesced stride-1 accesses across tx (h).
-        float2 *yp = Y_spec_out + (static_cast<size_t>(global_plane) * WH + w_col) * H;
+        // Column-major [chunk_planes, WH, H] layout -> 100% coalesced stride-1 accesses across tx (h).
+        float2 *yp = Y_spec_out
+            ? (Y_spec_out + (static_cast<size_t>(local_plane) * WH + w_col) * H)
+            : nullptr;
         const float2 *np = num + (static_cast<size_t>(kbc) * WH + w_col) * H;
         const float *dp = dhat + (static_cast<size_t>(kbc) * WH + w_col) * H;
         #pragma unroll
         for (unsigned i = 0; i < EPT; ++i) {
             const unsigned h = tx + i * TX;
             const float2 yv = make_float2(reg[i].x, reg[i].y);
-            yp[h] = yv;
+            if (yp) yp[h] = yv;
             const float2 nv = __ldg(np + h);
             const float inv_den = __fdiv_rn(inv_hw, __fadd_rn(__ldg(dp + h), lam));
             const float2 prod = cmul_f(yv, nv);
@@ -2229,8 +2232,10 @@ __global__ void train_col_bwd_kernel(
     const double d_lam = s_dlam;
     const float lam = static_cast<float>(d_lam);
     const float inv_hw = 1.0f / static_cast<float>(static_cast<I>(H) * W);
-    // Column-major [*, WH, H] layout -> 100% coalesced stride-1 loads across tx (h).
-    const float2 *yp = Y_spec + (static_cast<size_t>(global_plane) * WH + w_col) * H;
+    // Column-major [chunk_planes, WH, H] layout -> 100% coalesced stride-1 loads across tx (h).
+    const float2 *yp = Y_spec
+        ? (Y_spec + (static_cast<size_t>(local_plane) * WH + w_col) * H)
+        : nullptr;
     const float2 *np = num + (static_cast<size_t>(kbc) * WH + w_col) * H;
     const float *dp = dhat + (static_cast<size_t>(kbc) * WH + w_col) * H;
 
@@ -2402,14 +2407,14 @@ cudaError_t launch_row_r2c_t(const float *in, float2 *spec, int planes, int H, c
     return cudaGetLastError();
 }
 
-template <unsigned W, bool ADD_SKIP>
-cudaError_t launch_row_c2r_t(const float2 *spec, const float *skip, float *out, int planes, int H, cudaStream_t stream) {
+template <unsigned W, bool ADD_INPLACE>
+cudaError_t launch_row_c2r_t(const float2 *spec, float *out, int planes, int H, cudaStream_t stream) {
     using FFT = typename MakeRowFFT<W, cufftdx::fft_type::c2r>::type;
     const int total_rows = planes * H;
     const unsigned blocks = (static_cast<unsigned>(total_rows) + FFT::block_dim.y - 1u) / FFT::block_dim.y;
     const unsigned smem = dx::round16(FFT::shared_memory_size);
-    if (auto err = dx::configure_smem<train_row_c2r_kernel<W, ADD_SKIP>>(smem, stream)) return err;
-    train_row_c2r_kernel<W, ADD_SKIP><<<blocks, FFT::block_dim, smem, stream>>>(spec, skip, out, total_rows);
+    if (auto err = dx::configure_smem<train_row_c2r_kernel<W, ADD_INPLACE>>(smem, stream)) return err;
+    train_row_c2r_kernel<W, ADD_INPLACE><<<blocks, FFT::block_dim, smem, stream>>>(spec, out, total_rows);
     return cudaGetLastError();
 }
 
@@ -2656,17 +2661,18 @@ cudaError_t launch_spatial_reconstruct(
 }
 
 cudaError_t launch_spatial_backward_fused(
-    const float *g, const float *z, const float *weight,
-    float *dy_skip, float *dz, double *t1_buf,
-    int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
+    const float *g, const float *z_chunk, const float *weight,
+    float *dy_skip, float *dz_chunk, double *t1_buf,
+    int chunk_planes, int plane_offset, int C, int H, int W,
+    int kb, int kc, int kh, int kw, int scale,
     bool need_y, bool need_k, cudaStream_t stream) {
     constexpr int BH = 8, BW = 32;
     const int tile_h = (scale == 2) ? 32 : 16;
     dim3 block(BW, BH, 1);
-    dim3 grid((W + BW - 1) / BW, (H + tile_h - 1) / tile_h, B * C);
-    if (scale == 2) poly_train_spatial_bwd_kernel<2, BH, BW><<<grid, block, 0, stream>>>(g, z, weight, dy_skip, dz, t1_buf, C, H, W, kb, kc, kh, kw, need_y, need_k);
-    else if (scale == 3) poly_train_spatial_bwd_kernel<3, BH, BW><<<grid, block, 0, stream>>>(g, z, weight, dy_skip, dz, t1_buf, C, H, W, kb, kc, kh, kw, need_y, need_k);
-    else if (scale == 4) poly_train_spatial_bwd_kernel<4, BH, BW><<<grid, block, 0, stream>>>(g, z, weight, dy_skip, dz, t1_buf, C, H, W, kb, kc, kh, kw, need_y, need_k);
+    dim3 grid((W + BW - 1) / BW, (H + tile_h - 1) / tile_h, chunk_planes);
+    if (scale == 2) poly_train_spatial_bwd_kernel<2, BH, BW><<<grid, block, 0, stream>>>(g, z_chunk, weight, dy_skip, dz_chunk, t1_buf, chunk_planes, plane_offset, C, H, W, kb, kc, kh, kw, need_y, need_k);
+    else if (scale == 3) poly_train_spatial_bwd_kernel<3, BH, BW><<<grid, block, 0, stream>>>(g, z_chunk, weight, dy_skip, dz_chunk, t1_buf, chunk_planes, plane_offset, C, H, W, kb, kc, kh, kw, need_y, need_k);
+    else if (scale == 4) poly_train_spatial_bwd_kernel<4, BH, BW><<<grid, block, 0, stream>>>(g, z_chunk, weight, dy_skip, dz_chunk, t1_buf, chunk_planes, plane_offset, C, H, W, kb, kc, kh, kw, need_y, need_k);
     else return cudaErrorInvalidValue;
     return cudaGetLastError();
 }
@@ -2805,26 +2811,26 @@ cudaError_t launch_row_r2c(const float *in, float2 *spec, int planes, int H, int
 
 cudaError_t launch_row_c2r(const float2 *spec, float *out, int planes, int H, int W, cudaStream_t stream) {
     switch (W) {
-        case 32:  return launch_row_c2r_t<32, false>(spec, nullptr, out, planes, H, stream);
-        case 48:  return launch_row_c2r_t<48, false>(spec, nullptr, out, planes, H, stream);
-        case 64:  return launch_row_c2r_t<64, false>(spec, nullptr, out, planes, H, stream);
-        case 96:  return launch_row_c2r_t<96, false>(spec, nullptr, out, planes, H, stream);
-        case 128: return launch_row_c2r_t<128, false>(spec, nullptr, out, planes, H, stream);
-        case 192: return launch_row_c2r_t<192, false>(spec, nullptr, out, planes, H, stream);
-        case 256: return launch_row_c2r_t<256, false>(spec, nullptr, out, planes, H, stream);
+        case 32:  return launch_row_c2r_t<32, false>(spec, out, planes, H, stream);
+        case 48:  return launch_row_c2r_t<48, false>(spec, out, planes, H, stream);
+        case 64:  return launch_row_c2r_t<64, false>(spec, out, planes, H, stream);
+        case 96:  return launch_row_c2r_t<96, false>(spec, out, planes, H, stream);
+        case 128: return launch_row_c2r_t<128, false>(spec, out, planes, H, stream);
+        case 192: return launch_row_c2r_t<192, false>(spec, out, planes, H, stream);
+        case 256: return launch_row_c2r_t<256, false>(spec, out, planes, H, stream);
         default:  return cudaErrorInvalidValue;
     }
 }
 
-cudaError_t launch_row_c2r_add(const float2 *spec, const float *skip, float *out, int planes, int H, int W, cudaStream_t stream) {
+cudaError_t launch_row_c2r_add_inplace(const float2 *spec, float *out, int planes, int H, int W, cudaStream_t stream) {
     switch (W) {
-        case 32:  return launch_row_c2r_t<32, true>(spec, skip, out, planes, H, stream);
-        case 48:  return launch_row_c2r_t<48, true>(spec, skip, out, planes, H, stream);
-        case 64:  return launch_row_c2r_t<64, true>(spec, skip, out, planes, H, stream);
-        case 96:  return launch_row_c2r_t<96, true>(spec, skip, out, planes, H, stream);
-        case 128: return launch_row_c2r_t<128, true>(spec, skip, out, planes, H, stream);
-        case 192: return launch_row_c2r_t<192, true>(spec, skip, out, planes, H, stream);
-        case 256: return launch_row_c2r_t<256, true>(spec, skip, out, planes, H, stream);
+        case 32:  return launch_row_c2r_t<32, true>(spec, out, planes, H, stream);
+        case 48:  return launch_row_c2r_t<48, true>(spec, out, planes, H, stream);
+        case 64:  return launch_row_c2r_t<64, true>(spec, out, planes, H, stream);
+        case 96:  return launch_row_c2r_t<96, true>(spec, out, planes, H, stream);
+        case 128: return launch_row_c2r_t<128, true>(spec, out, planes, H, stream);
+        case 192: return launch_row_c2r_t<192, true>(spec, out, planes, H, stream);
+        case 256: return launch_row_c2r_t<256, true>(spec, out, planes, H, stream);
         default:  return cudaErrorInvalidValue;
     }
 }
@@ -2903,7 +2909,7 @@ cudaError_t launch_col_fft_inv(
 bool dx_train_supported(int, int) { return false; }
 cudaError_t launch_row_r2c(const float *, float2 *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_row_c2r(const float2 *, float *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
-cudaError_t launch_row_c2r_add(const float2 *, const float *, float *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
+cudaError_t launch_row_c2r_add_inplace(const float2 *, float *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_col_train_fwd(float2 *, float2 *, const float2 *, const float *, const float *, double,
     int, int, int, int, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_col_train_bwd(float2 *, const float2 *, const float2 *, const float *, const float *, double,
@@ -2911,5 +2917,132 @@ cudaError_t launch_col_train_bwd(float2 *, const float2 *, const float2 *, const
 cudaError_t launch_col_fft_fwd(const float2 *, float2 *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_col_fft_inv(const float2 *, float2 *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 #endif
+
+namespace {
+template <typename KernelFn>
+converse2d::KernelStageAttrs fill_train_stage_attrs(
+    KernelFn fn, int threads, int dyn_smem, int rows_or_cols) {
+    converse2d::KernelStageAttrs a{};
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) {
+        cudaGetLastError();
+        return a;
+    }
+    a.threads = threads;
+    a.num_regs = fa.numRegs;
+    a.static_smem = static_cast<int>(fa.sharedSizeBytes);
+    a.dynamic_smem = dyn_smem;
+    a.rows_or_cols = rows_or_cols;
+    return a;
+}
+#ifdef CONVERSE2D_WITH_CUFFTDX
+template <unsigned W>
+converse2d::KernelStageAttrs query_row_r2c_a() {
+    using FFT = typename MakeRowFFT<W, cufftdx::fft_type::r2c>::type;
+    return fill_train_stage_attrs(
+        train_row_r2c_kernel<W>,
+        static_cast<int>(FFT::block_dim.x * FFT::block_dim.y * FFT::block_dim.z),
+        static_cast<int>(dx::round16(FFT::shared_memory_size)),
+        static_cast<int>(FFT::block_dim.y));
+}
+template <unsigned W>
+converse2d::KernelStageAttrs query_row_c2r_a() {
+    using FFT = typename MakeRowFFT<W, cufftdx::fft_type::c2r>::type;
+    return fill_train_stage_attrs(
+        train_row_c2r_kernel<W, false>,
+        static_cast<int>(FFT::block_dim.x * FFT::block_dim.y * FFT::block_dim.z),
+        static_cast<int>(dx::round16(FFT::shared_memory_size)),
+        static_cast<int>(FFT::block_dim.y));
+}
+template <unsigned H>
+converse2d::KernelStageAttrs query_col_fwd_a() {
+    using ColF = MakeColFFT<H, cufftdx::fft_direction::forward>;
+    using ColI = MakeColFFT<H, cufftdx::fft_direction::inverse>;
+    constexpr unsigned F = ColCfg<H>::F;
+    constexpr unsigned smem = dx::umax(
+        dx::round16(H * (F + 1u) * 8u),
+        dx::round16(dx::umax(ColF::shared_memory_size, ColI::shared_memory_size)));
+    return fill_train_stage_attrs(
+        train_col_fwd_kernel<H>,
+        static_cast<int>(ColF::block_dim.x * ColF::block_dim.y * ColF::block_dim.z),
+        static_cast<int>(smem), static_cast<int>(F));
+}
+template <unsigned H, int S>
+converse2d::KernelStageAttrs query_col_bwd_a() {
+    using ColF = MakeColFFT<H, cufftdx::fft_direction::forward>;
+    using ColI = MakeColFFT<H, cufftdx::fft_direction::inverse>;
+    constexpr unsigned F = ColCfg<H>::F;
+    constexpr unsigned smem = dx::umax(
+        dx::round16(H * (F + 1u) * 8u),
+        dx::round16(dx::umax(ColF::shared_memory_size, ColI::shared_memory_size)));
+    return fill_train_stage_attrs(
+        train_col_bwd_kernel<H, S>,
+        static_cast<int>(ColF::block_dim.x * ColF::block_dim.y * ColF::block_dim.z),
+        static_cast<int>(smem), static_cast<int>(F));
+}
+#endif
+} // namespace
+
+PolyTrainStageAttrs query_stage_attrs(int H, int W, int scale) {
+    PolyTrainStageAttrs out{};
+    if (scale < 2 || scale > 4)
+        return out;
+    if (scale == 2) {
+        out.build_num_den = fill_train_stage_attrs(poly_train_build_num_den_kernel<2>, 256, 0, 8);
+        out.spatial_recon = fill_train_stage_attrs(poly_train_spatial_reconstruct_kernel<2, 8, 32>, 256, 0, 8);
+        out.spatial_bwd = fill_train_stage_attrs(poly_train_spatial_bwd_kernel<2, 8, 32>, 256, 0, 32);
+    } else if (scale == 3) {
+        out.build_num_den = fill_train_stage_attrs(poly_train_build_num_den_kernel<3>, 256, 0, 8);
+        out.spatial_recon = fill_train_stage_attrs(poly_train_spatial_reconstruct_kernel<3, 8, 32>, 256, 0, 8);
+        out.spatial_bwd = fill_train_stage_attrs(poly_train_spatial_bwd_kernel<3, 8, 32>, 256, 0, 16);
+    } else {
+        out.build_num_den = fill_train_stage_attrs(poly_train_build_num_den_kernel<4>, 256, 0, 8);
+        out.spatial_recon = fill_train_stage_attrs(poly_train_spatial_reconstruct_kernel<4, 8, 32>, 256, 0, 8);
+        out.spatial_bwd = fill_train_stage_attrs(poly_train_spatial_bwd_kernel<4, 8, 32>, 256, 0, 16);
+    }
+#ifdef CONVERSE2D_WITH_CUFFTDX
+    if (!dx_train_supported(H, W))
+        return out;
+    switch (W) {
+        case 32:  out.row_r2c = query_row_r2c_a<32>();  out.row_c2r = query_row_c2r_a<32>();  break;
+        case 48:  out.row_r2c = query_row_r2c_a<48>();  out.row_c2r = query_row_c2r_a<48>();  break;
+        case 64:  out.row_r2c = query_row_r2c_a<64>();  out.row_c2r = query_row_c2r_a<64>();  break;
+        case 96:  out.row_r2c = query_row_r2c_a<96>();  out.row_c2r = query_row_c2r_a<96>();  break;
+        case 128: out.row_r2c = query_row_r2c_a<128>(); out.row_c2r = query_row_c2r_a<128>(); break;
+        case 192: out.row_r2c = query_row_r2c_a<192>(); out.row_c2r = query_row_c2r_a<192>(); break;
+        case 256: out.row_r2c = query_row_r2c_a<256>(); out.row_c2r = query_row_c2r_a<256>(); break;
+        default: break;
+    }
+    switch (H) {
+        case 32:  out.col_fwd = query_col_fwd_a<32>();  break;
+        case 48:  out.col_fwd = query_col_fwd_a<48>();  break;
+        case 64:  out.col_fwd = query_col_fwd_a<64>();  break;
+        case 96:  out.col_fwd = query_col_fwd_a<96>();  break;
+        case 128: out.col_fwd = query_col_fwd_a<128>(); break;
+        case 192: out.col_fwd = query_col_fwd_a<192>(); break;
+        case 256: out.col_fwd = query_col_fwd_a<256>(); break;
+        default: break;
+    }
+#define POLY_TRAIN_QUERY_COL_BWD(S_VAL) \
+    switch (H) { \
+        case 32:  out.col_bwd = query_col_bwd_a<32, S_VAL>();  break; \
+        case 48:  out.col_bwd = query_col_bwd_a<48, S_VAL>();  break; \
+        case 64:  out.col_bwd = query_col_bwd_a<64, S_VAL>();  break; \
+        case 96:  out.col_bwd = query_col_bwd_a<96, S_VAL>();  break; \
+        case 128: out.col_bwd = query_col_bwd_a<128, S_VAL>(); break; \
+        case 192: out.col_bwd = query_col_bwd_a<192, S_VAL>(); break; \
+        case 256: out.col_bwd = query_col_bwd_a<256, S_VAL>(); break; \
+        default: break; \
+    }
+    if (scale == 2) { POLY_TRAIN_QUERY_COL_BWD(2); }
+    else if (scale == 3) { POLY_TRAIN_QUERY_COL_BWD(3); }
+    else { POLY_TRAIN_QUERY_COL_BWD(4); }
+#undef POLY_TRAIN_QUERY_COL_BWD
+#else
+    (void)H;
+    (void)W;
+#endif
+    return out;
+}
 
 } // namespace converse2d::half_training::poly_train_detail
