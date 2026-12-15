@@ -8,6 +8,7 @@ constexpr int64_t row_pitch(int64_t w) { return (w / 2 + 1 + 7) / 8 * 8; }
 } // namespace converse2d
 
 #ifdef __CUDACC__
+#include "compensated_math.cuh"
 #include <cuda_runtime.h>
 
 namespace converse2d {
@@ -16,11 +17,9 @@ namespace converse2d {
 // Avoids sm_120's 1/64-rate FP64 pipeline in training inner loops while
 // preserving ~48-bit effective mantissa precision for scalar bias gradients.
 __device__ __forceinline__ void two_sum_f32(float &hi, float &lo, float v) {
-    const float s = __fadd_rn(hi, v);
-    const float bb = __fsub_rn(s, hi);
-    const float err = __fadd_rn(__fsub_rn(hi, __fsub_rn(s, bb)), __fsub_rn(v, bb));
-    hi = s;
-    lo = __fadd_rn(lo, err);
+    const math::Df64 r = math::df_two_sum(hi, v);
+    hi = r.hi;
+    lo = __fadd_rn(lo, r.lo);
 }
 
 // Stage 1 of block-wide compensated FP32 TwoSum reduction: reduce within each
@@ -132,44 +131,14 @@ __device__ __forceinline__ float2 eval_taps(const float2 *ctab, float2 t1) {
     return make_float2(fr, fi);
 }
 
-// Pure-FP32 two-component (double-float, ~48-bit mantissa) arithmetic for
-// adaptive cancellation-triggered vertical tap evaluation (zero FP64 insns).
-struct Df64 {
-    float hi, lo;
-};
-
-__device__ __forceinline__ Df64 df_quick_two_sum(float a, float b) {
-    const float s = __fadd_rn(a, b);
-    return {s, __fsub_rn(b, __fsub_rn(s, a))};
-}
-
-__device__ __forceinline__ Df64 df_two_sum(float a, float b) {
-    const float s = __fadd_rn(a, b);
-    const float bb = __fsub_rn(s, a);
-    return {s, __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb))};
-}
-
-__device__ __forceinline__ Df64 df_add(Df64 a, Df64 b) {
-    const Df64 s = df_two_sum(a.hi, b.hi);
-    const Df64 t = df_two_sum(a.lo, b.lo);
-    const Df64 r = df_quick_two_sum(s.hi, __fadd_rn(s.lo, t.hi));
-    return df_quick_two_sum(r.hi, __fadd_rn(r.lo, t.lo));
-}
-
-__device__ __forceinline__ Df64 df_sub(Df64 a, Df64 b) {
-    return df_add(a, {-b.hi, -b.lo});
-}
-
-__device__ __forceinline__ Df64 df_mul(Df64 a, Df64 b) {
-    const float p = __fmul_rn(a.hi, b.hi);
-    float e = __fmaf_rn(a.hi, b.hi, -p);
-    e = __fmaf_rn(a.hi, b.lo, __fmaf_rn(a.lo, b.hi, e));
-    return df_quick_two_sum(p, e);
-}
-
-__device__ __forceinline__ Df64 df_fma(Df64 a, Df64 b, Df64 c) {
-    return df_add(c, df_mul(a, b));
-}
+// Unified pure-FP32 double-float (~48-bit mantissa) primitives from core/compensated_math.cuh.
+using math::Df64;
+using math::df_quick_two_sum;
+using math::df_two_sum;
+using math::df_add;
+using math::df_sub;
+using math::df_mul;
+using math::df_fma;
 
 // Refine to ~48-bit df64 whenever FP32 vertical evaluation cancels by >= 4 bits
 // (max(|Re FB|, |Im FB|) + lam < M / 16), bounding worst-case |dFB|/(|FB|+lam)

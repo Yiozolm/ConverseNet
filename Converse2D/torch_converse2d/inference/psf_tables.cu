@@ -11,6 +11,7 @@
 // significant bits) and only G is rounded to FP32: its error is then one
 // rounding instead of the FP32 rounding of FB.
 #include "cufftdx_inference.h"
+#include "../core/compensated_math.cuh"
 #include "../core/fp32_math.cuh"
 
 #include <ATen/ATen.h>
@@ -18,126 +19,21 @@
 #include <c10/cuda/CUDAStream.h>
 
 namespace {
-// value = hi + lo, |lo| <= ulp(hi) / 2. Every operation is an explicitly
-// rounded intrinsic, so nothing is contracted or reassociated.
-struct Pair {
-    float hi, lo;
-};
-
-__device__ __forceinline__ Pair quick_two_sum(float a, float b) { // |a| >= |b|
-    const float s = __fadd_rn(a, b);
-    return {s, __fsub_rn(b, __fsub_rn(s, a))};
-}
-
-__device__ __forceinline__ Pair two_sum(float a, float b) {
-    const float s = __fadd_rn(a, b);
-    const float bb = __fsub_rn(s, a);
-    return {s, __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb))};
-}
-
-__device__ __forceinline__ Pair add(Pair a, Pair b) {
-    const Pair s = two_sum(a.hi, b.hi), t = two_sum(a.lo, b.lo);
-    const Pair r = quick_two_sum(s.hi, __fadd_rn(s.lo, t.hi));
-    return quick_two_sum(r.hi, __fadd_rn(r.lo, t.lo));
-}
-
-__device__ __forceinline__ Pair neg(Pair a) { return {-a.hi, -a.lo}; }
-
-__device__ __forceinline__ Pair mul(Pair a, Pair b) {
-    const float p = __fmul_rn(a.hi, b.hi);
-    float e = __fmaf_rn(a.hi, b.hi, -p);
-    e = __fmaf_rn(a.hi, b.lo, __fmaf_rn(a.lo, b.hi, e));
-    return quick_two_sum(p, e);
-}
-
-__device__ __forceinline__ Pair divide(Pair a, Pair b) {
-    const float q1 = __fdiv_rn(a.hi, b.hi);
-    const Pair r = add(a, neg(mul(b, Pair{q1, 0.f})));
-    return quick_two_sum(q1, __fdiv_rn(r.hi, b.hi));
-}
-
-__device__ __forceinline__ float rounded(Pair a) { return __fadd_rn(a.hi, a.lo); }
-
-struct Complex {
-    Pair re, im;
-};
-
+using Pair = converse2d::math::Df64;
+using Complex = converse2d::math::Df64Complex;
+__device__ __forceinline__ Pair two_sum(float a, float b) { return converse2d::math::df_two_sum(a, b); }
+__device__ __forceinline__ Pair add(Pair a, Pair b) { return converse2d::math::df_add(a, b); }
+__device__ __forceinline__ Pair neg(Pair a) { return converse2d::math::df_neg(a); }
+__device__ __forceinline__ Pair mul(Pair a, Pair b) { return converse2d::math::df_mul(a, b); }
+__device__ __forceinline__ Pair divide(Pair a, Pair b) { return converse2d::math::df_div(a, b); }
+__device__ __forceinline__ float rounded(Pair a) { return converse2d::math::df_round(a); }
 __device__ __forceinline__ Complex multiply_add(Complex a, Complex b, Complex c) {
-    return {add(c.re, add(mul(a.re, b.re), neg(mul(a.im, b.im)))),
-            add(c.im, add(mul(a.re, b.im), mul(a.im, b.re)))};
+    return converse2d::math::df_cmul_add(a, b, c);
 }
-
-__device__ __forceinline__ float4 pack(Complex a) {
-    return make_float4(a.re.hi, a.re.lo, a.im.hi, a.im.lo);
-}
-
-__device__ __forceinline__ Complex unpack(float4 a) {
-    return {{a.x, a.y}, {a.z, a.w}};
-}
-
-// sin(pi x), cos(pi x) for 0 <= x <= 1/4: Taylor series in y = pi x <= pi/4
-// (truncation below 1e-16), coefficients and pi as two-component constants.
-__device__ void sincospi(Pair x, Pair &s, Pair &c) {
-    constexpr Pair pi{3.1415927410125732f, -8.742277657347586e-08f};
-    constexpr Pair sine[9] = {
-        {1.0f, 0.0f}, {-0.1666666716337204f, 4.967053879312289e-09f},
-        {0.008333333767950535f, -4.34617203337595e-10f},
-        {-0.00019841270113829523f, 2.725596874933456e-12f},
-        {2.7557318844628753e-06f, 3.793571224297229e-14f},
-        {-2.5052107943679403e-08f, -4.4176230446483665e-16f},
-        {1.6059044372074283e-10f, -5.352526511562726e-18f},
-        {-7.647163609812713e-13f, -1.2200710471178288e-20f},
-        {2.8114573589663704e-15f, -1.0462084739763658e-22f}};
-    constexpr Pair cosine[9] = {
-        {1.0f, 0.0f}, {-0.5f, 0.0f}, {0.0416666679084301f, -1.2417634698280722e-09f},
-        {-0.0013888889225199819f, 3.3631094437103215e-11f},
-        {2.4801587642286904e-05f, -3.40699609366682e-13f},
-        {-2.755731998149713e-07f, 7.575112209051195e-15f},
-        {2.0876755879584152e-09f, 1.1082839147459852e-16f},
-        {-1.147074536050896e-11f, -2.372207689231238e-19f},
-        {4.7794772561329454e-14f, 7.62544404448643e-22f}};
-    const Pair y = mul(pi, x), y2 = mul(y, y);
-    Pair ps = sine[8], pc = cosine[8];
-#pragma unroll
-    for (int k = 7; k >= 0; --k) {
-        ps = add(sine[k], mul(ps, y2));
-        pc = add(cosine[k], mul(pc, y2));
-    }
-    s = mul(y, ps);
-    c = pc;
-}
-
-// exp(-2 pi i m / n) for 0 <= m < n <= 2^23: exact integer reduction of the
-// angle to pi * x with 0 <= x <= 1/4, x = r / (2 n) as a two-component value.
-__device__ Complex twiddle(long long m, long long n) {
-    const long long q = (4 * m) / n;
-    long long r = 4 * m - q * n; // angle (pi/2) (q + r / n)
-    const bool complement = 2 * r > n;
-    if (complement)
-        r = n - r;
-    const float numerator = static_cast<float>(r), denominator = static_cast<float>(2 * n);
-    const float x = __fdiv_rn(numerator, denominator);
-    // Exact remainder of a correctly rounded quotient.
-    const float rest = __fmaf_rn(-x, denominator, numerator);
-    Pair s, c;
-    sincospi(quick_two_sum(x, __fdiv_rn(rest, denominator)), s, c);
-    if (complement) {
-        const Pair t = s;
-        s = c;
-        c = t;
-    }
-    Pair cq = c, sq = s; // rotate by q * pi / 2
-    if (q == 1) {
-        cq = neg(s);
-        sq = c;
-    } else if (q == 2) {
-        cq = neg(c);
-        sq = neg(s);
-    } else if (q == 3) {
-        cq = s;
-        sq = neg(c);
-    }
-    return {cq, neg(sq)};
+__device__ __forceinline__ float4 pack(Complex a) { return converse2d::math::df_pack(a); }
+__device__ __forceinline__ Complex unpack(float4 a) { return converse2d::math::df_unpack(a); }
+__device__ __forceinline__ Complex twiddle(long long m, long long n) {
+    return converse2d::math::df_twiddle_neg(m, n);
 }
 
 __global__ void row_twiddles(float4 *__restrict__ r, long long kh, long long H) {

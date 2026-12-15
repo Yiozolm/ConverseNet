@@ -34,6 +34,7 @@ HOST_SOURCES = (
 CUDA_SOURCES = (
     'core/fp32_math.cu',
     'core/mixed_io.cu',
+    'core/polyphase_shared.cu',
     'core/cufftdx_row_tma.cu',
     'inference/spectral_inference.cu',
     'inference/psf_tables.cu',
