@@ -35,10 +35,11 @@ void clear_half_training_cache();
 
 // Cached read-only Fourier geometry tables per (device, stream, hs, ws, kh, kw, nearest_scale).
 struct PsfGeometry {
-    at::Tensor ew64; // (kw, ws/2 + 1) complex128
-    at::Tensor twid; // (hs) complex64: exp(-2 pi i u / hs)
-    at::Tensor r64;  // (kh, hs) complex128 (populated only for general kh fallback)
-    at::Tensor uz;   // (ws/2 + 1) complex64: U_s(v, ws) for nearest_scale in {2, 3}
+    at::Tensor ew64;    // (kw, ws/2 + 1) complex128
+    at::Tensor twid;    // (hs) complex64: exp(-2 pi i u / hs)
+    at::Tensor twid_lo; // (hs) complex64: exact IEEE-754 low-half residual of twid
+    at::Tensor r64;     // (kh, hs) complex128 (populated only for general kh fallback)
+    at::Tensor uz;      // (ws/2 + 1) complex64: U_s(v, ws) for nearest_scale in {2, 3}
 };
 
 PsfGeometry get_psf_geometry(int dev, int64_t hs, int64_t ws, int64_t kh,
@@ -50,7 +51,7 @@ at::Tensor separable_psf_rfft2_forward(const at::Tensor &weight, int64_t hs,
 
 std::pair<at::Tensor, at::Tensor> separable_psf_and_lam_forward(
     const at::Tensor &weight, const at::Tensor &bias, int64_t hs, int64_t ws,
-    int64_t C, double eps);
+    int64_t C, double eps, int64_t nearest_scale = 1);
 
 at::Tensor separable_psf_rfft2_backward(const at::Tensor &grad_k, int64_t kh,
                                         int64_t kw, int64_t hs, int64_t ws,
@@ -105,16 +106,20 @@ std::pair<at::Tensor, at::Tensor> s1_shared_taps_backward_inplace_cuda(
 
 // Tier H2: On-chip Chebyshev tap preparation & direct tap-space VJP helpers.
 struct DxTrainTapPrep {
-    at::Tensor tab;  // (KB * C * WH * KH) complex64
-    at::Tensor twid; // (H) complex64 (cached read-only)
-    at::Tensor lam;  // (C) float32
-    at::Tensor uz;   // (W/2+1) complex64 for implicit nearest
+    at::Tensor tab;        // (KB * C * WH * KH) complex64
+    at::Tensor twid;       // (H) complex64 (cached read-only)
+    at::Tensor lam;        // (C) float32
+    at::Tensor uz;         // (W/2+1) complex64 for implicit nearest
+    at::Tensor tab_lo;     // (KB * C * WH * KH) complex64 residual (nearest_scale in {2, 3})
+    at::Tensor twid_lo;    // (H) complex64 residual (nearest_scale in {2, 3})
+    at::Tensor needs_df64; // (1) int32 device flag (0 = fast FP32 safe, 1 = df64 refine)
 };
 
 DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
                                      const at::Tensor &bias,
                                      int64_t H, int64_t W, int64_t C,
-                                     double eps, int64_t nearest_scale = 1);
+                                     double eps, int64_t nearest_scale = 1,
+                                     const at::Tensor &existing_flag = at::Tensor());
 
 std::pair<at::Tensor, at::Tensor> dx_train_finalize_taps_and_bias(
     const at::Tensor &grad_tab_partials, const at::Tensor &grad_lam_partials,

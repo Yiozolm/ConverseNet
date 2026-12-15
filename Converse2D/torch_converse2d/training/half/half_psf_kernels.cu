@@ -19,11 +19,11 @@ namespace {
 using cf = c10::complex<float>;
 using cd = c10::complex<double>;
 
-// One-shot geometry initializer: ew64[kw, wh], twid[hs], optional r64[kh, hs], optional uz[wh].
+// One-shot geometry initializer: ew64[kw, wh], twid[hs], twid_lo[hs], optional r64[kh, hs], optional uz[wh].
 __global__ void psf_geom_init_kernel(
-    cd *__restrict__ ew, float2 *__restrict__ twid, cd *__restrict__ r64,
-    float2 *__restrict__ uz, int64_t hs, int64_t ws, int64_t wh, int64_t kh,
-    int64_t kw, int64_t nearest_scale, int64_t total) {
+    cd *__restrict__ ew, float2 *__restrict__ twid, float2 *__restrict__ twid_lo,
+    cd *__restrict__ r64, float2 *__restrict__ uz, int64_t hs, int64_t ws,
+    int64_t wh, int64_t kh, int64_t kw, int64_t nearest_scale, int64_t total) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total)
         return;
@@ -38,7 +38,13 @@ __global__ void psf_geom_init_kernel(
     if (twid && i < hs) {
         double sn, cs;
         sincospi(-2.0 * static_cast<double>(i) / static_cast<double>(hs), &sn, &cs);
-        twid[i] = make_float2(static_cast<float>(cs), static_cast<float>(sn));
+        const float ch = static_cast<float>(cs);
+        const float sh = static_cast<float>(sn);
+        twid[i] = make_float2(ch, sh);
+        if (twid_lo) {
+            twid_lo[i] = make_float2(static_cast<float>(cs - static_cast<double>(ch)),
+                                     static_cast<float>(sn - static_cast<double>(sh)));
+        }
     }
     if (r64 && i < kh * hs) {
         const int64_t a = i / hs, u = i - a * hs;
@@ -135,9 +141,9 @@ __global__ void psf_synthesize_half_kernel(const cd *__restrict__ r,
 // out_channels == KC for compact PSF synthesis, or C for expanded ZSplit/TapsS1 tables.
 __global__ void sym_tap_prep_kernel(
     const float *__restrict__ weight, const float *__restrict__ bias,
-    const cd *__restrict__ ew, float2 *__restrict__ tab, float *__restrict__ lam,
-    int64_t total_tab, int64_t out_channels, int64_t C, int64_t KC,
-    int64_t kh, int64_t kw, int64_t wh, double eps) {
+    const cd *__restrict__ ew, float2 *__restrict__ tab, float2 *__restrict__ tab_lo,
+    float *__restrict__ lam, int64_t total_tab, int64_t out_channels, int64_t C,
+    int64_t KC, int64_t kh, int64_t kw, int64_t wh, double eps) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (lam && i < C) {
         const double bd = static_cast<double>(bias[i]) - 9.0;
@@ -162,34 +168,62 @@ __global__ void sym_tap_prep_kernel(
         return make_double2(re, im);
     };
     float2 *out = tab + i * kh;
+    float2 *out_lo = tab_lo ? (tab_lo + i * kh) : nullptr;
+    auto write_split = [&](int64_t idx, double re, double im) {
+        const float rh = static_cast<float>(re);
+        const float ih = static_cast<float>(im);
+        out[idx] = make_float2(rh, ih);
+        if (out_lo) {
+            out_lo[idx] = make_float2(static_cast<float>(re - static_cast<double>(rh)),
+                                      static_cast<float>(im - static_cast<double>(ih)));
+        }
+    };
     const auto mid = row_spec(center);
-    out[0] = make_float2(static_cast<float>(mid.x), static_cast<float>(mid.y));
+    write_split(0, mid.x, mid.y);
     for (int64_t k = 1; k <= center; ++k) {
         const auto lo = row_spec(center - k), hi = row_spec(center + k);
-        out[2 * k - 1] = make_float2(static_cast<float>(lo.x + hi.x),
-                                     static_cast<float>(lo.y + hi.y));
-        out[2 * k] = make_float2(static_cast<float>(lo.y - hi.y),
-                                 static_cast<float>(hi.x - lo.x));
+        write_split(2 * k - 1, lo.x + hi.x, lo.y + hi.y);
+        write_split(2 * k, lo.y - hi.y, hi.x - lo.x);
     }
 }
 
 // Fast Chebyshev-symmetric PSF synthesis (eliminates 1:64 FP64 stalls on sm_120).
+// When tab_lo / twid_lo are non-null, adaptively refines cancelled bins to ~48-bit df64.
 template <int KH>
 __global__ void psf_sym_synth_half_kernel(const float2 *__restrict__ tab,
+                                          const float2 *__restrict__ tab_lo,
                                           const float2 *__restrict__ twid,
+                                          const float2 *__restrict__ twid_lo,
+                                          const int *__restrict__ needs_df64,
+                                          const float *__restrict__ lam,
                                           float2 *__restrict__ out,
                                           int64_t total, int64_t hs,
-                                          int64_t wh) {
+                                          int64_t wh, int64_t kc) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total)
         return;
     const int64_t v = i % wh, rest = i / wh;
     const int64_t u = rest % hs, kbc = rest / hs;
+    const int64_t col = kbc * wh + v;
     float2 ctab[KH];
 #pragma unroll
     for (int m = 0; m < KH; ++m)
-        ctab[m] = __ldg(tab + (kbc * wh + v) * KH + m);
-    out[i] = converse2d::taps_detail::eval_taps<KH>(ctab, __ldg(twid + u));
+        ctab[m] = __ldg(tab + col * KH + m);
+    const float2 t1 = __ldg(twid + u);
+    float2 fb = converse2d::taps_detail::eval_taps<KH>(ctab, t1);
+    const bool use_lo = (tab_lo != nullptr) && (needs_df64 == nullptr || __ldg(needs_df64) != 0);
+    if (__builtin_expect(use_lo, 0)) {
+        const float m = converse2d::taps_detail::taps_l1_bound<KH>(ctab);
+        const float lam_v = (lam && kc > 1) ? __ldg(lam + (kbc % kc)) : 0.0f;
+        if (__builtin_expect(
+                fmaxf(fabsf(fb.x), fabsf(fb.y)) + lam_v <
+                    converse2d::taps_detail::kTapsCancelRatio * m,
+                0)) {
+            fb = converse2d::taps_detail::eval_taps_df64_stream<KH>(
+                ctab, tab_lo + col * KH, false, t1, __ldg(twid_lo + u));
+        }
+    }
+    out[i] = fb;
 }
 
 // Coalesced symmetric vertical 1D adjoint for KH in {3, 5, 7}:
@@ -503,6 +537,7 @@ PsfGeometry get_psf_geometry(int dev, int64_t hs, int64_t ws, int64_t kh,
     PsfGeometry geom;
     geom.ew64 = at::empty({kw, wh}, opts_dev.dtype(at::kComplexDouble));
     geom.twid = at::empty({hs}, opts_dev.dtype(at::kComplexFloat));
+    geom.twid_lo = at::empty({hs}, opts_dev.dtype(at::kComplexFloat));
     if (need_r64)
         geom.r64 = at::empty({kh, hs}, opts_dev.dtype(at::kComplexDouble));
     if (ns > 1)
@@ -514,6 +549,7 @@ PsfGeometry get_psf_geometry(int dev, int64_t hs, int64_t ws, int64_t kh,
     psf_geom_init_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
         geom.ew64.data_ptr<cd>(),
         reinterpret_cast<float2 *>(geom.twid.data_ptr()),
+        reinterpret_cast<float2 *>(geom.twid_lo.data_ptr()),
         need_r64 ? geom.r64.data_ptr<cd>() : nullptr,
         ns > 1 ? reinterpret_cast<float2 *>(geom.uz.data_ptr()) : nullptr,
         hs, ws, wh, kh, kw, ns, total);
@@ -535,7 +571,7 @@ PsfGeometry get_psf_geometry(int dev, int64_t hs, int64_t ws, int64_t kh,
 
 std::pair<at::Tensor, at::Tensor> separable_psf_and_lam_forward(
     const at::Tensor &weight, const at::Tensor &bias, int64_t hs, int64_t ws,
-    int64_t C, double eps) {
+    int64_t C, double eps, int64_t nearest_scale) {
     auto w = weight.resolve_conj().resolve_neg().contiguous();
     const bool has_bias = bias.defined();
     auto b = has_bias ? bias.resolve_conj().resolve_neg().contiguous() : at::Tensor();
@@ -551,26 +587,43 @@ std::pair<at::Tensor, at::Tensor> separable_psf_and_lam_forward(
                         : at::Tensor();
 
     if (kh == 3 || kh == 5 || kh == 7) {
+        const bool check_alias = (nearest_scale == 2 || nearest_scale == 3) &&
+                                 hs % nearest_scale == 0 && ws % nearest_scale == 0;
         const int64_t total_tab = kbc * wh;
         const int64_t launch_prep = std::max(total_tab, has_bias ? C : int64_t{0});
         auto tab = at::empty({total_tab * kh}, c64);
+        auto tab_lo = check_alias ? at::empty({total_tab * kh}, c64) : at::Tensor();
+        auto *tab_lo_p = check_alias ? reinterpret_cast<float2 *>(tab_lo.data_ptr()) : nullptr;
+        auto *tw_lo_p = check_alias ? reinterpret_cast<const float2 *>(geom.twid_lo.data_ptr()) : nullptr;
+        const float *lam_p = (check_alias && has_bias) ? lam.data_ptr<float>() : nullptr;
         sym_tap_prep_kernel<<<(launch_prep + 255) / 256, 256, 0, stream>>>(
             w.data_ptr<float>(), has_bias ? b.data_ptr<float>() : nullptr,
             geom.ew64.data_ptr<cd>(),
-            reinterpret_cast<float2 *>(tab.data_ptr()),
+            reinterpret_cast<float2 *>(tab.data_ptr()), tab_lo_p,
             has_bias ? lam.data_ptr<float>() : nullptr,
             total_tab, kc, C, kc, kh, kw, wh, eps);
+        at::Tensor flag_t;
+        if (check_alias) {
+            flag_t = at::zeros({1}, w.options().dtype(at::kInt));
+            converse2d::taps_detail::launch_check_alias_taps_safe(
+                reinterpret_cast<const float2 *>(tab.const_data_ptr()),
+                reinterpret_cast<const float2 *>(geom.twid.const_data_ptr()),
+                lam_p, flag_t.data_ptr<int>(),
+                kb, kc, C, hs / nearest_scale, ws / nearest_scale,
+                nearest_scale, kh, stream.stream());
+        }
+        const int *flag_p = flag_t.defined() ? flag_t.data_ptr<int>() : nullptr;
         const int64_t total_out = kbc * hs * wh;
         const dim3 grid((total_out + 255) / 256);
         const auto *tab_p = reinterpret_cast<const float2 *>(tab.data_ptr());
         const auto *tw_p = reinterpret_cast<const float2 *>(geom.twid.data_ptr());
         auto *out_p = reinterpret_cast<float2 *>(out.data_ptr());
         if (kh == 3)
-            psf_sym_synth_half_kernel<3><<<grid, 256, 0, stream>>>(tab_p, tw_p, out_p, total_out, hs, wh);
+            psf_sym_synth_half_kernel<3><<<grid, 256, 0, stream>>>(tab_p, tab_lo_p, tw_p, tw_lo_p, flag_p, lam_p, out_p, total_out, hs, wh, kc);
         else if (kh == 5)
-            psf_sym_synth_half_kernel<5><<<grid, 256, 0, stream>>>(tab_p, tw_p, out_p, total_out, hs, wh);
+            psf_sym_synth_half_kernel<5><<<grid, 256, 0, stream>>>(tab_p, tab_lo_p, tw_p, tw_lo_p, flag_p, lam_p, out_p, total_out, hs, wh, kc);
         else
-            psf_sym_synth_half_kernel<7><<<grid, 256, 0, stream>>>(tab_p, tw_p, out_p, total_out, hs, wh);
+            psf_sym_synth_half_kernel<7><<<grid, 256, 0, stream>>>(tab_p, tab_lo_p, tw_p, tw_lo_p, flag_p, lam_p, out_p, total_out, hs, wh, kc);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return {out, lam};
     }
@@ -672,7 +725,8 @@ at::Tensor separable_psf_rfft2_backward(const at::Tensor &grad_k, int64_t kh,
 DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
                                      const at::Tensor &bias,
                                      int64_t H, int64_t W, int64_t C,
-                                     double eps, int64_t nearest_scale) {
+                                     double eps, int64_t nearest_scale,
+                                     const at::Tensor &existing_flag) {
     auto w = weight.resolve_conj().resolve_neg().contiguous();
     auto b = bias.resolve_conj().resolve_neg().contiguous();
     const int dev = w.get_device();
@@ -683,16 +737,36 @@ DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
     const int64_t total_tab = kb * C * wh;
     const int64_t launch_n = std::max(total_tab, C);
     auto geom = get_psf_geometry(dev, H, W, kh, kw, nearest_scale);
+    const bool want_lo = (nearest_scale == 2 || nearest_scale == 3) &&
+                         H % nearest_scale == 0 && W % nearest_scale == 0;
+    auto tab_lo = want_lo ? at::empty({total_tab * kh}, w.options().dtype(at::kComplexFloat))
+                          : at::Tensor();
+    at::Tensor flag_t;
+    if (want_lo) {
+        flag_t = existing_flag.defined() ? existing_flag : at::zeros({1}, w.options().dtype(at::kInt));
+    }
     DxTrainTapPrep prep{
         at::empty({total_tab * kh}, w.options().dtype(at::kComplexFloat)),
         geom.twid,
         at::empty({C}, w.options().dtype(at::kFloat)),
         geom.uz,
+        tab_lo,
+        want_lo ? geom.twid_lo : at::Tensor(),
+        flag_t,
     };
     sym_tap_prep_kernel<<<(launch_n + 255) / 256, 256, 0, stream>>>(
         w.data_ptr<float>(), b.data_ptr<float>(), geom.ew64.data_ptr<cd>(),
         reinterpret_cast<float2 *>(prep.tab.data_ptr()),
+        want_lo ? reinterpret_cast<float2 *>(prep.tab_lo.data_ptr()) : nullptr,
         prep.lam.data_ptr<float>(), total_tab, C, C, kc, kh, kw, wh, eps);
+    if (want_lo && !existing_flag.defined()) {
+        converse2d::taps_detail::launch_check_alias_taps_safe(
+            reinterpret_cast<const float2 *>(prep.tab.const_data_ptr()),
+            reinterpret_cast<const float2 *>(prep.twid.const_data_ptr()),
+            prep.lam.const_data_ptr<float>(), prep.needs_df64.data_ptr<int>(),
+            kb, C, C, H / nearest_scale, W / nearest_scale,
+            nearest_scale, kh, stream.stream());
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return prep;
 }

@@ -109,6 +109,9 @@ struct DxColAliasTrainArgs {
     double *grad_lam_partials;
     int64_t count, first, channels, H, W, scale;
     bool batch_kernels, need_p;
+    const void *tab_lo = nullptr;
+    const void *twid_lo = nullptr;
+    const void *needs_df64 = nullptr;
 };
 
 struct AliasTrainStageAttrs {
