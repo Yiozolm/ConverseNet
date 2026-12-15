@@ -13,6 +13,7 @@
 #include "cufftdx_inference.h"
 #include "../core/compensated_math.cuh"
 #include "../core/fp32_math.cuh"
+#include "../core/otf_df64.h"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>
@@ -34,35 +35,6 @@ __device__ __forceinline__ float4 pack(Complex a) { return converse2d::math::df_
 __device__ __forceinline__ Complex unpack(float4 a) { return converse2d::math::df_unpack(a); }
 __device__ __forceinline__ Complex twiddle(long long m, long long n) {
     return converse2d::math::df_twiddle_neg(m, n);
-}
-
-__global__ void row_twiddles(float4 *__restrict__ r, long long kh, long long H) {
-    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= kh * H)
-        return;
-    const long long a = i / H, u = i - a * H;
-    const long long m = (u * (a - kh / 2)) % H;
-    r[i] = pack(twiddle(m < 0 ? m + H : m, H));
-}
-
-__global__ void column_sums(const float *__restrict__ weight, float4 *__restrict__ s,
-                            long long total, long long channels,
-                            long long kernel_channels, long long kh, long long kw,
-                            long long W, long long half) {
-    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total)
-        return;
-    const long long v = i % half, rest = i / half;
-    const long long a = rest % kh, kbc = rest / kh;
-    const long long c = kbc % channels, kb = kbc / channels;
-    const float *row =
-        weight + ((kb * kernel_channels + (kernel_channels == 1 ? 0 : c)) * kh + a) * kw;
-    Complex sum{{0.f, 0.f}, {0.f, 0.f}};
-    for (long long b = 0; b < kw; ++b) {
-        const long long m = (v * (b - kw / 2)) % W;
-        sum = multiply_add({{row[b], 0.f}, {0.f, 0.f}}, twiddle(m < 0 ? m + W : m, W), sum);
-    }
-    s[i] = pack(sum);
 }
 
 // G^T[kbc, v, u]: u fastest, so stores are coalesced.
@@ -159,24 +131,6 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
     }
 }
 
-// Coalesced half-spectrum OTF[kbc, u, v] = round_f32(sum_a R[a, u] S[kbc, a, v])
-// in pure-FP32 two-component arithmetic (zero FP64 instructions).
-__global__ void otf_from_pair_kernel(const float4 *__restrict__ r,
-                                     const float4 *__restrict__ s,
-                                     float2 *__restrict__ fb_out,
-                                     long long total, long long kh,
-                                     long long H, long long half) {
-    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total)
-        return;
-    const long long v = i % half, rest = i / half;
-    const long long u = rest % H, kbc = rest / H;
-    const float4 *column = s + kbc * kh * half + v;
-    Complex fb{{0.f, 0.f}, {0.f, 0.f}};
-    for (long long a = 0; a < kh; ++a)
-        fb = multiply_add(unpack(r[a * H + u]), unpack(column[a * half]), fb);
-    fb_out[i] = make_float2(rounded(fb.re), rounded(fb.im));
-}
 } // namespace
 
 namespace converse2d::inference {
@@ -220,51 +174,18 @@ void launch_check_alias_taps_safe_cuda(const at::Tensor &tab, const at::Tensor &
 }
 
 at::Tensor launch_fixed_filter_otf_df64(const at::Tensor &weight, int64_t H, int64_t W) {
-    const int64_t kb = weight.size(0), kc = weight.size(1);
-    const int64_t kh = weight.size(2), kw = weight.size(3), half = W / 2 + 1;
-    const int64_t planes = kb * kc;
-    auto source = weight.resolve_conj().resolve_neg().contiguous();
-    auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
-    auto options = source.options();
-    auto r = at::empty({kh, H, 4}, options);
-    auto s = at::empty({planes, kh, half, 4}, options);
-    auto fb = at::empty({kb, kc, H, half}, options.dtype(at::kComplexFloat));
-    auto blocks = [](int64_t n) { return static_cast<unsigned>((n + 255) / 256); };
-    row_twiddles<<<blocks(kh * H), 256, 0, stream>>>(
-        reinterpret_cast<float4 *>(r.data_ptr<float>()), kh, H);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const int64_t sums = planes * kh * half;
-    column_sums<<<blocks(sums), 256, 0, stream>>>(
-        source.const_data_ptr<float>(), reinterpret_cast<float4 *>(s.data_ptr<float>()),
-        sums, kc, kc, kh, kw, W, half);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    otf_from_pair_kernel<<<blocks(fb.numel()), 256, 0, stream>>>(
-        reinterpret_cast<const float4 *>(r.const_data_ptr<float>()),
-        reinterpret_cast<const float4 *>(s.const_data_ptr<float>()),
-        reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return fb;
+    return converse2d::otf::build_otf_and_lam(weight, at::Tensor(), H, W, 0, 0.0, false).first;
 }
 
 void launch_fixed_filter_transfer(const at::Tensor &weight, const at::Tensor &lambda,
                                   at::Tensor &gt, int64_t H, int64_t W) {
     // weight: contiguous (KB, KC, kh, kw); lambda: contiguous (C);
     // gt: (KB, C, W/2+1, H) complex64.
-    const int64_t kh = weight.size(2), kw = weight.size(3), half = W / 2 + 1;
-    const int64_t channels = gt.size(1), planes = gt.size(0) * channels;
+    const int64_t kh = weight.size(2), half = W / 2 + 1;
+    const int64_t channels = gt.size(1);
     auto stream = c10::cuda::getCurrentCUDAStream(weight.get_device());
-    auto options = weight.options(); // two-component complex: 4 floats
-    auto r = at::empty({kh, H, 4}, options);
-    auto s = at::empty({planes, kh, half, 4}, options);
+    auto [r, s] = converse2d::otf::build_pair_tables_df64(weight, H, W, channels);
     auto blocks = [](int64_t n) { return static_cast<unsigned>((n + 255) / 256); };
-    row_twiddles<<<blocks(kh * H), 256, 0, stream>>>(
-        reinterpret_cast<float4 *>(r.data_ptr<float>()), kh, H);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    const int64_t sums = planes * kh * half;
-    column_sums<<<blocks(sums), 256, 0, stream>>>(
-        weight.const_data_ptr<float>(), reinterpret_cast<float4 *>(s.data_ptr<float>()),
-        sums, channels, weight.size(1), kh, kw, W, half);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     // The inverse FFT's 1/N, rounded once from its exact value (exact for a
     // power-of-two plane).
     const float scale = static_cast<float>(1.0 / (static_cast<double>(H) * W));

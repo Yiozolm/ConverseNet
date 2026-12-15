@@ -1356,13 +1356,25 @@ double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRa
     const double kh_d = static_cast<double>(prob.kh);
     const double kw_d = static_cast<double>(prob.kw);
     double psf_f_us = 0.0, psf_b_us = 0.0;
+    {
+        // Unified high-precision OTF forward (core/otf_df64.cu): df64 separable for kh*kw<=64.
+        const bool df64_otf = (prob.kh * prob.kw <= 64);
+        const double v_s_df = static_cast<double>(kbc_i * prob.kh * hr_half * 16);
+        const double v_r_df = static_cast<double>(prob.kh * Hs * 16);
+        const double t_prep = df64_otf
+            ? wave_compute_us(ceil_div_i64(kbc_i * prob.kh * hr_half, 256), 4, 8,
+                              256.0 * kw_d * 72.0, 0.0, 0.0, rates)
+            : wave_compute_us(ceil_div_i64(psf_bins_i, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
+                              256.0 * std::log2(std::max(4.0, static_cast<double>(Hs * Ws))) * 5.0 / kFp64DensePipeMult);
+        const double t_syn = df64_otf
+            ? wave_compute_us(ceil_div_i64(psf_bins_i, 256), 4, 8,
+                              256.0 * kh_d * 72.0, 0.0, 0.0, rates)
+            : 0.0;
+        const double l2_syn = v_k + v_s_df + v_r_df + psf_bins * kh_d * 16.0;
+        const double dr_syn = mk * v_k + (1.0 - l2_hit_fraction(v_s_df + v_r_df, v_k, false, rates)) * (v_s_df + v_r_df);
+        psf_f_us = mem_stage_us(dr_syn, l2_syn, t_prep + t_syn, rates, df64_otf ? 3.0 : 4.0, launch_us);
+    }
     if (odd_psf) {
-        const double t_prep = wave_compute_us(
-            ceil_div_i64(kbc_i * hr_half, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
-            256.0 * kh_d * kw_d * 4.0 / kFp64DensePipeMult);
-        const double t_syn = wave_compute_us(
-            ceil_div_i64(psf_bins_i, 256), 4, 8, 256.0 * 10.0 * kh_d, 0.0, 0.0, rates);
-        psf_f_us = mem_stage_us(mk * v_k, v_k + psf_bins * kh_d * 4.0, t_prep + t_syn, rates, 2.0, launch_us);
         if (prob.need_kb) {
             // psf_sym_adjoint_u: grid(ceil(wh/32), ceil(kbc/4)), block(32, 4); each warp walks
             // Hs rows strided by wh (non-pow2 -> 2 cache lines/load), latency-bound at low CTA counts.
@@ -1380,16 +1392,6 @@ double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRa
         }
     } else {
         const double v_s64 = static_cast<double>(kbc_i * prob.kh * hr_half * 16);
-        const double v_r64 = static_cast<double>(prob.kh * Hs * 16);
-        const double t_prep = wave_compute_us(
-            ceil_div_i64(kbc_i * prob.kh * hr_half, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
-            256.0 * kw_d * 8.0 / kFp64DensePipeMult);
-        const double t_syn = wave_compute_us(
-            ceil_div_i64(psf_bins_i, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
-            256.0 * kh_d * 8.0 / kFp64DensePipeMult);
-        const double l2_syn = v_k + v_s64 + v_r64 + psf_bins * kh_d * 32.0;
-        const double dr_syn = mk * v_k + (1.0 - l2_hit_fraction(v_s64 + v_r64, v_k, false, rates)) * (v_s64 + v_r64);
-        psf_f_us = mem_stage_us(dr_syn, l2_syn, t_prep + t_syn, rates, 2.0, launch_us);
         if (prob.need_kb) {
             const int64_t adj_ctas = ceil_div_i64(kbc_i * prob.kh * hr_half, 256);
             const double t_adj_u = wave_compute_us(

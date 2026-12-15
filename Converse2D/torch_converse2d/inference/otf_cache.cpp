@@ -5,6 +5,7 @@
 #include <ATen/core/grad_mode.h>
 #include <c10/core/InferenceMode.h>
 #ifdef CONVERSE2D_WITH_CUDA
+#include "../core/otf_df64.h"
 #include "cufftdx_inference.h"
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -107,12 +108,10 @@ std::pair<Tensor, Tensor> spectrum(const Tensor &source, const Tensor &weight,
 #ifdef CONVERSE2D_WITH_CUDA
     const bool fused_prepare =
         weight.is_cuda() && !at::GradMode::is_enabled() && real_fft;
-    if (otf_mode == 1 && kh * kw <= 64 && h <= (int64_t{1} << 22) && w <= (int64_t{1} << 22)) {
-        fb = converse2d::inference::launch_fixed_filter_otf_df64(weight, h, w);
-    } else if (otf_mode == 1 || otf_mode == 2) {
-        auto otf64 = at::constant_pad_nd(weight.to(at::kDouble), {0, w - kw, 0, h - kh}, 0);
-        otf64 = at::roll(otf64, {-(kh / 2), -(kw / 2)}, {-2, -1});
-        fb = at::fft_rfft2(otf64).to(at::kComplexFloat);
+    if (otf_mode == 1 || otf_mode == 2) {
+        fb = converse2d::otf::build_otf_and_lam(
+                 weight, Tensor(), h, w, 0, 0.0, /*force_fp64=*/otf_mode == 2)
+                 .first;
     } else {
         Tensor otf;
         if (fused_prepare)
