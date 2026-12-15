@@ -28,7 +28,7 @@ __global__ void check_alias_taps_safe_kernel(
     const int64_t Ws_half = Ws / 2;
     const int64_t hr_w = Ws_half + 1;
     float pw_sum = 0.0f;
-    float m_cancel = 0.0f;
+    float m_max = 0.0f;
 #pragma unroll
     for (int dj = 0; dj < SCALE; ++dj) {
         const int64_t ww = w + dj * W;
@@ -48,18 +48,17 @@ __global__ void check_alias_taps_safe_kernel(
         }
         const float m = taps_l1_bound<KH>(ctab);
         if (!isfinite(m)) bad = true;
+        m_max = fmaxf(m_max, m);
 #pragma unroll
         for (int di = 0; di < SCALE; ++di) {
             const float2 tw = __ldg(&twid[h + di * H]);
             const float2 fb = eval_taps<KH>(ctab, tw);
             pw_sum = fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, pw_sum));
-            if (fmaxf(fabsf(fb.x), fabsf(fb.y)) < 0.25f * m)
-                m_cancel = fmaxf(m_cancel, m);
         }
     }
     const float pw_mean = pw_sum * (1.0f / static_cast<float>(SCALE * SCALE));
     const float den = pw_mean + lam_c;
-    if (bad || !isfinite(den) || (den + sqrtf(pw_mean) < kTapsCheckRatio * m_cancel)) {
+    if (bad || !isfinite(den) || (den + sqrtf(pw_mean) < kTapsCheckRatio * m_max)) {
         *needs_df64 = 1;
     }
 }

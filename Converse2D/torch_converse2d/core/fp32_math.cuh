@@ -197,9 +197,10 @@ __device__ __forceinline__ float2 eval_taps_df64_stream(
 }
 
 // Device-side alias-group condition check (zero CPU-GPU sync, CUDA-Graph safe):
-// sets *needs_df64 = 1 iff any alias group has a cancelled FP32 tap evaluation
-// (max(|Re FB|, |Im FB|) < 0.25 * M) with den + sqrt(pw_mean) < M / 64,
-// guaranteeing actual FP32 eval_taps error stays well below 1e-6 when 0.
+// sets *needs_df64 = 1 iff any alias group has a non-finite tap bound, lam, or
+// denominator, or den + sqrt(pw_mean) < M_max / 64 (the prior M/4 guard is
+// strictly redundant for S <= 16 in exact arithmetic and yields FN = 0 in
+// IEEE-754 binary32 RNE, with conservative-only FP for M_max <= 0x1.bb67aep-73).
 inline constexpr float kTapsCheckRatio = 0.015625f; // 1 / 64
 
 // Defined in core/fp32_math.cu so the 6 kernel specializations are emitted once.
