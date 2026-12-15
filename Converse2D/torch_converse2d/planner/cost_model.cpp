@@ -3,10 +3,7 @@
 
 #ifdef CONVERSE2D_WITH_CUDA
 #include "../core/cufftdx_row_tma.h"
-#include "../training/half/cufftdx_train.h"
-#include "../training/half/polyphase_train.h"
-#include "cufftdx_infer.h"
-#include "polyphase_inference.h"
+#include "../core/kernel_catalog.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +14,7 @@
 #include <vector>
 #endif
 
-namespace converse2d::inference {
+namespace converse2d::planner {
 
 ScaledSpectrumMode scaled_spectrum_mode() {
     return static_cast<ScaledSpectrumMode>(converse2d::config::scaled_spectrum_mode_raw());
@@ -25,6 +22,7 @@ ScaledSpectrumMode scaled_spectrum_mode() {
 
 #ifdef CONVERSE2D_WITH_CUDA
 namespace ff = converse2d::fixed_filter;
+namespace polyphase_detail = converse2d::inference::polyphase_detail;
 
 namespace {
 
@@ -2150,4 +2148,4 @@ void clear_plan_cache() {
 
 #endif // CONVERSE2D_WITH_CUDA
 
-} // namespace converse2d::inference
+} // namespace converse2d::planner

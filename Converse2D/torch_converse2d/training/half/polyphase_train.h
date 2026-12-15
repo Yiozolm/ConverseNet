@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+#include "../../core/kernel_catalog.h"
 #include "../../core/mixed_io.h"
 #include <cuda_runtime.h>
 #endif
@@ -30,18 +31,8 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
 
 namespace poly_train_detail {
 
-struct PolyTrainStageAttrs {
-    KernelStageAttrs row_r2c{};
-    KernelStageAttrs row_c2r{};
-    KernelStageAttrs col_fwd{};
-    KernelStageAttrs col_bwd{};
-    KernelStageAttrs spatial_recon{};
-    KernelStageAttrs spatial_bwd{};
-    KernelStageAttrs build_num_den{};
-};
-
+// PolyTrainStageAttrs and query_stage_attrs are declared in core/kernel_catalog.h.
 bool dx_train_supported(int H, int W);
-PolyTrainStageAttrs query_stage_attrs(int H, int W, int scale);
 
 cudaError_t launch_build_num_den(
     const float *weight, const float *bias, double eps,

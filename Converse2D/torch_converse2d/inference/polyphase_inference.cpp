@@ -1,7 +1,7 @@
 #include "polyphase_inference.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
-#include "cost_model.h"
+#include "../planner/cost_model.h"
 #include "cufftdx_infer.h"
 #include "../core/cache.h"
 #include "../core/config.h"
@@ -28,6 +28,7 @@
 #include <string>
 
 namespace converse2d::inference {
+using namespace converse2d::planner;
 namespace {
 
 using at::Tensor;
@@ -37,7 +38,7 @@ using converse2d::cache::fixed_parameter;
 using converse2d::cache::graph_cache_active;
 using converse2d::cache::retain_graph_resource;
 
-// kForm1MaxErrBound (1e-6) and hr_fallback_numerically_safe live in cost_model.h
+// kForm1MaxErrBound (1e-6) and hr_fallback_numerically_safe live in planner/numerical_policy.h
 // so inference and training share identical condition-aware numerical safety gates.
 constexpr size_t kPolyCacheMaxBytes = 128 * 1024 * 1024;
 constexpr size_t kPolyCacheMaxEntries = 64;

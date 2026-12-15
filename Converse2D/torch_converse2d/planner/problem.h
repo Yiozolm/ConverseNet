@@ -1,18 +1,17 @@
 #pragma once
+// Problem descriptions, path enums, and execution plan descriptors for the
+// unified hardware-aware cost model (shared by inference & training).
 #include "../core/mixed_io.h"
-#include "../core/runtime.h"
 #include <cstddef>
 #include <cstdint>
 
-namespace converse2d::inference {
+namespace converse2d::planner {
 
 enum class ScaledSpectrumMode : int {
     Off = 0,
     Auto = 1,
     Force = 2,
 };
-
-ScaledSpectrumMode scaled_spectrum_mode();
 
 #ifdef CONVERSE2D_WITH_CUDA
 
@@ -24,8 +23,6 @@ enum class S1Path : int {
     ColFloat = 4, // Three-pass FP32 spectrum (unpadded or fused pad)
     ColHalf = 5,  // Three-pass scaled __half2 spectrum (unpadded or fused pad)
 };
-
-const char *s1_path_name(S1Path path);
 
 struct S1Problem {
     int dev = 0;
@@ -61,8 +58,6 @@ enum class AliasPath : int {
     ColHalf = 2,  // Three-pass alias-coupled scaled __half2 spectrum
 };
 
-const char *alias_path_name(AliasPath path);
-
 struct AliasProblem {
     int dev = 0;
     int64_t B = 1;
@@ -93,8 +88,6 @@ enum class NearestFp32Path : int {
     PolyForm2bCold = 2, // Low-res polyphase Form 2b Cold (0-cache, 49-bit df64 refinement)
 };
 
-const char *nearest_fp32_path_name(NearestFp32Path path);
-
 struct NearestFp32Problem {
     int dev = 0;
     int64_t B = 1;
@@ -123,20 +116,6 @@ enum class NearestTrainFallback : int {
     SpatialNearest = 1, // SpatialSelfOrNearestTrain (HR cuFFT + fused spectral kernels)
     AtenHalfSolve = 2,  // upsample_nearest2d + SeparablePSF + own_rfft2 + HalfSolve + irfft2
 };
-
-const char *nearest_train_fallback_name(NearestTrainFallback fb);
-
-// Unified condition-aware FP32 numerical safety gates (shared by inference & training):
-//   - Form 1 is admitted iff its estimated single-tone L2 error stays <= 1e-6 (strictly locked).
-//   - HR Alias/Spatial paths (which use adaptive ~48-bit df64 vertical tap synthesis for odd
-//     kh in {3,5,7} and FP64 synthesis for even kh) are admitted iff their direct analytical
-//     DFT-rounding bound (l1_k * 2^-48) / (gx * (d_hat + lam)) stays <= 1e-5 (rejects NaN/Inf).
-inline constexpr float kForm1MaxErrBound = 1.0e-6f;
-inline constexpr float kHrFallbackMaxErr = 1.0e-5f;
-
-inline bool hr_fallback_numerically_safe(float err_hr) {
-    return (err_hr >= 0.0f) && (err_hr <= kHrFallbackMaxErr);
-}
 
 enum class PolyTrainRecompute : int {
     SaveAll = 0,      // Save {x, w, b, z, Y_spec, num, dhat}
@@ -215,28 +194,6 @@ struct NearestTrainBreakdown {
     int64_t best_fallback = 1;
 };
 
-const char *poly_recompute_name(PolyTrainRecompute rec);
+#endif // CONVERSE2D_WITH_CUDA
 
-// Exact resource-limited CTA residency per SM (no device state mutation, Graph-safe).
-int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
-                                 const KernelStageAttrs &attrs);
-
-// Hardware-aware semi-analytical planners for mixed-precision inference
-// (s=1 unpadded/padded and s in {2, 3} explicit/nearest) and strict-FP32
-// nearest-prior inference (comparing HR fixed_filter_alias_nearest against
-// low-resolution Polyphase Form 1 Hot and Form 2b Cold on identical hardware rates).
-// Select (path, chunk, use_persist) solely from queried CUDA device attributes
-// and compiled kernel resources (zero GPU-name branches, zero shape overrides).
-S1Plan plan_s1_mixed(const S1Problem &prob);
-AliasPlan plan_alias_mixed(const AliasProblem &prob);
-NearestFp32Plan plan_nearest_fp32(const NearestFp32Problem &prob);
-NearestTrainPlan plan_nearest_train(const NearestTrainProblem &prob);
-NearestFp32Breakdown eval_nearest_fp32_breakdown(const NearestFp32Problem &prob);
-NearestTrainBreakdown eval_nearest_train_breakdown(const NearestTrainProblem &prob);
-
-// Clear the host-side O(1) decision caches (s=1, s=2/3 mixed, and strict-FP32 nearest infer/train).
-void clear_plan_cache();
-
-#endif
-
-} // namespace converse2d::inference
+} // namespace converse2d::planner

@@ -5,7 +5,7 @@
 #include "../../core/common.h"
 #include "../../core/config.h"
 #include "../../core/runtime.h"
-#include "../../inference/cost_model.h"
+#include "../../planner/cost_model.h"
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
@@ -25,15 +25,15 @@ namespace converse2d::half_training {
 namespace {
 
 using at::Tensor;
-using converse2d::inference::NearestTrainFallback;
-using converse2d::inference::NearestTrainPlan;
-using converse2d::inference::NearestTrainProblem;
-using converse2d::inference::PolyTrainRecompute;
+using converse2d::planner::NearestTrainFallback;
+using converse2d::planner::NearestTrainPlan;
+using converse2d::planner::NearestTrainProblem;
+using converse2d::planner::PolyTrainRecompute;
 
 // Unified condition-aware FP32 error gates (kForm1MaxErrBound = 1e-6,
-// hr_fallback_numerically_safe) are shared with inference in cost_model.h.
-using converse2d::inference::hr_fallback_numerically_safe;
-using converse2d::inference::kForm1MaxErrBound;
+// hr_fallback_numerically_safe) are shared with inference in planner/numerical_policy.h.
+using converse2d::planner::hr_fallback_numerically_safe;
+using converse2d::planner::kForm1MaxErrBound;
 constexpr size_t kNumFwdInputs = 14;
 
 using PolyTrainMode = converse2d::config::PolyphaseTrainMode;
@@ -684,7 +684,7 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     const bool need_kb = weight.requires_grad() || bias.requires_grad();
-    const NearestTrainPlan plan = converse2d::inference::plan_nearest_train(NearestTrainProblem{
+    const NearestTrainPlan plan = converse2d::planner::plan_nearest_train(NearestTrainProblem{
         dev, B, C, H, W, scale, kb, kc, static_cast<int>(kh), static_cast<int>(kw),
         use_dx, capturing, need_kb,
         alias_eligible, safe_spatial, alias_env_ov == 1, alias_env_ov == 0, alias_groups});

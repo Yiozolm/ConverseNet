@@ -4,8 +4,8 @@
 #include "../core/cufftdx_row_tma.h"
 #include "../core/mixed_io.h"
 #include "../core/runtime.h"
+#include "../planner/cost_model.h"
 #include "cufftdx_infer.h"
-#include "cost_model.h"
 #include "spectral_inference.h"
 
 #include <ATen/autocast_mode.h>
@@ -25,6 +25,7 @@
 
 using at::Tensor;
 using namespace converse2d::cache;
+using namespace converse2d::planner;
 using namespace converse2d::runtime;
 namespace ff = converse2d::fixed_filter;
 
@@ -370,7 +371,7 @@ Tensor fixed_filter_alias_impl(const Tensor &x, const Tensor &x0,
     const auto scaled_mode = (has_scaled_shape && fixed_parameter(bias))
         ? scaled_spectrum_mode() : ScaledSpectrumMode::Off;
     const bool safe_lambda = scaled_mode != ScaledSpectrumMode::Off &&
-                             cached_min_lambda(bias, eps) >= 1e-5f;
+                             cached_min_lambda(bias, eps) >= kScaledSpectrumMinLambda;
 
     AliasProblem prob{};
     prob.dev = dev;
@@ -471,7 +472,7 @@ Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
     const auto scaled_mode = (has_scaled_shape && fixed_parameter(bias))
         ? scaled_spectrum_mode() : ScaledSpectrumMode::Off;
     const bool safe_lambda = scaled_mode != ScaledSpectrumMode::Off &&
-                             cached_min_lambda(bias, eps) >= 1e-5f;
+                             cached_min_lambda(bias, eps) >= kScaledSpectrumMinLambda;
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     S1Problem prob{};
@@ -646,7 +647,7 @@ Tensor fixed_filter(const Tensor &x, const Tensor &weight, const Tensor &bias,
     const auto scaled_mode = (has_scaled_shape && fixed_parameter(bias))
         ? scaled_spectrum_mode() : ScaledSpectrumMode::Off;
     const bool safe_lambda = scaled_mode != ScaledSpectrumMode::Off &&
-                             cached_min_lambda(bias, eps) >= 1e-5f;
+                             cached_min_lambda(bias, eps) >= kScaledSpectrumMinLambda;
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     const bool x_aligned8 = (reinterpret_cast<uintptr_t>(x.const_data_ptr()) & 7u) == 0u;

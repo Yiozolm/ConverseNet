@@ -18,7 +18,7 @@ HOST_SOURCES = (
     'core/config.cpp',
     'reference/cpu_reference.cpp',
     'inference/otf_cache.cpp',
-    'inference/cost_model.cpp',
+    'planner/cost_model.cpp',
     'inference/cufftdx_inference.cpp',
     'inference/polyphase_inference.cpp',
     'training/half/half_training.cpp',

@@ -1,4 +1,5 @@
 #pragma once
+#include "../../core/kernel_catalog.h"
 #include "../../core/mixed_io.h"
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -114,16 +115,10 @@ struct DxColAliasTrainArgs {
     const void *needs_df64 = nullptr;
 };
 
-struct AliasTrainStageAttrs {
-    KernelStageAttrs col_fwd{};
-    KernelStageAttrs col_bwd{};
-};
-
+// AliasTrainStageAttrs and dx_col_alias_train_stage_attrs live in core/kernel_catalog.h.
 bool dx_col_alias_train_supported(int64_t Hs, int64_t Ws, int64_t scale,
                                   int64_t kh, bool nearest, int dev);
 int64_t dx_col_alias_train_groups(int64_t Hs, int64_t W, int64_t scale);
-AliasTrainStageAttrs dx_col_alias_train_stage_attrs(int64_t Hs, int64_t scale,
-                                                    int kh, bool nearest);
 cudaError_t configure_dx_col_alias_train(int64_t Hs, int64_t scale, int kh,
                                        bool nearest, bool backward,
                                        cudaStream_t stream, int dev);

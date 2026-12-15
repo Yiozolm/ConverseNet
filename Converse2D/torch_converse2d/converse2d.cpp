@@ -3,8 +3,8 @@
 #include "core/runtime.h"
 #include "dispatch.h"
 #include "inference/cufftdx_inference.h"
-#include "inference/cost_model.h"
 #include "inference/polyphase_inference.h"
+#include "planner/cost_model.h"
 #ifdef CONVERSE2D_WITH_CUDA
 #include "core/cufftdx_row_tma.h"
 #include "inference/cufftdx_infer.h"
@@ -29,7 +29,7 @@ static void clear_all_caches() {
 #ifdef CONVERSE2D_WITH_CUDA
     converse2d::runtime::reset_l2_persistence();
     converse2d::runtime::clear_plan_cache();
-    converse2d::inference::clear_plan_cache();
+    converse2d::planner::clear_plan_cache();
     converse2d::inference::clear_polyphase_cache();
     converse2d::half_training::clear_half_training_cache();
     converse2d::full_training::fft_callbacks::clear_plan_cache();
@@ -97,7 +97,7 @@ static std::tuple<std::string, int64_t, bool, double> plan_s1_mixed_op(
     const auto mdt = dtype == at::kBFloat16 ? converse2d::MixedDtype::BFloat16
                                             : converse2d::MixedDtype::Float16;
     const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
-    converse2d::inference::S1Problem prob{};
+    converse2d::planner::S1Problem prob{};
     prob.dev = dev;
     prob.B = B;
     prob.C = C;
@@ -112,11 +112,11 @@ static std::tuple<std::string, int64_t, bool, double> plan_s1_mixed_op(
     prob.aligned_out8 = true;
     prob.row_dx_ready = pad > 0 ? true : converse2d::row_tma::supported(dev, H, W, mdt, nullptr);
     prob.capturing = capturing;
-    prob.scaled_mode = converse2d::inference::scaled_spectrum_mode();
+    prob.scaled_mode = converse2d::planner::scaled_spectrum_mode();
     prob.safe_lambda = safe_lambda;
     prob.allow_fallback = true;
-    const auto plan = converse2d::inference::plan_s1_mixed(prob);
-    return {converse2d::inference::s1_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
+    const auto plan = converse2d::planner::plan_s1_mixed(prob);
+    return {converse2d::planner::s1_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
 }
 
 static std::tuple<std::string, int64_t, bool, double> plan_alias_mixed_op(
@@ -127,7 +127,7 @@ static std::tuple<std::string, int64_t, bool, double> plan_alias_mixed_op(
     const auto mdt = dtype == at::kBFloat16 ? converse2d::MixedDtype::BFloat16
                                             : converse2d::MixedDtype::Float16;
     const int64_t Hs = H * scale, Ws = W * scale;
-    converse2d::inference::AliasProblem prob{};
+    converse2d::planner::AliasProblem prob{};
     prob.dev = dev;
     prob.B = B;
     prob.C = C;
@@ -139,10 +139,10 @@ static std::tuple<std::string, int64_t, bool, double> plan_alias_mixed_op(
     prob.nearest = nearest;
     prob.hr_row_dx = converse2d::row_tma::supported(dev, Hs, Ws, mdt);
     prob.capturing = capturing;
-    prob.scaled_mode = converse2d::inference::scaled_spectrum_mode();
+    prob.scaled_mode = converse2d::planner::scaled_spectrum_mode();
     prob.safe_lambda = safe_lambda;
-    const auto plan = converse2d::inference::plan_alias_mixed(prob);
-    return {converse2d::inference::alias_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
+    const auto plan = converse2d::planner::plan_alias_mixed(prob);
+    return {converse2d::planner::alias_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
 }
 
 static std::vector<int64_t> hardware_profile_op(int64_t device_index) {
@@ -166,11 +166,11 @@ static std::tuple<std::string, int64_t, bool, double> plan_nearest_fp32_op(
         converse2d::fixed_filter::alias_groups(Hs, Ws, scale, true) > 0;
     const bool hr_row_dx = alias_eligible &&
         converse2d::row_tma::supported(dev, Hs, Ws, converse2d::MixedDtype::Float32);
-    const auto plan = converse2d::inference::plan_nearest_fp32(
-        converse2d::inference::NearestFp32Problem{
+    const auto plan = converse2d::planner::plan_nearest_fp32(
+        converse2d::planner::NearestFp32Problem{
             dev, B, C, H, W, scale, static_cast<int>(kh), static_cast<int>(kw),
             alias_eligible, form1_eligible, hr_row_dx, capturing});
-    return {converse2d::inference::nearest_fp32_path_name(plan.path),
+    return {converse2d::planner::nearest_fp32_path_name(plan.path),
             plan.chunk, plan.use_persist, plan.pred_us};
 }
 
@@ -186,8 +186,8 @@ static std::tuple<std::vector<double>, std::vector<int64_t>, bool> nearest_fp32_
         converse2d::fixed_filter::alias_groups(Hs, Ws, scale, true) > 0;
     const bool hr_row_dx = alias_eligible &&
         converse2d::row_tma::supported(dev, Hs, Ws, converse2d::MixedDtype::Float32);
-    const auto bd = converse2d::inference::eval_nearest_fp32_breakdown(
-        converse2d::inference::NearestFp32Problem{
+    const auto bd = converse2d::planner::eval_nearest_fp32_breakdown(
+        converse2d::planner::NearestFp32Problem{
             dev, B, C, H, W, scale, static_cast<int>(kh), static_cast<int>(kw),
             alias_eligible, form1_eligible, hr_row_dx, capturing});
     return {{bd.alias_us, bd.form1_hot_us, bd.form2b_cold_us},
@@ -196,7 +196,7 @@ static std::tuple<std::vector<double>, std::vector<int64_t>, bool> nearest_fp32_
             bd.alias_persist};
 }
 
-static converse2d::inference::NearestTrainProblem build_train_prob(
+static converse2d::planner::NearestTrainProblem build_train_prob(
     int dev, int64_t B, int64_t C, int64_t H, int64_t W,
     int64_t scale, int64_t kb, int64_t kc, int64_t kh, int64_t kw,
     bool dx_train, bool capturing, bool need_kb) {
@@ -210,7 +210,7 @@ static converse2d::inference::NearestTrainProblem build_train_prob(
     const bool use_dx = dx_train &&
         converse2d::half_training::poly_train_detail::dx_train_supported(
             static_cast<int>(H), static_cast<int>(W));
-    return converse2d::inference::NearestTrainProblem{
+    return converse2d::planner::NearestTrainProblem{
         dev, B, C, H, W, scale, kb, kc, static_cast<int>(kh), static_cast<int>(kw),
         use_dx, capturing, need_kb, alias_eligible, safe_spatial, false, false, alias_groups};
 }
@@ -222,8 +222,8 @@ static std::tuple<bool, std::string, int64_t, int64_t, double, double, double> p
     const auto prob = build_train_prob(
         static_cast<int>(device_index), B, C, H, W, scale, kb, kc, kh, kw,
         dx_train, capturing, need_kb);
-    const auto plan = converse2d::inference::plan_nearest_train(prob);
-    return {plan.use_polyphase, converse2d::inference::poly_recompute_name(plan.recompute),
+    const auto plan = converse2d::planner::plan_nearest_train(prob);
+    return {plan.use_polyphase, converse2d::planner::poly_recompute_name(plan.recompute),
             plan.chunk_fwd, plan.chunk_bwd, plan.poly_us, plan.fallback_us, plan.pred_us};
 }
 
@@ -234,7 +234,7 @@ static std::tuple<std::vector<double>, std::vector<int64_t>> nearest_train_break
     const auto prob = build_train_prob(
         static_cast<int>(device_index), B, C, H, W, scale, kb, kc, kh, kw,
         dx_train, capturing, need_kb);
-    const auto bd = converse2d::inference::eval_nearest_train_breakdown(prob);
+    const auto bd = converse2d::planner::eval_nearest_train_breakdown(prob);
     return {{bd.alias_us, bd.spatial_us, bd.aten_us,
              bd.f1_s0_us, bd.f1_s1_us, bd.f1_sall_us, bd.f2b_us},
             {bd.f1_s0_cf, bd.f1_s0_cb, bd.f1_s1_cf, bd.f1_s1_cb,
@@ -248,7 +248,7 @@ static std::vector<int64_t> nearest_stage_occ_op(
     const auto hw = converse2d::runtime::query_hardware(dev);
     const int64_t Hs = H * scale, Ws = W * scale;
     auto push = [&](std::vector<int64_t> &v, const converse2d::KernelStageAttrs &a) {
-        const int r = a.threads > 0 ? converse2d::inference::compute_active_blocks_per_sm(hw, a) : 0;
+        const int r = a.threads > 0 ? converse2d::planner::compute_active_blocks_per_sm(hw, a) : 0;
         const int ws = hw.warp_size > 0 ? hw.warp_size : 32;
         const int warps = a.threads > 0 ? (a.threads + ws - 1) / ws : 0;
         v.push_back(r); v.push_back(warps); v.push_back(a.rows_or_cols);

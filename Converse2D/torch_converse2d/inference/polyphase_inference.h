@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+#include "../core/kernel_catalog.h"
 #include "../core/mixed_io.h"
 #include <cuda_runtime.h>
 #endif
@@ -53,16 +54,7 @@ cudaError_t launch_local(
 // True if cuFFTDx is enabled and (H, W) are compiled LR cuFFTDx dimensions.
 bool dx_supported(int H, int W);
 
-// Read-only compiled kernel resource metadata for unified cost_model.cpp (Graph-safe).
-struct PolyStageAttrs {
-    KernelStageAttrs row_r2c{};
-    KernelStageAttrs col_f1{};
-    KernelStageAttrs row_c2r{};
-    KernelStageAttrs spatial_recon{};
-    KernelStageAttrs col_f2b{};
-    KernelStageAttrs row_c2r_f2b{};
-};
-PolyStageAttrs query_stage_attrs(int H, int W, int scale);
+// PolyStageAttrs and query_stage_attrs are declared in core/kernel_catalog.h.
 
 // Form 1 cached LR transfer builder: optional G[kb, C, H, W/2+1] + unified scalar
 // Form 1 and df64-HR analytical error bounds (any output pointer may be null).
