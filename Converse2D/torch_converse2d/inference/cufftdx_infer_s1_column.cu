@@ -16,15 +16,15 @@
 #include "../core/cufftdx_tma.cuh"
 #include "../core/spectrum_storage.cuh"
 
-#ifndef CONVERSE2D_FIXED_FILTER_SM
-#define CONVERSE2D_FIXED_FILTER_SM 800
+#ifndef CONVERSE2D_DX_ARCH
+#define CONVERSE2D_DX_ARCH 800
 #endif
 
 namespace converse2d::fixed_filter {
 namespace {
 namespace dx = converse2d::dx;
 namespace tma = converse2d::tma;
-constexpr unsigned ARCH = CONVERSE2D_FIXED_FILTER_SM;
+constexpr unsigned ARCH = CONVERSE2D_DX_ARCH;
 
 template <class P, int KH, bool USE_PDL>
 #ifdef __CUDA_ARCH__

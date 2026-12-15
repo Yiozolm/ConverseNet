@@ -141,9 +141,7 @@ def compile_flags():
         sm = fixed_filter_sm()
         nvcc += ['-DCONVERSE2D_WITH_CUFFTDX=1', '-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY',
                  '-DCONVERSE2D_CUFFTDX_VERSION=' + (version.group(1) if version else '0'),
-                 f'-DCONVERSE2D_FIXED_FILTER_SM={sm}',
                  f'-DCONVERSE2D_DX_ARCH={sm}',
-                 f'-DCONVERSE2D_SM_CC={sm}',
                  '-I' + str(include)]
     return cxx, nvcc
 

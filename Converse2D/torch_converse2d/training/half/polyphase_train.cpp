@@ -1,6 +1,7 @@
 #include "polyphase_train.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
+#include "half_training.h"
 #include "../../core/common.h"
 #include "../../core/runtime.h"
 #include "../../inference/cost_model.h"
@@ -104,29 +105,6 @@ int choose_form2b_chunk(int planes, int64_t bytes_per_plane, int s2, int dev,
 }
 
 int64_t align_even(int64_t n) { return (n + 1) & ~int64_t{1}; }
-
-// Differentiable reference for higher-order autograd (create_graph=True).
-Tensor nearest_half_reference(const Tensor &x, const Tensor &weight,
-                              const Tensor &bias, int64_t scale, double eps) {
-    const int64_t H = x.size(2), W = x.size(3);
-    const int64_t Hs = H * scale, Ws = W * scale;
-    const int64_t kh = weight.size(2), kw = weight.size(3);
-    auto w64 = weight.to(at::kDouble);
-    auto padded = at::constant_pad_nd(w64, {0, Ws - kw, 0, Hs - kh}, 0.0);
-    auto rolled = at::roll(padded, {-(kh / 2), -(kw / 2)}, {-2, -1});
-    auto k = at::fft_rfft2(rolled).to(at::kComplexFloat);
-    auto y = at::fft_rfft2(x);
-    auto p = at::fft_rfft2(at::upsample_nearest2d(x, {Hs, Ws}));
-    auto lam = (at::sigmoid(bias.to(at::kDouble) - 9.0) + eps).to(x.scalar_type());
-    auto fy = converse2d::detail::full_spectrum(y, W);
-    auto fp = converse2d::detail::full_spectrum(p, Ws);
-    auto fk = converse2d::detail::full_spectrum(k, Ws);
-    auto power = at::real(fk).square() + at::imag(fk).square();
-    auto q = (fy - converse2d::detail::alias_mean(fk * fp, scale)) /
-             (converse2d::detail::alias_mean(power, scale) + lam);
-    auto fz = (fp + fk.conj() * q.repeat({1, 1, scale, scale})).slice(-1, 0, Ws / 2 + 1);
-    return at::fft_irfft2(fz, at::IntArrayRef({Hs, Ws}));
-}
 
 class PolyphaseNearestTrain
     : public torch::autograd::Function<PolyphaseNearestTrain> {
@@ -376,7 +354,8 @@ class PolyphaseNearestTrain
                 if (ctx->needs_input_grad(i))
                     req.push_back(proxy[i]);
             if (!req.empty()) {
-                auto ref = nearest_half_reference(proxy[0], proxy[1], proxy[2], scale, eps);
+                auto ref = spatial_half_reference(proxy[0], proxy[0], proxy[1], proxy[2],
+                                                  scale, eps, /*same_prior=*/false, /*nearest=*/true);
                 auto grads = torch::autograd::grad({ref}, req, {incoming[0]}, true, true, true);
                 int j = 0;
                 for (int i = 0; i < 3; ++i)

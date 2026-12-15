@@ -24,11 +24,7 @@
 #include "../core/mixed_io.cuh"
 
 #ifndef CONVERSE2D_DX_ARCH
-#ifdef CONVERSE2D_FIXED_FILTER_SM
-#define CONVERSE2D_DX_ARCH CONVERSE2D_FIXED_FILTER_SM
-#else
 #define CONVERSE2D_DX_ARCH 800
-#endif
 #endif
 
 namespace converse2d::fixed_filter {

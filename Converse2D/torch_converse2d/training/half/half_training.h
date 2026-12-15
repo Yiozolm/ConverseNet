@@ -11,6 +11,22 @@
 namespace converse2d::half_training {
 
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
+// Shared eligibility predicate for Tier H1 SpatialSelfOrNearestTrain (s in {2, 3}).
+inline bool safe_nearest_spatial_shape(int64_t B, int64_t C, int64_t H, int64_t W,
+                                       int64_t scale, int64_t kb) {
+    const int64_t lr_plane = H * (W / 2 + 1);
+    return (scale == 2 || scale == 3) &&
+           lr_plane <= INT32_MAX - 256 &&
+           H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
+           kb * C <= 65535 && B <= INT32_MAX;
+}
+
+// Differentiable half-spectrum reference for higher-order autograd (create_graph=True).
+at::Tensor spatial_half_reference(const at::Tensor &x, const at::Tensor &prior,
+                                  const at::Tensor &weight, const at::Tensor &bias,
+                                  int64_t scale, double eps, bool same_prior,
+                                  bool nearest);
+
 // Public spatial entry points routed when half-spectrum training is active.
 at::Tensor spatial(at::Tensor x, at::Tensor prior, at::Tensor weight,
                    at::Tensor bias, int64_t scale, double eps,

@@ -78,21 +78,15 @@ static bool sm_supports_dtype(int64_t cc, at::ScalarType st) {
 #ifdef CONVERSE2D_WITH_CUDA
 #include <cuda_runtime.h>
 static double device_fp32_ridge_point(int64_t device_index) {
-    const int dev = static_cast<int>(device_index);
-    int sm = 0, major = 0, minor = 0, core_khz = 0, mem_khz = 0, bus_bits = 0;
-    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&core_khz, cudaDevAttrClockRate, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev) != cudaSuccess ||
-        sm <= 0 || core_khz <= 0 || mem_khz <= 0 || bus_bits <= 0) {
+    const auto hw = converse2d::runtime::query_hardware(static_cast<int>(device_index));
+    if (hw.sm_count <= 0 || hw.core_clock_khz <= 0 || hw.mem_clock_khz <= 0 ||
+        hw.mem_bus_width <= 0) {
         return 0.0;
     }
-    // Official FP32 CUDA cores/SM by SM generation (Volta/Turing/GA100=64; GA10x/Ada/Hopper/Blackwell=128).
-    const int cores_per_sm = (major == 7 || (major == 8 && minor == 0)) ? 64 : 128;
-    const double fp32_gflops = double(sm) * double(cores_per_sm) * 2.0 * (double(core_khz) * 1e-6);
-    const double bw_gbps = 2.0 * (double(mem_khz) * 1e-6) * (double(bus_bits) / 8.0);
+    const double fp32_gflops = double(hw.sm_count) * double(hw.cores_per_sm) * 2.0 *
+                               (double(hw.core_clock_khz) * 1e-6);
+    const double bw_gbps = 2.0 * (double(hw.mem_clock_khz) * 1e-6) *
+                           (double(hw.mem_bus_width) / 8.0);
     return fp32_gflops / bw_gbps;
 }
 
@@ -207,10 +201,8 @@ static converse2d::inference::NearestTrainProblem build_train_prob(
     int64_t scale, int64_t kb, int64_t kc, int64_t kh, int64_t kw,
     bool dx_train, bool capturing, bool need_kb) {
     const int64_t Hs = H * scale, Ws = W * scale;
-    const int64_t lr_plane = H * (W / 2 + 1);
-    const bool safe_spatial = (scale == 2 || scale == 3) &&
-        lr_plane <= INT32_MAX - 256 && H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
-        kb * C <= 65535 && B <= INT32_MAX;
+    const bool safe_spatial = converse2d::half_training::safe_nearest_spatial_shape(
+        B, C, H, W, scale, kb);
     const bool alias_eligible = safe_spatial && dx_train &&
         converse2d::half_training::dx_col_alias_train_supported(Hs, Ws, scale, kh, true, dev);
     const int64_t alias_groups = alias_eligible

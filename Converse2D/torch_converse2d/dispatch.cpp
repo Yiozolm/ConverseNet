@@ -156,13 +156,13 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
     const bool fold = pipeline && (plane & (plane - 1)) == 0;
 #else
     const bool pipeline_s1 = false, pipeline_sx = false, pipeline = false, fold = false;
-#endif
     if (x.scalar_type() != at::kFloat) {
         auto x32 = x.to(at::kFloat);
         auto x032 = same_prior ? x32 : x0.to(at::kFloat);
         return converse2d_forward_impl(x32, x032, weight, bias, scale, eps, variant, precise_otf)
             .to(x.scalar_type());
     }
+#endif
     auto lambda = at::sigmoid(bias - 9.0) + eps;
     auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1, precise_otf);
     auto fb = spectra.first, invw = spectra.second;

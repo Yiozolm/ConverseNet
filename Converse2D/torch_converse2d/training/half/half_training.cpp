@@ -73,10 +73,12 @@ Tensor half_solve_reference(const Tensor &y, const Tensor &p, const Tensor &k,
     return (s == 1) ? fz : fz.slice(-1, 0, Ws / 2 + 1);
 }
 
-Tensor spatial_half_reference(const Tensor &x, const Tensor &prior,
-                              const Tensor &weight, const Tensor &bias,
-                              int64_t scale, double eps, bool same_prior,
-                              bool nearest) {
+} // namespace
+
+at::Tensor spatial_half_reference(const at::Tensor &x, const at::Tensor &prior,
+                                  const at::Tensor &weight, const at::Tensor &bias,
+                                  int64_t scale, double eps, bool same_prior,
+                                  bool nearest) {
     const int64_t H = x.size(2), W = x.size(3);
     const int64_t Hs = H * scale, Ws = W * scale;
     auto k = psf_reference(weight, Hs, Ws);
@@ -88,6 +90,8 @@ Tensor spatial_half_reference(const Tensor &x, const Tensor &prior,
     auto z = half_solve_reference(y, p, k, lam, H, W, scale);
     return at::fft_irfft2(z, at::IntArrayRef({Hs, Ws}));
 }
+
+namespace {
 
 Tensor padded_s1_reference(const Tensor &x, const Tensor &weight,
                            const Tensor &bias, int64_t pad, int64_t pad_mode,
@@ -1174,13 +1178,10 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
             int64_t{0}, eps, dx_train, int64_t{2});
     }
     const int64_t B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
-    const int64_t KB = weight.size(0), lr_plane = H * (W / 2 + 1);
+    const int64_t KB = weight.size(0);
     const int dev = x.get_device();
     c10::cuda::CUDAGuard guard(x.device());
-    const bool safe_spatial = (scale == 2 || scale == 3) &&
-                              lr_plane <= INT32_MAX - 256 &&
-                              H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
-                              KB * C <= 65535 && B <= INT32_MAX;
+    const bool safe_spatial = safe_nearest_spatial_shape(B, C, H, W, scale, KB);
     const int64_t Hs = H * scale, Ws = W * scale;
     const bool alias_supported = safe_spatial && dx_train &&
                                  dx_col_alias_train_supported(Hs, Ws, scale, weight.size(2),

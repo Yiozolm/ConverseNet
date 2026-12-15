@@ -13,14 +13,7 @@
 #include <type_traits>
 
 #ifndef CONVERSE2D_DX_ARCH
-#ifdef CONVERSE2D_FIXED_FILTER_SM
-#define CONVERSE2D_DX_ARCH CONVERSE2D_FIXED_FILTER_SM
-#else
 #define CONVERSE2D_DX_ARCH 800
-#endif
-#endif
-#ifndef CONVERSE2D_SM_CC
-#define CONVERSE2D_SM_CC CONVERSE2D_DX_ARCH
 #endif
 
 namespace converse2d::half_training::mixed_detail {
@@ -237,7 +230,7 @@ template <class P, typename IoT, bool BATCH_KERNELS, int KH>
 #ifdef __CUDA_ARCH__
 __global__ void __launch_bounds__(P::threads, P::fwd_min_blocks(__CUDA_ARCH__))
 #else
-__global__ void __launch_bounds__(P::threads, P::fwd_min_blocks(CONVERSE2D_SM_CC))
+__global__ void __launch_bounds__(P::threads, P::fwd_min_blocks(CONVERSE2D_DX_ARCH))
 #endif
     zsplit_s1_train_fwd_mixed_kernel(const IoT *__restrict__ x,
                                      const float2 *__restrict__ tab,
@@ -592,7 +585,7 @@ template <class P, typename IoT, bool BATCH_KERNELS, bool DUAL_SMEM, int KH>
 #ifdef __CUDA_ARCH__
 __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(__CUDA_ARCH__, DUAL_SMEM))
 #else
-__global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_SM_CC, DUAL_SMEM))
+__global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_DX_ARCH, DUAL_SMEM))
 #endif
     zsplit_s1_train_bwd_mixed_kernel(const IoT *__restrict__ x,
                                      const IoT *__restrict__ grad_out,

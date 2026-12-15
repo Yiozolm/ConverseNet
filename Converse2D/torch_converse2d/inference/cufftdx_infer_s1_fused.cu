@@ -13,14 +13,14 @@
 #ifdef CONVERSE2D_WITH_CUFFTDX
 #include "../core/cufftdx_s1.cuh"
 
-#ifndef CONVERSE2D_FIXED_FILTER_SM
-#define CONVERSE2D_FIXED_FILTER_SM 800
+#ifndef CONVERSE2D_DX_ARCH
+#define CONVERSE2D_DX_ARCH 800
 #endif
 
 namespace converse2d::fixed_filter {
 namespace {
 namespace dx = converse2d::dx;
-constexpr unsigned ARCH = CONVERSE2D_FIXED_FILTER_SM;
+constexpr unsigned ARCH = CONVERSE2D_DX_ARCH;
 
 dx::FusedTaps make_taps(const TapTables *taps, int64_t h, int64_t w) {
     dx::FusedTaps tp;

@@ -17,14 +17,7 @@
 #include "../core/mixed_io.cuh"
 
 #ifndef CONVERSE2D_DX_ARCH
-#ifdef CONVERSE2D_FIXED_FILTER_SM
-#define CONVERSE2D_DX_ARCH CONVERSE2D_FIXED_FILTER_SM
-#else
 #define CONVERSE2D_DX_ARCH 800
-#endif
-#endif
-#ifndef CONVERSE2D_SM_CC
-#define CONVERSE2D_SM_CC CONVERSE2D_DX_ARCH
 #endif
 
 namespace converse2d::fixed_filter {
@@ -32,7 +25,7 @@ namespace {
 namespace dx = converse2d::dx;
 constexpr unsigned ARCH = CONVERSE2D_DX_ARCH;
 
-template <class FusedBase, unsigned PS, unsigned SM_CC = CONVERSE2D_SM_CC>
+template <class FusedBase, unsigned PS, unsigned SM_CC = CONVERSE2D_DX_ARCH>
 struct FusedZSplitMixed : FusedBase {
     static constexpr unsigned PS_ = PS;
     static constexpr unsigned HH = cufftdx::size_of<typename FusedBase::ColF>::value;
