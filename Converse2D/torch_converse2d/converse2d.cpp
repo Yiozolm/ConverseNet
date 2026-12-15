@@ -8,6 +8,8 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "core/cufftdx_row_tma.h"
 #include "inference/cufftdx_infer.h"
+#include "training/half/cufftdx_train.h"
+#include "training/half/polyphase_train.h"
 #endif
 #include "peripheral/alpha_residual.h"
 #include "peripheral/fused_block_tc.h"
@@ -148,6 +150,142 @@ static std::tuple<std::string, int64_t, bool, double> plan_alias_mixed_op(
     const auto plan = converse2d::inference::plan_alias_mixed(prob);
     return {converse2d::inference::alias_path_name(plan.path), plan.chunk, plan.use_persist, plan.pred_us};
 }
+
+static std::vector<int64_t> hardware_profile_op(int64_t device_index) {
+    const auto hw = converse2d::runtime::query_hardware(static_cast<int>(device_index));
+    return {hw.cc, hw.sm_count, hw.core_clock_khz, hw.mem_clock_khz, hw.mem_bus_width,
+            hw.l2_bytes, hw.max_threads_per_sm, hw.max_blocks_per_sm, hw.max_threads_per_block,
+            hw.regs_per_sm, hw.regs_per_block, hw.warp_size, hw.cores_per_sm,
+            hw.fp64_perf_ratio, hw.persist_max, hw.win_max, hw.max_smem, hw.max_smem_per_sm,
+            hw.reserved_smem_per_block, hw.l2_per_sm};
+}
+
+static std::tuple<std::string, int64_t, bool, double> plan_nearest_fp32_op(
+    int64_t device_index, int64_t B, int64_t C, int64_t H, int64_t W,
+    int64_t scale, int64_t kh, int64_t kw,
+    bool is_fixed, bool form1_eligible, bool capturing) {
+    const int dev = static_cast<int>(device_index);
+    const int64_t Hs = H * scale, Ws = W * scale;
+    const bool alias_eligible =
+        is_fixed && (scale == 2 || scale == 3) &&
+        (kh == 3 || kh == 5 || kh == 7) && (kh == kw) &&
+        converse2d::fixed_filter::alias_groups(Hs, Ws, scale, true) > 0;
+    const bool hr_row_dx = alias_eligible &&
+        converse2d::row_tma::supported(dev, Hs, Ws, converse2d::MixedDtype::Float32);
+    const auto plan = converse2d::inference::plan_nearest_fp32(
+        converse2d::inference::NearestFp32Problem{
+            dev, B, C, H, W, scale, static_cast<int>(kh), static_cast<int>(kw),
+            alias_eligible, form1_eligible, hr_row_dx, capturing});
+    return {converse2d::inference::nearest_fp32_path_name(plan.path),
+            plan.chunk, plan.use_persist, plan.pred_us};
+}
+
+static std::tuple<std::vector<double>, std::vector<int64_t>, bool> nearest_fp32_breakdown_op(
+    int64_t device_index, int64_t B, int64_t C, int64_t H, int64_t W,
+    int64_t scale, int64_t kh, int64_t kw,
+    bool is_fixed, bool form1_eligible, bool capturing) {
+    const int dev = static_cast<int>(device_index);
+    const int64_t Hs = H * scale, Ws = W * scale;
+    const bool alias_eligible =
+        is_fixed && (scale == 2 || scale == 3) &&
+        (kh == 3 || kh == 5 || kh == 7) && (kh == kw) &&
+        converse2d::fixed_filter::alias_groups(Hs, Ws, scale, true) > 0;
+    const bool hr_row_dx = alias_eligible &&
+        converse2d::row_tma::supported(dev, Hs, Ws, converse2d::MixedDtype::Float32);
+    const auto bd = converse2d::inference::eval_nearest_fp32_breakdown(
+        converse2d::inference::NearestFp32Problem{
+            dev, B, C, H, W, scale, static_cast<int>(kh), static_cast<int>(kw),
+            alias_eligible, form1_eligible, hr_row_dx, capturing});
+    return {{bd.alias_us, bd.form1_hot_us, bd.form2b_cold_us},
+            {bd.alias_chunk, bd.form1_chunk, bd.form2b_chunk,
+             alias_eligible ? 1 : 0, hr_row_dx ? 1 : 0},
+            bd.alias_persist};
+}
+
+static converse2d::inference::NearestTrainProblem build_train_prob(
+    int dev, int64_t B, int64_t C, int64_t H, int64_t W,
+    int64_t scale, int64_t kb, int64_t kc, int64_t kh, int64_t kw,
+    bool dx_train, bool capturing, bool need_kb) {
+    const int64_t Hs = H * scale, Ws = W * scale;
+    const int64_t lr_plane = H * (W / 2 + 1);
+    const bool safe_spatial = (scale == 2 || scale == 3) &&
+        lr_plane <= INT32_MAX - 256 && H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
+        kb * C <= 65535 && B <= INT32_MAX;
+    const bool alias_eligible = safe_spatial && dx_train &&
+        converse2d::half_training::dx_col_alias_train_supported(Hs, Ws, scale, kh, true, dev);
+    const int64_t alias_groups = alias_eligible
+        ? converse2d::half_training::dx_col_alias_train_groups(Hs, W, scale) : 0;
+    const bool use_dx = dx_train &&
+        converse2d::half_training::poly_train_detail::dx_train_supported(
+            static_cast<int>(H), static_cast<int>(W));
+    return converse2d::inference::NearestTrainProblem{
+        dev, B, C, H, W, scale, kb, kc, static_cast<int>(kh), static_cast<int>(kw),
+        use_dx, capturing, need_kb, alias_eligible, safe_spatial, false, false, alias_groups};
+}
+
+static std::tuple<bool, std::string, int64_t, int64_t, double, double, double> plan_nearest_train_op(
+    int64_t device_index, int64_t B, int64_t C, int64_t H, int64_t W,
+    int64_t scale, int64_t kb, int64_t kc, int64_t kh, int64_t kw,
+    bool dx_train, bool capturing, bool need_kb) {
+    const auto prob = build_train_prob(
+        static_cast<int>(device_index), B, C, H, W, scale, kb, kc, kh, kw,
+        dx_train, capturing, need_kb);
+    const auto plan = converse2d::inference::plan_nearest_train(prob);
+    return {plan.use_polyphase, converse2d::inference::poly_recompute_name(plan.recompute),
+            plan.chunk_fwd, plan.chunk_bwd, plan.poly_us, plan.fallback_us, plan.pred_us};
+}
+
+static std::tuple<std::vector<double>, std::vector<int64_t>> nearest_train_breakdown_op(
+    int64_t device_index, int64_t B, int64_t C, int64_t H, int64_t W,
+    int64_t scale, int64_t kb, int64_t kc, int64_t kh, int64_t kw,
+    bool dx_train, bool capturing, bool need_kb) {
+    const auto prob = build_train_prob(
+        static_cast<int>(device_index), B, C, H, W, scale, kb, kc, kh, kw,
+        dx_train, capturing, need_kb);
+    const auto bd = converse2d::inference::eval_nearest_train_breakdown(prob);
+    return {{bd.alias_us, bd.spatial_us, bd.aten_us,
+             bd.f1_s0_us, bd.f1_s1_us, bd.f1_sall_us, bd.f2b_us},
+            {bd.f1_s0_cf, bd.f1_s0_cb, bd.f1_s1_cf, bd.f1_s1_cb,
+             bd.alias_eligible, bd.safe_spatial, bd.prefer_alias, prob.alias_groups,
+             prob.use_dx ? 1 : 0, bd.f2b_cf, bd.f2b_cb, bd.best_fallback}};
+}
+
+static std::vector<int64_t> nearest_stage_occ_op(
+    int64_t device_index, int64_t H, int64_t W, int64_t scale, int64_t kh) {
+    const int dev = static_cast<int>(device_index);
+    const auto hw = converse2d::runtime::query_hardware(dev);
+    const int64_t Hs = H * scale, Ws = W * scale;
+    auto push = [&](std::vector<int64_t> &v, const converse2d::KernelStageAttrs &a) {
+        const int r = a.threads > 0 ? converse2d::inference::compute_active_blocks_per_sm(hw, a) : 0;
+        const int ws = hw.warp_size > 0 ? hw.warp_size : 32;
+        const int warps = a.threads > 0 ? (a.threads + ws - 1) / ws : 0;
+        v.push_back(r); v.push_back(warps); v.push_back(a.rows_or_cols);
+        v.push_back(a.num_regs); v.push_back(a.dynamic_smem + a.static_smem);
+    };
+    const auto pi = converse2d::inference::polyphase_detail::query_stage_attrs(
+        static_cast<int>(H), static_cast<int>(W), static_cast<int>(scale));
+    const auto pt = converse2d::half_training::poly_train_detail::query_stage_attrs(
+        static_cast<int>(H), static_cast<int>(W), static_cast<int>(scale));
+    const auto at_a = converse2d::half_training::dx_col_alias_train_stage_attrs(
+        Hs, scale, static_cast<int>(kh), true);
+    const bool inf_al = (scale == 2 || scale == 3) && (kh == 3 || kh == 5 || kh == 7) &&
+        converse2d::fixed_filter::alias_groups(Hs, Ws, scale, true) > 0;
+    const auto ai_col = inf_al
+        ? converse2d::fixed_filter::alias_column_stage_attrs(dev, Hs, W, scale, true, static_cast<int>(kh), false)
+        : converse2d::KernelStageAttrs{};
+    const auto ai_c2r = (inf_al && converse2d::row_tma::supported(dev, Hs, Ws, converse2d::MixedDtype::Float32))
+        ? converse2d::row_tma::stage_attrs(dev, Hs, Ws, converse2d::MixedDtype::Float32, false, true)
+        : converse2d::KernelStageAttrs{};
+    std::vector<int64_t> out;
+    out.reserve(17 * 5);
+    push(out, pi.row_r2c); push(out, pi.col_f1); push(out, pi.row_c2r);
+    push(out, pi.spatial_recon); push(out, pi.col_f2b); push(out, pi.row_c2r_f2b);
+    push(out, ai_col); push(out, ai_c2r);
+    push(out, pt.row_r2c); push(out, pt.row_c2r); push(out, pt.col_fwd); push(out, pt.col_bwd);
+    push(out, pt.spatial_recon); push(out, pt.spatial_bwd); push(out, pt.build_num_den);
+    push(out, at_a.col_fwd); push(out, at_a.col_bwd);
+    return out;
+}
 #endif
 TORCH_LIBRARY(converse2d, m) {
     m.def("forward(Tensor x, Tensor x0, Tensor weight, Tensor bias, int scale, "
@@ -226,6 +364,16 @@ TORCH_LIBRARY(converse2d, m) {
           "ScalarType dtype, bool capturing=False, bool safe_lambda=True) -> (str, int, bool, float)");
     m.def("_plan_alias_mixed(int device, int B, int C, int H, int W, int scale, bool nearest, int kh, "
           "ScalarType dtype, bool capturing=False, bool safe_lambda=True) -> (str, int, bool, float)");
+    m.def("_hardware_profile(int device) -> int[]");
+    m.def("_plan_nearest_fp32(int device, int B, int C, int H, int W, int scale, int kh, int kw, "
+          "bool is_fixed=True, bool form1_eligible=True, bool capturing=False) -> (str, int, bool, float)");
+    m.def("_nearest_fp32_breakdown(int device, int B, int C, int H, int W, int scale, int kh, int kw, "
+          "bool is_fixed=True, bool form1_eligible=True, bool capturing=False) -> (float[], int[], bool)");
+    m.def("_plan_nearest_train(int device, int B, int C, int H, int W, int scale, int kb, int kc, "
+          "int kh, int kw, bool dx_train=True, bool capturing=False, bool need_kb=True) -> (bool, str, int, int, float, float, float)");
+    m.def("_nearest_train_breakdown(int device, int B, int C, int H, int W, int scale, int kb, int kc, "
+          "int kh, int kw, bool dx_train=True, bool capturing=False, bool need_kb=True) -> (float[], int[])");
+    m.def("_nearest_stage_occ(int device, int H, int W, int scale, int kh) -> int[]");
 #endif
     m.def("_set_inference_path(str path) -> str");
     m.def("_inference_path() -> str");
@@ -317,6 +465,12 @@ m.impl("_training_pad_complex", TORCH_FN(converse2d::full_training::circular_pad
     m.impl("_device_fp32_ridge_point", TORCH_FN(device_fp32_ridge_point));
     m.impl("_plan_s1_mixed", TORCH_FN(plan_s1_mixed_op));
     m.impl("_plan_alias_mixed", TORCH_FN(plan_alias_mixed_op));
+    m.impl("_hardware_profile", TORCH_FN(hardware_profile_op));
+    m.impl("_plan_nearest_fp32", TORCH_FN(plan_nearest_fp32_op));
+    m.impl("_nearest_fp32_breakdown", TORCH_FN(nearest_fp32_breakdown_op));
+    m.impl("_plan_nearest_train", TORCH_FN(plan_nearest_train_op));
+    m.impl("_nearest_train_breakdown", TORCH_FN(nearest_train_breakdown_op));
+    m.impl("_nearest_stage_occ", TORCH_FN(nearest_stage_occ_op));
 #endif
     m.impl("_set_inference_path", TORCH_FN(converse2d::runtime::set_path));
     m.impl("_inference_path", TORCH_FN(converse2d::runtime::path_name));
