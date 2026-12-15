@@ -43,7 +43,7 @@ static std::vector<at::Tensor> end_graph_cache_op() {
     // Release any persisting L2 set-aside left over from eager warmup so
     // non-persisting CUDA Graph replays retain full normal L2 capacity.
     converse2d::runtime::reset_l2_persistence();
-    converse2d::inference::clear_polyphase_graph_bypasses();
+    converse2d::inference::clear_polyphase_graph_cache();
 #endif
     return owned;
 }

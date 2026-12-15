@@ -781,13 +781,14 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
     //   Stage 2 (here): build (num, dhat) once and evaluate err_est <= kForm1MaxErrBound (1e-6).
     //     - If admitted, pass prebuilt (num, dhat) straight into Form 1 (zero duplicate work).
     //     - If rejected, choose argmin remaining cost between Form 2b and the best fallback
-    //       ONLY when hr_fallback_numerically_safe(err_est, eps) holds (blocking 2D spectral
-    //       zeros where FP32 vertical tap synthesis amplifies rounding).
+    //       ONLY when hr_fallback_numerically_safe(err_hr) holds (direct df64-HR
+    //       DFT-rounding bound <= 1e-5; also rejects non-finite / negative values).
     if (mode == PolyTrainMode::Auto && !capturing) {
         c10::cuda::CUDAGuard guard(x.device());
         auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
         Tensor num, dhat;
         float err_est = 0.0f;
+        float err_hr = 0.0f;
         {
             at::NoGradGuard no_grad;
             auto w = weight.resolve_neg().contiguous();
@@ -795,16 +796,20 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
             const int64_t WH = W / 2 + 1;
             num = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, x.options().dtype(at::kComplexFloat));
             dhat = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, x.options());
-            auto err_t = at::zeros({1}, x.options());
+            auto err_t = at::zeros({2}, x.options());
+            float *ep = err_t.data_ptr<float>();
             C10_CUDA_CHECK(poly_train_detail::launch_build_num_den(
                 w.data_ptr<float>(), b.data_ptr<float>(), eps,
                 reinterpret_cast<float2 *>(num.data_ptr()), dhat.data_ptr<float>(),
-                err_t.data_ptr<float>(),
+                ep,
                 static_cast<int>(C), static_cast<int>(H), static_cast<int>(W),
                 static_cast<int>(kb), static_cast<int>(kc),
                 static_cast<int>(kh), static_cast<int>(kw),
-                static_cast<int>(scale), use_dx, stream));
-            err_est = err_t.item<float>();
+                static_cast<int>(scale), use_dx, stream, ep + 1));
+            auto err_cpu = err_t.cpu();
+            const float *ec = err_cpu.const_data_ptr<float>();
+            err_est = ec[0];
+            err_hr = ec[1];
         }
         if (std::isfinite(err_est) && err_est <= kForm1MaxErrBound) {
             return PolyphaseNearestTrain::apply(
@@ -815,7 +820,9 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
         }
         num = Tensor();
         dhat = Tensor();
-        if (hr_fallback_numerically_safe(err_est, eps) && plan.fallback_us < plan.poly_f2b_us) {
+        const bool hr_fb = (plan.fallback_path == NearestTrainFallback::AliasNearest ||
+                            plan.fallback_path == NearestTrainFallback::SpatialNearest);
+        if (hr_fb && hr_fallback_numerically_safe(err_hr) && plan.fallback_us < plan.poly_f2b_us) {
             if (chosen_fallback_out)
                 *chosen_fallback_out = static_cast<int>(plan.fallback_path);
             return Tensor();

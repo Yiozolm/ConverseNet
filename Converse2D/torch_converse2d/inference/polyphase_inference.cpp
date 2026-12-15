@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace converse2d::inference {
@@ -29,6 +31,7 @@ namespace {
 
 using at::Tensor;
 using converse2d::cache::Snapshot;
+using converse2d::cache::current_graph_cache_scope;
 using converse2d::cache::fixed_parameter;
 using converse2d::cache::graph_cache_active;
 using converse2d::cache::retain_graph_resource;
@@ -60,18 +63,36 @@ int query_poly_chunk_override() {
 }
 
 struct PolyTransferEntry {
-    Tensor weight, bias, G;
+    Tensor weight, bias, G; // G may be undefined when only (err_f1, err_hr) were cached
     Snapshot weight_state, bias_state;
     double eps;
     int64_t H, W, scale, stream;
     bool inference;
-    float max_err_bound;
+    float max_err_f1;
+    float max_err_hr;
     size_t bytes;
 };
 
 std::mutex g_poly_mutex;
 std::list<PolyTransferEntry> g_poly_cache;
 size_t g_poly_cache_bytes = 0;
+
+// Graph-scoped thread-local cache (never shares entries with eager g_poly_cache
+// or with another thread/capture scope; mirrors core/cache.cpp).
+thread_local std::list<PolyTransferEntry> g_graph_poly_cache;
+thread_local uint64_t g_graph_poly_scope = 0;
+
+std::list<PolyTransferEntry> &active_poly_cache() {
+    if (graph_cache_active) {
+        const uint64_t scope = current_graph_cache_scope();
+        if (g_graph_poly_scope != scope) {
+            g_graph_poly_cache.clear();
+            g_graph_poly_scope = scope;
+        }
+        return g_graph_poly_cache;
+    }
+    return g_poly_cache;
+}
 
 int choose_l2_chunk(int planes, int64_t bytes_per_plane, int dev) {
     int l2_bytes = 0;
@@ -85,22 +106,26 @@ int choose_l2_chunk(int planes, int64_t bytes_per_plane, int dev) {
 bool lookup_cached_transfer(
     const Tensor &weight, const Tensor &bias, double eps,
     int64_t H, int64_t W, int64_t scale, int64_t stream_id, bool inference,
-    Tensor &G_out, float &err_bound_out) {
-    std::lock_guard<std::mutex> lock(g_poly_mutex);
-    for (auto it = g_poly_cache.begin(); it != g_poly_cache.end();) {
+    Tensor &G_out, float &err_f1_out, float &err_hr_out) {
+    const bool in_graph = graph_cache_active;
+    std::optional<std::lock_guard<std::mutex>> lock;
+    if (!in_graph) lock.emplace(g_poly_mutex);
+    auto &entries = active_poly_cache();
+    for (auto it = entries.begin(); it != entries.end();) {
         if (it->weight.is_same(weight) && it->bias.is_same(bias)) {
             if (!it->weight_state.matches(weight) || !it->bias_state.matches(bias)) {
-                g_poly_cache_bytes -= it->bytes;
-                it = g_poly_cache.erase(it);
+                if (!in_graph) g_poly_cache_bytes -= it->bytes;
+                it = entries.erase(it);
                 continue;
             }
             if (it->eps == eps && it->H == H && it->W == W && it->scale == scale &&
                 it->stream == stream_id && it->inference == inference &&
                 (!it->G.defined() || it->G.device() == weight.device())) {
-                g_poly_cache.splice(g_poly_cache.begin(), g_poly_cache, it);
+                entries.splice(entries.begin(), entries, it);
                 G_out = it->G;
-                err_bound_out = it->max_err_bound;
-                if (graph_cache_active && G_out.defined()) retain_graph_resource(G_out);
+                err_f1_out = it->max_err_f1;
+                err_hr_out = it->max_err_hr;
+                if (in_graph && G_out.defined()) retain_graph_resource(G_out);
                 return true;
             }
         }
@@ -109,31 +134,55 @@ bool lookup_cached_transfer(
     return false;
 }
 
-void admit_cached_transfer(
+void admit_or_upgrade_cached_transfer(
     const Tensor &weight, const Tensor &bias, const Snapshot &ws, const Snapshot &bs,
     double eps, int64_t H, int64_t W, int64_t scale, int64_t stream_id, bool inference,
-    const Tensor &G, float max_err_bound) {
-    const size_t bytes = (G.defined() ? G.nbytes() : 0) + weight.nbytes() + bias.nbytes();
-    if (bytes > kPolyCacheMaxBytes) return;
-    std::lock_guard<std::mutex> lock(g_poly_mutex);
+    const Tensor &G, float max_err_f1, float max_err_hr) {
+    const bool in_graph = graph_cache_active;
+    const size_t meta_bytes = weight.nbytes() + bias.nbytes();
+    Tensor G_store = G;
+    if (!in_graph && G_store.defined() && G_store.nbytes() + meta_bytes > kPolyCacheMaxBytes) {
+        G_store = Tensor(); // keep error-bound metadata even if G exceeds cache budget
+    }
+    const size_t bytes = (G_store.defined() ? G_store.nbytes() : 0) + meta_bytes;
+    if (!in_graph && bytes > kPolyCacheMaxBytes) return;
+    std::optional<std::lock_guard<std::mutex>> lock;
+    if (!in_graph) lock.emplace(g_poly_mutex);
     if (!ws.matches(weight) || !bs.matches(bias)) return;
-    for (const auto &e : g_poly_cache) {
-        if (e.weight.is_same(weight) && e.bias.is_same(bias) &&
-            e.eps == eps && e.H == H && e.W == W && e.scale == scale &&
-            e.stream == stream_id && e.inference == inference &&
-            e.weight_state.matches(weight) && e.bias_state.matches(bias)) {
+    auto &entries = active_poly_cache();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->weight.is_same(weight) && it->bias.is_same(bias) &&
+            it->eps == eps && it->H == H && it->W == W && it->scale == scale &&
+            it->stream == stream_id && it->inference == inference &&
+            it->weight_state.matches(weight) && it->bias_state.matches(bias)) {
+            if (!it->G.defined() && G_store.defined()) {
+                const size_t add = G_store.nbytes();
+                if (!in_graph) {
+                    entries.splice(entries.begin(), entries, it);
+                    while (entries.size() > 1 && g_poly_cache_bytes + add > kPolyCacheMaxBytes) {
+                        g_poly_cache_bytes -= entries.back().bytes;
+                        entries.pop_back();
+                    }
+                    g_poly_cache_bytes += add;
+                }
+                it->G = G_store;
+                it->bytes += add;
+            }
             return;
         }
     }
-    while (!g_poly_cache.empty() &&
-           (g_poly_cache_bytes + bytes > kPolyCacheMaxBytes ||
-            g_poly_cache.size() >= kPolyCacheMaxEntries)) {
-        g_poly_cache_bytes -= g_poly_cache.back().bytes;
-        g_poly_cache.pop_back();
+    if (!in_graph) {
+        while (!entries.empty() &&
+               (g_poly_cache_bytes + bytes > kPolyCacheMaxBytes ||
+                entries.size() >= kPolyCacheMaxEntries)) {
+            g_poly_cache_bytes -= entries.back().bytes;
+            entries.pop_back();
+        }
+        g_poly_cache_bytes += bytes;
     }
-    g_poly_cache_bytes += bytes;
-    g_poly_cache.push_front(PolyTransferEntry{
-        weight, bias, G, ws, bs, eps, H, W, scale, stream_id, inference, max_err_bound, bytes});
+    entries.push_front(PolyTransferEntry{
+        weight, bias, G_store, ws, bs, eps, H, W, scale, stream_id, inference,
+        max_err_f1, max_err_hr, bytes});
 }
 
 Tensor run_form1_hot(
@@ -242,21 +291,18 @@ Tensor run_form2b_cold(
 } // namespace
 
 void clear_polyphase_cache() {
-    std::lock_guard<std::mutex> lock(g_poly_mutex);
-    g_poly_cache.clear();
-    g_poly_cache_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_poly_mutex);
+        g_poly_cache.clear();
+        g_poly_cache_bytes = 0;
+    }
+    g_graph_poly_cache.clear();
+    g_graph_poly_scope = 0;
 }
 
-void clear_polyphase_graph_bypasses() {
-    std::lock_guard<std::mutex> lock(g_poly_mutex);
-    for (auto it = g_poly_cache.begin(); it != g_poly_cache.end();) {
-        if (!it->G.defined()) {
-            g_poly_cache_bytes -= it->bytes;
-            it = g_poly_cache.erase(it);
-        } else {
-            ++it;
-        }
-    }
+void clear_polyphase_graph_cache() {
+    g_graph_poly_cache.clear();
+    g_graph_poly_scope = 0;
 }
 
 Tensor polyphase_pointwise_cuda(const Tensor &x, const Tensor &weight,
@@ -368,18 +414,33 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
         const int64_t sid = stream.id();
         const bool infer_mode = c10::InferenceMode::is_enabled();
         Tensor G_cached;
-        float cached_err = 0.0f;
-        if (!lookup_cached_transfer(weight, bias, eps, H, W, scale, sid, infer_mode, G_cached, cached_err)) {
+        float cached_err_f1 = 0.0f, cached_err_hr = 0.0f;
+        const bool hit_h = lookup_cached_transfer(
+            weight, bias, eps, H, W, scale, sid, infer_mode, G_cached, cached_err_f1, cached_err_hr);
+        if (!hit_h || !G_cached.defined()) {
             const Snapshot ws(weight), bs(bias);
             const int WH = Wi / 2 + 1;
             G_cached = at::empty({kb, C, H, WH}, y.options().dtype(at::kComplexFloat));
-            auto err_t = at::zeros({1}, y.options().dtype(at::kFloat));
-            C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
-                w.data_ptr<float>(), b.data_ptr<float>(), eps,
-                reinterpret_cast<float2 *>(G_cached.data_ptr()), err_t.data_ptr<float>(),
-                Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream));
-            const float eb = err_t.item<float>();
-            admit_cached_transfer(weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode, G_cached, eb);
+            if (hit_h) {
+                C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
+                    w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                    reinterpret_cast<float2 *>(G_cached.data_ptr()), nullptr,
+                    Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream, nullptr));
+            } else {
+                auto err_t = at::zeros({2}, y.options().dtype(at::kFloat));
+                float *ep = err_t.data_ptr<float>();
+                C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
+                    w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                    reinterpret_cast<float2 *>(G_cached.data_ptr()), ep,
+                    Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream, ep + 1));
+                auto err_cpu = err_t.cpu();
+                const float *ec = err_cpu.const_data_ptr<float>();
+                cached_err_f1 = ec[0];
+                cached_err_hr = ec[1];
+            }
+            admit_or_upgrade_cached_transfer(
+                weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode,
+                G_cached, cached_err_f1, cached_err_hr);
             if (graph_cache_active) retain_graph_resource(G_cached);
         }
         const bool cap_h = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
@@ -411,64 +472,80 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
             dev, B, C, H, W, scale, khi, kwi, allow_alias, allow_form1, hr_row_dx, capturing};
     };
 
+    // Constrained optimization: p* = argmin_{p} T(p) s.t. E(p) <= eps_tol.
+    // On cache miss (non-capturing), always evaluate the B-independent (err_f1, err_hr)
+    // bounds before admitting either AliasNearest or PolyForm1Hot (skipping only when
+    // unconstrained Form2bCold already wins, which stays invariant under tightening).
+    // Results are strictly independent of call history, batch sequence, and cache eviction.
     if (is_fixed) {
         const int64_t sid = stream.id();
         const bool infer_mode = c10::InferenceMode::is_enabled();
         Tensor G_cached;
-        float cached_err_bound = 0.0f;
-        if (lookup_cached_transfer(weight, bias, eps, H, W, scale, sid, infer_mode,
-                                   G_cached, cached_err_bound)) {
-            if (!G_cached.defined()) {
-                if (graph_cache_active && alias_eligible)
-                    return Tensor();
-            } else {
-                const bool form1_safe = cached_err_bound <= kForm1MaxErrBound;
-                const bool alias_safe = alias_eligible && (form1_safe || hr_fallback_numerically_safe(cached_err_bound, eps));
-                const auto plan = plan_nearest_fp32(make_problem(alias_safe, form1_safe));
-                if (plan.path == NearestFp32Path::AliasNearest)
-                    return Tensor();
-                if (plan.path == NearestFp32Path::PolyForm1Hot && form1_safe) {
-                    return run_form1_hot(y, w, G_cached, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
-                                         dev, stream, static_cast<int>(plan.chunk));
-                }
+        float cached_err_f1 = 0.0f;
+        float cached_err_hr = 0.0f;
+        bool have_bounds = lookup_cached_transfer(
+            weight, bias, eps, H, W, scale, sid, infer_mode,
+            G_cached, cached_err_f1, cached_err_hr);
+        if (!have_bounds && !capturing) {
+            const auto plan0 = plan_nearest_fp32(make_problem(alias_eligible, /*allow_form1=*/true));
+            if (plan0.path == NearestFp32Path::PolyForm2bCold) {
                 return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
-                                       dev, stream, static_cast<int>(plan.chunk));
-            }
-        }
-        if (!capturing) {
-            const auto plan = plan_nearest_fp32(make_problem(alias_eligible, /*allow_form1=*/true));
-            if (plan.path == NearestFp32Path::AliasNearest) {
-                if (graph_cache_active) {
-                    const Snapshot ws(weight), bs(bias);
-                    admit_cached_transfer(weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode, Tensor(), -1.0f);
-                }
-                return Tensor();
-            }
-            if (plan.path == NearestFp32Path::PolyForm2bCold) {
-                return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
-                                       dev, stream, static_cast<int>(plan.chunk));
+                                       dev, stream, static_cast<int>(plan0.chunk));
             }
             const Snapshot ws(weight), bs(bias);
+            const bool want_G = (plan0.path == NearestFp32Path::PolyForm1Hot);
             const int WH = Wi / 2 + 1;
-            auto G = at::empty({kb, C, H, WH}, y.options().dtype(at::kComplexFloat));
-            auto err_bound_t = at::zeros({1}, y.options().dtype(at::kFloat));
+            Tensor G = want_G
+                ? at::empty({kb, C, H, WH}, y.options().dtype(at::kComplexFloat))
+                : Tensor();
+            auto err_t = at::zeros({2}, y.options().dtype(at::kFloat));
+            float *ep = err_t.data_ptr<float>();
             C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
                 w.data_ptr<float>(), b.data_ptr<float>(), eps,
-                reinterpret_cast<float2 *>(G.data_ptr()), err_bound_t.data_ptr<float>(),
-                Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream));
-            const float err_bound = err_bound_t.item<float>();
-            admit_cached_transfer(weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode, G, err_bound);
-            if (graph_cache_active) retain_graph_resource(G);
-            if (err_bound <= kForm1MaxErrBound) {
-                return run_form1_hot(y, w, G, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                want_G ? reinterpret_cast<float2 *>(G.data_ptr()) : nullptr, ep,
+                Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream, ep + 1));
+            auto err_cpu = err_t.cpu();
+            const float *ec = err_cpu.const_data_ptr<float>();
+            cached_err_f1 = ec[0];
+            cached_err_hr = ec[1];
+            const bool f1_ok = std::isfinite(cached_err_f1) && cached_err_f1 <= kForm1MaxErrBound;
+            G_cached = (want_G && f1_ok) ? G : Tensor();
+            admit_or_upgrade_cached_transfer(
+                weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode,
+                G_cached, cached_err_f1, cached_err_hr);
+            if (graph_cache_active && G_cached.defined()) retain_graph_resource(G_cached);
+            have_bounds = true;
+        }
+        if (have_bounds) {
+            const bool form1_safe = std::isfinite(cached_err_f1) && cached_err_f1 <= kForm1MaxErrBound;
+            const bool alias_safe = alias_eligible && hr_fallback_numerically_safe(cached_err_hr);
+            const auto plan = plan_nearest_fp32(make_problem(alias_safe, form1_safe));
+            if (plan.path == NearestFp32Path::AliasNearest)
+                return Tensor();
+            if (plan.path == NearestFp32Path::PolyForm1Hot && form1_safe) {
+                if (!G_cached.defined()) {
+                    if (capturing) {
+                        const auto cap_plan = plan_nearest_fp32(make_problem(/*allow_alias=*/false, /*allow_form1=*/false));
+                        return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
+                                               dev, stream, static_cast<int>(cap_plan.chunk));
+                    }
+                    const Snapshot ws(weight), bs(bias);
+                    const int WH = Wi / 2 + 1;
+                    G_cached = at::empty({kb, C, H, WH}, y.options().dtype(at::kComplexFloat));
+                    C10_CUDA_CHECK(polyphase_detail::launch_build_transfer(
+                        w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                        reinterpret_cast<float2 *>(G_cached.data_ptr()), nullptr,
+                        Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, stream, nullptr));
+                    admit_or_upgrade_cached_transfer(
+                        weight, bias, ws, bs, eps, H, W, scale, sid, infer_mode,
+                        G_cached, cached_err_f1, cached_err_hr);
+                    if (graph_cache_active) retain_graph_resource(G_cached);
+                }
+                return run_form1_hot(y, w, G_cached, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
                                      dev, stream, static_cast<int>(plan.chunk));
             }
-            const bool alias_safe = alias_eligible && hr_fallback_numerically_safe(err_bound, eps);
-            const auto fallback_plan = plan_nearest_fp32(make_problem(alias_safe, /*allow_form1=*/false));
-            if (fallback_plan.path == NearestFp32Path::AliasNearest)
-                return Tensor();
             return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si,
-                                   dev, stream, static_cast<int>(fallback_plan.chunk));
+                                   dev, stream, static_cast<int>(plan.chunk));
         }
     }
 
@@ -484,7 +561,7 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
 
 namespace converse2d::inference {
 void clear_polyphase_cache() {}
-void clear_polyphase_graph_bypasses() {}
+void clear_polyphase_graph_cache() {}
 at::Tensor polyphase_nearest(const at::Tensor &, const at::Tensor &,
                              const at::Tensor &, int64_t, double) {
     return at::Tensor();

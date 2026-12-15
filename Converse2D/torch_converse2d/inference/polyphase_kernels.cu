@@ -1292,6 +1292,7 @@ __global__ void poly_build_transfer_kernel(
     double eps,
     float2 *__restrict__ G_out,
     float *__restrict__ max_err_bound_out,
+    float *__restrict__ max_hr_err_out,
     int C, int H, int W, int kb, int kc, int kh, int kw) {
 
     const int WH = W / 2 + 1;
@@ -1323,13 +1324,17 @@ __global__ void poly_build_transfer_kernel(
     const double g_re = (1.0 - sum_re) / den;
     const double g_im = -sum_im / den;
     // Store column-major [kb*C, WH, H] for 100% coalesced column reads in poly_col_form1_hot_kernel.
-    G_out[(static_cast<size_t>(g_plane) * WH + w_col) * H + h] =
-        make_float2(static_cast<float>(g_re), static_cast<float>(g_im));
+    if (G_out != nullptr) {
+        G_out[(static_cast<size_t>(g_plane) * WH + w_col) * H + h] =
+            make_float2(static_cast<float>(g_re), static_cast<float>(g_im));
+    }
 
-    if (max_err_bound_out != nullptr) {
+    if (max_err_bound_out != nullptr || max_hr_err_out != nullptr) {
         // Analytical single-tone L2 error estimator (condition-aware precision selection):
-        //   eps_hat(w) = kappa_rms(w) * eps_LR(H, W) + kappa_add(w) * u32 + delta_dft(w)
+        //   eps_hat_f1(w) = kappa_rms(w) * eps_LR(H, W) + kappa_add(w) * u32 + delta_dft_f64(w)
+        //   eps_hat_hr(w) = (l1_k * u_df48) / (gx(w) * (d_hat(w) + lam))
         constexpr double kU32 = 5.9604644775390625e-8;     // 2^-24 (IEEE-754 binary32)
+        constexpr double kUdf48 = 3.552713678800501e-15;   // 2^-48 (two-component df64)
         constexpr double kU64 = 1.1102230246251565e-16;    // 2^-53 (IEEE-754 binary64)
         const double inv_s = 1.0 / static_cast<double>(S);
         const double inv_s2 = inv_s * inv_s;
@@ -1337,14 +1342,23 @@ __global__ void poly_build_transfer_kernel(
         const double gz = sqrt(gz_sq);
         const double gx_sq = 1.0 + 2.0 * inv_s2 * (sum_re * g_re + sum_im * g_im) + d_hat * inv_s2 * gz_sq;
         const double gx = sqrt(fmax(gx_sq, 1.0e-24));
-        const double rms_w = l2_k * inv_s;
-        const double kappa_rms = (rms_w * gz) / gx;
-        const double kappa_add = (1.0 + rms_w * gz) / gx;
-        const double eps_lr = 0.5 * sqrt(log2(static_cast<double>(H) * static_cast<double>(W))) * kU32;
-        const double delta_dft = (l1_k * kU64) / (gx * den);
-        double bound = kappa_rms * eps_lr + kappa_add * kU32 + delta_dft;
-        float bound_f = isfinite(bound) ? static_cast<float>(fmax(bound, 0.0)) : 1.0e30f;
-        atomicMax(reinterpret_cast<int *>(max_err_bound_out), __float_as_int(bound_f));
+        if (max_err_bound_out != nullptr) {
+            const double rms_w = l2_k * inv_s;
+            const double kappa_rms = (rms_w * gz) / gx;
+            const double kappa_add = (1.0 + rms_w * gz) / gx;
+            const double eps_lr = 0.5 * sqrt(log2(static_cast<double>(H) * static_cast<double>(W))) * kU32;
+            const double delta_dft = (l1_k * kU64) / (gx * den);
+            const double bound = kappa_rms * eps_lr + kappa_add * kU32 + delta_dft;
+            const float bound_f = isfinite(bound) ? static_cast<float>(fmax(bound, 0.0)) : 1.0e30f;
+            atomicMax(reinterpret_cast<int *>(max_err_bound_out), __float_as_int(bound_f));
+        }
+        if (max_hr_err_out != nullptr) {
+            const double hr_bound = (den > 0.0 && isfinite(den) && isfinite(l1_k))
+                ? (l1_k * kUdf48) / (gx * den)
+                : 1.0e30;
+            const float hr_f = isfinite(hr_bound) ? static_cast<float>(fmax(hr_bound, 0.0)) : 1.0e30f;
+            atomicMax(reinterpret_cast<int *>(max_hr_err_out), __float_as_int(hr_f));
+        }
     }
 }
 
@@ -2106,14 +2120,15 @@ cudaError_t launch_build_transfer(
     const float *weight, const float *bias, double eps,
     float2 *G_out, float *max_err_bound_out,
     int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
-    cudaStream_t stream) {
+    cudaStream_t stream, float *max_hr_err_out) {
+    (void)B;
     const int WH = W / 2 + 1;
-    const int g_planes = (kb == 1 ? 1 : B) * C;
+    const int g_planes = kb * C;
     dim3 block(16, 16, 1);
     dim3 grid((WH + 15) / 16, (H + 15) / 16, g_planes);
-    if (scale == 2) poly_build_transfer_kernel<2><<<grid, block, 0, stream>>>(weight, bias, eps, G_out, max_err_bound_out, C, H, W, kb, kc, kh, kw);
-    else if (scale == 3) poly_build_transfer_kernel<3><<<grid, block, 0, stream>>>(weight, bias, eps, G_out, max_err_bound_out, C, H, W, kb, kc, kh, kw);
-    else if (scale == 4) poly_build_transfer_kernel<4><<<grid, block, 0, stream>>>(weight, bias, eps, G_out, max_err_bound_out, C, H, W, kb, kc, kh, kw);
+    if (scale == 2) poly_build_transfer_kernel<2><<<grid, block, 0, stream>>>(weight, bias, eps, G_out, max_err_bound_out, max_hr_err_out, C, H, W, kb, kc, kh, kw);
+    else if (scale == 3) poly_build_transfer_kernel<3><<<grid, block, 0, stream>>>(weight, bias, eps, G_out, max_err_bound_out, max_hr_err_out, C, H, W, kb, kc, kh, kw);
+    else if (scale == 4) poly_build_transfer_kernel<4><<<grid, block, 0, stream>>>(weight, bias, eps, G_out, max_err_bound_out, max_hr_err_out, C, H, W, kb, kc, kh, kw);
     else return cudaErrorInvalidValue;
     return cudaGetLastError();
 }
@@ -2272,7 +2287,7 @@ cudaError_t launch_spatial_reconstruct(
 bool dx_supported(int, int) { return false; }
 PolyStageAttrs query_stage_attrs(int, int, int) { return PolyStageAttrs{}; }
 cudaError_t launch_build_transfer(const float *, const float *, double, float2 *, float *,
-    int, int, int, int, int, int, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
+    int, int, int, int, int, int, int, int, int, cudaStream_t, float *) { return cudaErrorNotSupported; }
 cudaError_t launch_row_r2c(const float *, float2 *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_row_c2r(const float2 *, float *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_col_form1_hot(float2 *, const float2 *, int, int, int, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }

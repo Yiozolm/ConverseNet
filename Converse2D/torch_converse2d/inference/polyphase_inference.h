@@ -38,8 +38,8 @@ at::Tensor polyphase_pointwise_cuda(const at::Tensor &x, const at::Tensor &weigh
 
 // Clear cached low-resolution Form 1 transfer entries (invoked by clear_cache()).
 void clear_polyphase_cache();
-// Clear per-capture warmed AliasNearest bypass markers (invoked by end_graph_cache()).
-void clear_polyphase_graph_bypasses();
+// Clear per-capture thread-local polyphase graph cache (invoked by end_graph_cache()).
+void clear_polyphase_graph_cache();
 
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 namespace polyphase_detail {
@@ -64,12 +64,13 @@ struct PolyStageAttrs {
 };
 PolyStageAttrs query_stage_attrs(int H, int W, int scale);
 
-// Form 1 cached LR transfer builder: G[kb, C, H, W/2+1] + unified scalar error bound.
+// Form 1 cached LR transfer builder: optional G[kb, C, H, W/2+1] + unified scalar
+// Form 1 and df64-HR analytical error bounds (any output pointer may be null).
 cudaError_t launch_build_transfer(
     const float *weight, const float *bias, double eps,
     float2 *G_out, float *max_err_bound_out,
     int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
-    cudaStream_t stream);
+    cudaStream_t stream, float *max_hr_err_out = nullptr);
 
 cudaError_t launch_row_r2c(
     const float *y, float2 *spec, int planes, int H, int W, cudaStream_t stream);

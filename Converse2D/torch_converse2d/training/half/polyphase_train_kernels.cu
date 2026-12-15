@@ -394,6 +394,7 @@ __global__ void poly_train_build_num_den_kernel(
     float2 *__restrict__ num_out,
     float *__restrict__ dhat_out,
     float *__restrict__ max_err_est_out,
+    float *__restrict__ max_hr_err_out,
     int C, int H, int W, int kb, int kc, int kh, int kw, bool col_major) {
 
     constexpr int COL_TILE = 8;
@@ -405,6 +406,7 @@ __global__ void poly_train_build_num_den_kernel(
     __shared__ float4 s_hp[COL_TILE][S * S * SLOTS];
     __shared__ float4 s_th[MAX_TH_SMEM];
     __shared__ float s_warp_max[8];
+    __shared__ float s_warp_max_hr[8];
     __shared__ float s_min_lam;
     __shared__ float s_l1_k;
     __shared__ float s_l2_k;
@@ -475,16 +477,19 @@ __global__ void poly_train_build_num_den_kernel(
     }
     __syncthreads();
 
+    const bool want_est = (max_err_est_out != nullptr) || (max_hr_err_out != nullptr);
     float local_max_est = 0.0f;
+    float local_max_hr = 0.0f;
     if (col_valid) {
         const float4 *hp_col = s_hp[tx];
         const bool has_p2 = (S == 2 && kh == 7);
         const float min_lam = s_min_lam;
         const float l1_k = s_l1_k;
-        const float rms_w = (max_err_est_out && s_l2_k >= 0.0f) ? (s_l2_k / static_cast<float>(S)) : -1.0f;
+        const float rms_w = (want_est && s_l2_k >= 0.0f) ? (s_l2_k / static_cast<float>(S)) : -1.0f;
         constexpr float kInvS2 = 1.0f / static_cast<float>(S * S);
         constexpr float kU32 = 5.9604644775e-8f;
         constexpr float kUdf = 1.7763568394e-15f;
+        constexpr float kUdf48 = 3.5527136788e-15f;
         const float eps_lr =
             0.5f * sqrtf(log2f(fmaxf(2.0f, static_cast<float>(H) * static_cast<float>(W)))) * kU32;
 
@@ -514,9 +519,10 @@ __global__ void poly_train_build_num_den_kernel(
             num_plane[out_idx] = make_float2(num_re, num_im);
             dhat_plane[out_idx] = d_hat;
 
-            if (max_err_est_out != nullptr) {
+            if (want_est) {
                 const float den_r = __fadd_rn(d_hat, min_lam);
                 float est_f = 1.0e30f;
+                float hr_f = 1.0e30f;
                 if (min_lam > 0.0f && l1_k >= 0.0f && den_r > 1.0e-18f &&
                     isfinite(den_r) && isfinite(num_re) && isfinite(num_im)) {
                     const float gr = __fdiv_rn(num_re, den_r);
@@ -536,32 +542,45 @@ __global__ void poly_train_build_num_den_kernel(
                         const float delta_dft = __fdiv_rn(__fmul_rn(l1_k, kUdf), __fmul_rn(gx, den_r));
                         const float e_val = __fadd_rn(__fmaf_rn(kr, eps_lr, __fmul_rn(ka, kU32)), delta_dft);
                         if (isfinite(e_val)) est_f = fmaxf(e_val, 0.0f);
+                        const float h_val = __fdiv_rn(__fmul_rn(l1_k, kUdf48), __fmul_rn(gx, den_r));
+                        if (isfinite(h_val)) hr_f = fmaxf(h_val, 0.0f);
                     }
                 }
                 local_max_est = fmaxf(local_max_est, est_f);
+                local_max_hr = fmaxf(local_max_hr, hr_f);
             }
         }
     }
 
-    if (max_err_est_out != nullptr) {
+    if (want_est) {
         // 2-step warp-shuffle + 8-warp reduction (1 barrier instead of 8).
         float v = local_max_est;
+        float vh = local_max_hr;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+            vh = fmaxf(vh, __shfl_down_sync(0xffffffffu, vh, off));
         }
         const int lane = tid & 31;
         const int warp = tid >> 5;
-        if (lane == 0) s_warp_max[warp] = v;
+        if (lane == 0) {
+            s_warp_max[warp] = v;
+            s_warp_max_hr[warp] = vh;
+        }
         __syncthreads();
         if (warp == 0) {
             float bmax = (lane < 8) ? s_warp_max[lane] : 0.0f;
+            float bmax_h = (lane < 8) ? s_warp_max_hr[lane] : 0.0f;
             #pragma unroll
             for (int off = 4; off > 0; off >>= 1) {
                 bmax = fmaxf(bmax, __shfl_down_sync(0xffffffffu, bmax, off));
+                bmax_h = fmaxf(bmax_h, __shfl_down_sync(0xffffffffu, bmax_h, off));
             }
-            if (lane == 0 && bmax > 0.0f) {
-                atomicMax(reinterpret_cast<int *>(max_err_est_out), __float_as_int(bmax));
+            if (lane == 0) {
+                if (max_err_est_out && bmax > 0.0f)
+                    atomicMax(reinterpret_cast<int *>(max_err_est_out), __float_as_int(bmax));
+                if (max_hr_err_out && bmax_h > 0.0f)
+                    atomicMax(reinterpret_cast<int *>(max_hr_err_out), __float_as_int(bmax_h));
             }
         }
     }
@@ -2619,16 +2638,16 @@ cudaError_t launch_build_num_den(
     const float *weight, const float *bias, double eps,
     float2 *num_out, float *dhat_out, float *max_err_est_out,
     int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
-    bool col_major, cudaStream_t stream) {
+    bool col_major, cudaStream_t stream, float *max_hr_err_out) {
     const int WH = W / 2 + 1;
     const bool eps_ok = std::isfinite(eps) && eps >= 1.0e-30 && eps <= 1.0e30;
     const float eps_hi = eps_ok ? static_cast<float>(eps) : -1.0f;
     const float eps_lo = eps_ok ? static_cast<float>(eps - static_cast<double>(eps_hi)) : 0.0f;
     dim3 block(8, 32, 1);
     dim3 grid((WH + 7) / 8, kb * kc, 1);
-    if (scale == 2) poly_train_build_num_den_kernel<2><<<grid, block, 0, stream>>>(weight, bias, eps_hi, eps_lo, num_out, dhat_out, max_err_est_out, C, H, W, kb, kc, kh, kw, col_major);
-    else if (scale == 3) poly_train_build_num_den_kernel<3><<<grid, block, 0, stream>>>(weight, bias, eps_hi, eps_lo, num_out, dhat_out, max_err_est_out, C, H, W, kb, kc, kh, kw, col_major);
-    else if (scale == 4) poly_train_build_num_den_kernel<4><<<grid, block, 0, stream>>>(weight, bias, eps_hi, eps_lo, num_out, dhat_out, max_err_est_out, C, H, W, kb, kc, kh, kw, col_major);
+    if (scale == 2) poly_train_build_num_den_kernel<2><<<grid, block, 0, stream>>>(weight, bias, eps_hi, eps_lo, num_out, dhat_out, max_err_est_out, max_hr_err_out, C, H, W, kb, kc, kh, kw, col_major);
+    else if (scale == 3) poly_train_build_num_den_kernel<3><<<grid, block, 0, stream>>>(weight, bias, eps_hi, eps_lo, num_out, dhat_out, max_err_est_out, max_hr_err_out, C, H, W, kb, kc, kh, kw, col_major);
+    else if (scale == 4) poly_train_build_num_den_kernel<4><<<grid, block, 0, stream>>>(weight, bias, eps_hi, eps_lo, num_out, dhat_out, max_err_est_out, max_hr_err_out, C, H, W, kb, kc, kh, kw, col_major);
     else return cudaErrorInvalidValue;
     return cudaGetLastError();
 }

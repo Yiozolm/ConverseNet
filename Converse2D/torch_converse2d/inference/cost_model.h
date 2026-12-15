@@ -128,17 +128,14 @@ const char *nearest_train_fallback_name(NearestTrainFallback fb);
 
 // Unified condition-aware FP32 numerical safety gates (shared by inference & training):
 //   - Form 1 is admitted iff its estimated single-tone L2 error stays <= 1e-6 (strictly locked).
-//   - Two-stage fallback to HR Alias/Spatial paths after a Form 1 gate rejection requires both
-//     eps >= 1e-5 and err_est <= 1e-5, blocking 2D diagonal spectral zeros where FP32 vertical
-//     tap synthesis (kh in {3,5,7}) amplifies DFT rounding while admitting normal random-kernel
-//     tails (~1e-6..3e-6).
+//   - HR Alias/Spatial paths (which use adaptive ~48-bit df64 vertical tap synthesis for odd
+//     kh in {3,5,7} and FP64 synthesis for even kh) are admitted iff their direct analytical
+//     DFT-rounding bound (l1_k * 2^-48) / (gx * (d_hat + lam)) stays <= 1e-5 (rejects NaN/Inf).
 inline constexpr float kForm1MaxErrBound = 1.0e-6f;
 inline constexpr float kHrFallbackMaxErr = 1.0e-5f;
-inline constexpr double kHrFallbackMinEps = 1.0e-5;
 
-inline bool hr_fallback_numerically_safe(float err_est, double eps) {
-    return (eps >= kHrFallbackMinEps) &&
-           (err_est >= 0.0f) && (err_est <= kHrFallbackMaxErr);
+inline bool hr_fallback_numerically_safe(float err_hr) {
+    return (err_hr >= 0.0f) && (err_hr <= kHrFallbackMaxErr);
 }
 
 enum class PolyTrainRecompute : int {

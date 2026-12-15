@@ -47,7 +47,7 @@ cudaError_t launch_build_num_den(
     const float *weight, const float *bias, double eps,
     float2 *num_out, float *dhat_out, float *max_err_est_out,
     int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
-    bool col_major, cudaStream_t stream);
+    bool col_major, cudaStream_t stream, float *max_hr_err_out = nullptr);
 
 cudaError_t launch_fwd_spectral_solve(
     const float2 *Y_spec, const float2 *num, const float *dhat,
