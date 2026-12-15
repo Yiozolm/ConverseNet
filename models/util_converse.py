@@ -385,7 +385,10 @@ class Converse2D(nn.Module):
                   and ((not differentiable and self.scale in (2, 3, 4)
                         and (x.dtype == torch.float32
                              or (not torch.is_grad_enabled() and self.scale in (2, 3))))
-                       or (self.scale in (2, 3)
+                       or (differentiable and self.scale in (2, 3, 4)
+                           and hasattr(torch.ops.converse2d, "_training_path")
+                           and torch.ops.converse2d._training_path() != "full")
+                       or (not differentiable and self.scale in (2, 3)
                            and hasattr(torch.ops.converse2d, "_training_path")
                            and torch.ops.converse2d._training_path() != "full"))):
                 out = torch.ops.converse2d._nearest_forward(
