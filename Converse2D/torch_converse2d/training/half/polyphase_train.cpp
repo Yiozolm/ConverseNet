@@ -28,11 +28,11 @@ using converse2d::inference::NearestTrainPlan;
 using converse2d::inference::NearestTrainProblem;
 using converse2d::inference::PolyTrainRecompute;
 
-// Unified first-principles FP32 forward/backward error ceiling matching inference
-// (polyphase_inference.cpp). Form 1 is admitted iff max_err_est <= 1e-6; otherwise
-// (and during CUDA Graph capture for zero D2H sync) we route to Form 2b training.
-constexpr float kForm1MaxErrBound = 1.0e-6f;
-constexpr size_t kNumFwdInputs = 10;
+// Unified condition-aware FP32 error gates (kForm1MaxErrBound = 1e-6,
+// hr_fallback_numerically_safe) are shared with inference in cost_model.h.
+using converse2d::inference::hr_fallback_numerically_safe;
+using converse2d::inference::kForm1MaxErrBound;
+constexpr size_t kNumFwdInputs = 14;
 
 enum class PolyTrainMode : int64_t {
     Auto = 0,
@@ -73,14 +73,27 @@ int query_recompute_override() {
     return -1;
 }
 
+int query_chunk_override(const char *name) {
+    const char *env = std::getenv(name);
+    if (!env || !env[0]) return 0;
+    const int v = std::atoi(env);
+    return v > 0 ? v : 0;
+}
+
 int balance_chunk(int planes, int max_chunk) {
     const int cap = std::clamp(max_chunk, 1, std::max(1, planes));
     const int nchunks = (planes + cap - 1) / cap;
     return (planes + nchunks - 1) / nchunks;
 }
 
-int choose_form2b_chunk(int planes, int64_t bytes_per_plane, int s2, int dev) {
+int choose_form2b_chunk(int planes, int64_t bytes_per_plane, int s2, int dev,
+                        const char *env_name = nullptr) {
     const int max_grid = std::max(1, 65535 / std::max(1, s2));
+    if (env_name) {
+        const int ov = query_chunk_override(env_name);
+        if (ov > 0)
+            return std::clamp(ov, 1, std::min(planes, max_grid));
+    }
     int l2_bytes = 0;
     cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
     if (l2_bytes <= 0 || bytes_per_plane <= 0)
@@ -122,7 +135,9 @@ class PolyphaseNearestTrain
                           Tensor x, Tensor weight, Tensor bias,
                           int64_t scale, double eps, bool dx_train,
                           int64_t mode_int, int64_t recompute_int,
-                          int64_t chunk_fwd_hint, int64_t chunk_bwd_hint) {
+                          int64_t chunk_fwd_hint, int64_t chunk_bwd_hint,
+                          int64_t chunk_f2b_fwd_hint, int64_t chunk_f2b_bwd_hint,
+                          Tensor prebuilt_num, Tensor prebuilt_dhat) {
         c10::cuda::CUDAGuard guard(x.device());
         const int dev = x.get_device();
         auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
@@ -159,25 +174,31 @@ class PolyphaseNearestTrain
         bool use_form2b = (mode == PolyTrainMode::ForceForm2b) || capturing;
         Tensor num, dhat;
         if (!use_form2b) {
-            num = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, y.options().dtype(at::kComplexFloat));
-            dhat = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, y.options());
-            if (mode == PolyTrainMode::ForceForm1) {
-                C10_CUDA_CHECK(poly_train_detail::launch_build_num_den(
-                    w.data_ptr<float>(), b.data_ptr<float>(), eps,
-                    reinterpret_cast<float2 *>(num.data_ptr()), dhat.data_ptr<float>(), nullptr,
-                    C, H, W, kb, kc, kh, kw, s, use_dx, stream));
+            if (prebuilt_num.defined() && prebuilt_num.numel() > 0 &&
+                prebuilt_dhat.defined() && prebuilt_dhat.numel() > 0) {
+                num = prebuilt_num;
+                dhat = prebuilt_dhat;
             } else {
-                auto err_t = at::zeros({1}, y.options());
-                C10_CUDA_CHECK(poly_train_detail::launch_build_num_den(
-                    w.data_ptr<float>(), b.data_ptr<float>(), eps,
-                    reinterpret_cast<float2 *>(num.data_ptr()), dhat.data_ptr<float>(),
-                    err_t.data_ptr<float>(),
-                    C, H, W, kb, kc, kh, kw, s, use_dx, stream));
-                const float err_est = err_t.item<float>();
-                if (!std::isfinite(err_est) || err_est > kForm1MaxErrBound) {
-                    use_form2b = true;
-                    num = Tensor();
-                    dhat = Tensor();
+                num = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, y.options().dtype(at::kComplexFloat));
+                dhat = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, y.options());
+                if (mode == PolyTrainMode::ForceForm1) {
+                    C10_CUDA_CHECK(poly_train_detail::launch_build_num_den(
+                        w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                        reinterpret_cast<float2 *>(num.data_ptr()), dhat.data_ptr<float>(), nullptr,
+                        C, H, W, kb, kc, kh, kw, s, use_dx, stream));
+                } else {
+                    auto err_t = at::zeros({1}, y.options());
+                    C10_CUDA_CHECK(poly_train_detail::launch_build_num_den(
+                        w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                        reinterpret_cast<float2 *>(num.data_ptr()), dhat.data_ptr<float>(),
+                        err_t.data_ptr<float>(),
+                        C, H, W, kb, kc, kh, kw, s, use_dx, stream));
+                    const float err_est = err_t.item<float>();
+                    if (!std::isfinite(err_est) || err_est > kForm1MaxErrBound) {
+                        use_form2b = true;
+                        num = Tensor();
+                        dhat = Tensor();
+                    }
                 }
             }
         }
@@ -189,10 +210,15 @@ class PolyphaseNearestTrain
             y.options());
 
         if (use_form2b) {
+            const int max_grid = std::max(1, 65535 / std::max(1, s2));
+            const int f2b_ov_f = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_FWD");
             if (use_dx) {
                 const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * ((save_y ? 1 : 2) + 2 * s2) +
                                     static_cast<int64_t>(H) * W * 4 * s2;
-                const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
+                const int req = f2b_ov_f > 0 ? f2b_ov_f : static_cast<int>(chunk_f2b_fwd_hint);
+                const int chunk = req > 0
+                    ? std::clamp(req, 1, std::min(planes, max_grid))
+                    : choose_form2b_chunk(planes, bpp, s2, dev);
                 if (save_y)
                     Y_spec = at::empty({B, C, WH, H}, y.options().dtype(at::kComplexFloat));
                 auto Y_chunk = save_y ? Tensor() : at::empty({chunk, WH, H}, y.options().dtype(at::kComplexFloat));
@@ -229,7 +255,10 @@ class PolyphaseNearestTrain
             } else {
                 const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (s2 + (save_y ? 0 : 1)) +
                                     static_cast<int64_t>(H) * W * 4 * s2;
-                const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
+                const int req = f2b_ov_f > 0 ? f2b_ov_f : static_cast<int>(chunk_f2b_fwd_hint);
+                const int chunk = req > 0
+                    ? std::clamp(req, 1, std::min(planes, max_grid))
+                    : choose_form2b_chunk(planes, bpp, s2, dev);
                 if (save_y)
                     Y_spec = converse2d::runtime::own_rfft2(y);
                 auto y_flat = save_y ? Tensor() : y.view({planes, 1, H, W});
@@ -256,8 +285,11 @@ class PolyphaseNearestTrain
             ctx->save_for_backward({x, weight, bias, Tensor(), save_y ? Y_spec : Tensor(), Tensor(), Tensor()});
         } else {
             if (use_dx) {
-                const int chunk = std::clamp<int>(
-                    static_cast<int>(chunk_fwd_hint > 0 ? chunk_fwd_hint : planes), 1, planes);
+                const int ov_f = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_FWD");
+                const int chunk = ov_f > 0
+                    ? std::clamp(ov_f, 1, planes)
+                    : std::clamp<int>(
+                        static_cast<int>(chunk_fwd_hint > 0 ? chunk_fwd_hint : planes), 1, planes);
                 if (save_y)
                     Y_spec = at::empty({B, C, WH, H}, y.options().dtype(at::kComplexFloat));
                 if (save_z)
@@ -318,6 +350,7 @@ class PolyphaseNearestTrain
         ctx->saved_data["dx_train"] = use_dx;
         ctx->saved_data["use_form2b"] = use_form2b;
         ctx->saved_data["chunk_bwd"] = chunk_bwd_hint;
+        ctx->saved_data["chunk_f2b_bwd"] = chunk_f2b_bwd_hint;
         return out;
     }
 
@@ -331,6 +364,7 @@ class PolyphaseNearestTrain
         const bool use_dx = ctx->saved_data["dx_train"].toBool();
         const bool use_form2b = ctx->saved_data["use_form2b"].toBool();
         const int64_t chunk_bwd_hint = ctx->saved_data["chunk_bwd"].toInt();
+        const int64_t chunk_f2b_bwd_hint = ctx->saved_data["chunk_f2b_bwd"].toInt();
 
         c10::cuda::CUDAGuard guard(x.device());
         torch::autograd::variable_list result(kNumFwdInputs);
@@ -411,12 +445,17 @@ class PolyphaseNearestTrain
             const bool has_saved_y = saved_Y.defined();
             const bool recomp_y = need_kb && !has_saved_y;
             Tensor y_contig = recomp_y ? x.resolve_neg().contiguous() : Tensor();
+            const int max_grid = std::max(1, 65535 / std::max(1, s2));
+            const int f2b_ov_b = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_BWD");
 
             if (use_dx) {
                 const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (2 * s2 + (need_y ? 2 : 0) + (recomp_y ? 1 : 0)) +
                                     static_cast<int64_t>(H) * W * 4 * s2 +
                                     (need_k ? static_cast<int64_t>(H) * WH * 16 : 0);
-                const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
+                const int req = f2b_ov_b > 0 ? f2b_ov_b : static_cast<int>(chunk_f2b_bwd_hint);
+                const int chunk = req > 0
+                    ? std::clamp(req, 1, std::min(planes, max_grid))
+                    : choose_form2b_chunk(planes, bpp, s2, dev);
                 auto g_phases = at::empty({chunk, s2, H, W}, w.options());
                 auto g_row_spec = at::empty({chunk, s2, H, WH}, w.options().dtype(at::kComplexFloat));
                 auto G_col_spec = at::empty({chunk, s2, WH, H}, w.options().dtype(at::kComplexFloat));
@@ -483,7 +522,10 @@ class PolyphaseNearestTrain
                 const int64_t bpp = static_cast<int64_t>(H) * WH * 8 * (s2 + (need_y ? 1 : 0) + (recomp_y ? 1 : 0)) +
                                     static_cast<int64_t>(H) * W * 4 * s2 +
                                     (need_k ? static_cast<int64_t>(H) * WH * 16 : 0);
-                const int chunk = choose_form2b_chunk(planes, bpp, s2, dev);
+                const int req = f2b_ov_b > 0 ? f2b_ov_b : static_cast<int>(chunk_f2b_bwd_hint);
+                const int chunk = req > 0
+                    ? std::clamp(req, 1, std::min(planes, max_grid))
+                    : choose_form2b_chunk(planes, bpp, s2, dev);
                 auto dy_flat = need_y ? dy.view({planes, H, W}) : Tensor();
                 auto y_flat = recomp_y ? y_contig.view({planes, 1, H, W}) : Tensor();
                 for (int off = 0; off < planes; off += chunk) {
@@ -557,8 +599,11 @@ class PolyphaseNearestTrain
             if (use_dx) {
                 const bool need_recomp_fwd = need_recomp_y || need_recomp_z;
                 Tensor y_contig = need_recomp_fwd ? x.resolve_neg().contiguous() : Tensor();
-                const int chunk = std::clamp<int>(
-                    static_cast<int>(chunk_bwd_hint > 0 ? chunk_bwd_hint : planes), 1, planes);
+                const int ov_b = query_chunk_override("CONVERSE2D_POLYPHASE_TRAIN_CHUNK_BWD");
+                const int chunk = ov_b > 0
+                    ? std::clamp(ov_b, 1, planes)
+                    : std::clamp<int>(
+                        static_cast<int>(chunk_bwd_hint > 0 ? chunk_bwd_hint : planes), 1, planes);
                 auto spec = at::empty({chunk, H, WH}, w.options().dtype(at::kComplexFloat));
                 auto dz_chunk = at::empty({chunk, H, W}, w.options());
                 auto Y_chunk = need_recomp_y ? at::empty({chunk, WH, H}, w.options().dtype(at::kComplexFloat)) : Tensor();
@@ -681,7 +726,11 @@ class PolyphaseNearestTrain
 at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
                                    at::Tensor bias, int64_t scale,
                                    double eps, bool dx_train,
-                                   int fallback_kind, int64_t alias_groups) {
+                                   bool alias_eligible, bool safe_spatial,
+                                   int64_t alias_groups,
+                                   int *chosen_fallback_out) {
+    if (chosen_fallback_out)
+        *chosen_fallback_out = -1;
     if (!x.is_cuda() || x.scalar_type() != at::kFloat ||
         weight.scalar_type() != at::kFloat || bias.scalar_type() != at::kFloat)
         return Tensor();
@@ -695,12 +744,13 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
     const PolyTrainMode mode = query_poly_train_mode();
     if (mode == PolyTrainMode::Off)
         return Tensor();
-    if (mode == PolyTrainMode::Auto) {
-        if (const char *alias_env = std::getenv("CONVERSE2D_ALIAS_COLUMN_TRAIN")) {
-            if ((alias_env[0] == '0' || alias_env[0] == '1') && alias_env[1] == '\0')
-                return Tensor();
-        }
+    int alias_env_ov = -1;
+    if (const char *alias_env = std::getenv("CONVERSE2D_ALIAS_COLUMN_TRAIN")) {
+        if (alias_env[0] == '0' && alias_env[1] == '\0') alias_env_ov = 0;
+        else if (alias_env[0] == '1' && alias_env[1] == '\0') alias_env_ov = 1;
     }
+    if (mode == PolyTrainMode::Auto && alias_env_ov >= 0)
+        return Tensor();
 
     const int dev = x.get_device();
     const bool use_dx = dx_train && poly_train_detail::dx_train_supported(
@@ -708,25 +758,82 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
     const bool capturing = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=
                            c10::cuda::CaptureStatus::None;
     const bool need_kb = weight.requires_grad() || bias.requires_grad();
-    const auto fb = (fallback_kind == 0)
-        ? NearestTrainFallback::AliasNearest
-        : (fallback_kind == 1 ? NearestTrainFallback::SpatialNearest
-                              : NearestTrainFallback::AtenHalfSolve);
     const NearestTrainPlan plan = converse2d::inference::plan_nearest_train(NearestTrainProblem{
         dev, B, C, H, W, scale, kb, kc, static_cast<int>(kh), static_cast<int>(kw),
-        use_dx, capturing, need_kb, fb, alias_groups});
+        use_dx, capturing, need_kb,
+        alias_eligible, safe_spatial, alias_env_ov == 1, alias_env_ov == 0, alias_groups});
 
-    if (mode == PolyTrainMode::Auto && !plan.use_polyphase)
+    if (mode == PolyTrainMode::Auto && !plan.use_polyphase) {
+        if (chosen_fallback_out)
+            *chosen_fallback_out = static_cast<int>(plan.fallback_path);
         return Tensor();
+    }
 
     const int rec_ov = query_recompute_override();
-    const int64_t rec_int = (rec_ov >= 0) ? rec_ov : static_cast<int64_t>(plan.recompute);
-    const int64_t cb_hint = (rec_ov >= 1 && plan.recompute == PolyTrainRecompute::SaveAll)
-        ? balance_chunk(static_cast<int>(B * C), std::max<int>(1, static_cast<int>(plan.chunk_bwd) / 2))
-        : plan.chunk_bwd;
+    const int64_t rec_int = (rec_ov >= 0 && rec_ov <= 2)
+        ? static_cast<int64_t>(rec_ov)
+        : static_cast<int64_t>(plan.recompute);
+    const int64_t cf_hint = plan.chunk_fwd_by_rec[rec_int];
+    const int64_t cb_hint = plan.chunk_bwd_by_rec[rec_int];
+
+    // Two-stage risk-aware selection in Auto eager mode:
+    //   Stage 1 (above): O(1) cached cost model confirms Form 1 (incl. gate sync) beats fallback.
+    //   Stage 2 (here): build (num, dhat) once and evaluate err_est <= kForm1MaxErrBound (1e-6).
+    //     - If admitted, pass prebuilt (num, dhat) straight into Form 1 (zero duplicate work).
+    //     - If rejected, choose argmin remaining cost between Form 2b and the best fallback
+    //       ONLY when hr_fallback_numerically_safe(err_est, eps) holds (blocking 2D spectral
+    //       zeros where FP32 vertical tap synthesis amplifies rounding).
+    if (mode == PolyTrainMode::Auto && !capturing) {
+        c10::cuda::CUDAGuard guard(x.device());
+        auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+        Tensor num, dhat;
+        float err_est = 0.0f;
+        {
+            at::NoGradGuard no_grad;
+            auto w = weight.resolve_neg().contiguous();
+            auto b = bias.resolve_neg().contiguous();
+            const int64_t WH = W / 2 + 1;
+            num = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, x.options().dtype(at::kComplexFloat));
+            dhat = at::empty({kb, kc, use_dx ? WH : H, use_dx ? H : WH}, x.options());
+            auto err_t = at::zeros({1}, x.options());
+            C10_CUDA_CHECK(poly_train_detail::launch_build_num_den(
+                w.data_ptr<float>(), b.data_ptr<float>(), eps,
+                reinterpret_cast<float2 *>(num.data_ptr()), dhat.data_ptr<float>(),
+                err_t.data_ptr<float>(),
+                static_cast<int>(C), static_cast<int>(H), static_cast<int>(W),
+                static_cast<int>(kb), static_cast<int>(kc),
+                static_cast<int>(kh), static_cast<int>(kw),
+                static_cast<int>(scale), use_dx, stream));
+            err_est = err_t.item<float>();
+        }
+        if (std::isfinite(err_est) && err_est <= kForm1MaxErrBound) {
+            return PolyphaseNearestTrain::apply(
+                x, weight, bias, scale, eps, dx_train,
+                static_cast<int64_t>(PolyTrainMode::Auto), rec_int,
+                cf_hint, cb_hint, plan.chunk_f2b_fwd, plan.chunk_f2b_bwd,
+                num, dhat);
+        }
+        num = Tensor();
+        dhat = Tensor();
+        if (hr_fallback_numerically_safe(err_est, eps) && plan.fallback_us < plan.poly_f2b_us) {
+            if (chosen_fallback_out)
+                *chosen_fallback_out = static_cast<int>(plan.fallback_path);
+            return Tensor();
+        }
+        auto empty_t = at::empty({0}, x.options());
+        return PolyphaseNearestTrain::apply(
+            x, weight, bias, scale, eps, dx_train,
+            static_cast<int64_t>(PolyTrainMode::ForceForm2b), rec_int,
+            cf_hint, cb_hint, plan.chunk_f2b_fwd, plan.chunk_f2b_bwd,
+            empty_t, empty_t);
+    }
+
+    auto empty_t = at::empty({0}, x.options());
     return PolyphaseNearestTrain::apply(
         x, weight, bias, scale, eps, dx_train,
-        static_cast<int64_t>(mode), rec_int, plan.chunk_fwd, cb_hint);
+        static_cast<int64_t>(mode), rec_int,
+        cf_hint, cb_hint, plan.chunk_f2b_fwd, plan.chunk_f2b_bwd,
+        empty_t, empty_t);
 }
 
 } // namespace converse2d::half_training

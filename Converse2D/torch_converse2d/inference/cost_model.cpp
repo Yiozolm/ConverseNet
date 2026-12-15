@@ -51,10 +51,18 @@ constexpr double kFftEff = 0.20;
 constexpr double kL2BytesPerCycleSm = 24.0;
 constexpr double kDedicatedDualPipeFactor = 1.35;
 constexpr double kLaunchUs = 3.50;
+// Hardware CUDA Graph replay launch overhead; decision-invariant across [0.4, 1.5] us.
+constexpr double kLaunchGraphUs = 0.80;
 constexpr double kPersistSetupUs = 3.0;
+// Dense FP64 FMA loops without FFT shuffles achieve ~2x kFftEff pipe utilization.
+constexpr double kFp64DensePipeMult = 2.0;
 // Blocking D2H error-gate readback (err_t.item()) plus pipeline-drain latency
-// for Polyphase Form 1 training; decision-invariant across [25, 65] us on sm_80/90/120.
-constexpr double kGateSyncUs = 40.0;
+// for Polyphase Form 1 training; calibrated on bare-metal/WDDM/datacenter plateau [44, 66] us.
+constexpr double kGateSyncUs = 50.0;
+// Dual-objective training recomputation thresholds: switch Form 1 to RecomputeYZ when saved
+// LR activations spill L2 below kRecompL2HitThresh and predicted overhead stays within 5%.
+constexpr double kRecompL2HitThresh = 0.65;
+constexpr double kRecompTol = 1.05;
 constexpr size_t kMaxPlanCacheEntries = 512;
 
 struct HwRates {
@@ -234,8 +242,8 @@ StageOcc resolve_stage_occ(const runtime::HardwareProfile &hw,
 }
 
 double mem_stage_us(double d_bytes, double a_bytes, double comp_us, const HwRates &hw,
-                    double launches = 1.0) {
-    return launches * kLaunchUs +
+                    double launches = 1.0, double launch_us = kLaunchUs) {
+    return launches * launch_us +
            std::max({d_bytes / hw.b_dram_bp_us, a_bytes / hw.b_l2_bp_us, comp_us});
 }
 
@@ -384,8 +392,10 @@ std::vector<int64_t> candidate_chunks(int64_t planes, int64_t plane_bytes,
                                       int64_t persist_bytes, int64_t io_plane_bytes,
                                       int64_t groups, int sm_count, int r_col,
                                       const runtime::HardwareProfile &hw,
-                                      bool allow_persist) {
-    const int64_t cap_planes = std::min(planes, ff::kMaxGridY);
+                                      bool allow_persist,
+                                      int64_t cap_override = 0) {
+    const int64_t grid_cap = (cap_override > 0) ? std::min(ff::kMaxGridY, cap_override) : ff::kMaxGridY;
+    const int64_t cap_planes = std::min(planes, grid_cap);
     std::vector<int64_t> chunks;
     chunks.reserve(16);
     auto add = [&](int64_t c) {
@@ -926,7 +936,8 @@ AliasPlan solve_alias_mixed(const AliasProblem &prob, const runtime::HardwarePro
 NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
                                     const polyphase_detail::PolyStageAttrs &pa,
                                     const runtime::HardwareProfile &hw,
-                                    const HwRates &rates) {
+                                    const HwRates &rates,
+                                    double launch_us = kLaunchUs) {
     const int64_t H = prob.H, W = prob.W, s = prob.scale;
     const int64_t WH = W / 2 + 1;
     const int64_t planes = prob.B * prob.C;
@@ -971,7 +982,7 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
                                 (factorized ? 64.0 : 52.0);
     const double col_bars = 5.0 + (factorized ? 8.0 : 0.0);
     const int64_t sr_tiles_pp = ceil_div_i64(W, 32) * ceil_div_i64(H, 8);
-    const int64_t total_taps = (s == 2) ? 49 : ((s == 3) ? 81 : 64);
+    const int64_t total_taps = static_cast<int64_t>(prob.kh) * static_cast<int64_t>(prob.kw);
     const int64_t z_loads = (s == 2) ? 16 : ((s == 3) ? 9 : 4);
     const int64_t zh_zw = (s == 4) ? (9 * 33) : (11 * 35);
     const double sr_cta_flops = 256.0 * (2.0 * static_cast<double>(total_taps) + 16.0);
@@ -1001,17 +1012,17 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
             const double t1_c = wave_compute_us(
                 ceil_div_i64(cj_i * H, row_f), occ_r2c.r, occ_r2c.warps,
                 row_cta_flops, row_cta_smem, 2.0, rates);
-            tot += mem_stage_us(cj * (v_y + miss * v_spec), cj * (v_y + v_spec), t1_c, rates);
+            tot += mem_stage_us(cj * (v_y + miss * v_spec), cj * (v_y + v_spec), t1_c, rates, 1.0, launch_us);
 
             const double t2_c = wave_compute_us(
                 cj_i * col_groups, occ_col.r, occ_col.warps,
                 col_cta_flops, col_cta_smem, col_bars, rates);
-            tot += mem_stage_us(cj * miss * 2.0 * v_spec + g_dr, cj * 2.0 * v_spec + g_l2, t2_c, rates);
+            tot += mem_stage_us(cj * miss * 2.0 * v_spec + g_dr, cj * 2.0 * v_spec + g_l2, t2_c, rates, 1.0, launch_us);
 
             const double t3_c = wave_compute_us(
                 ceil_div_i64(cj_i * H, row_f), occ_c2r.r, occ_c2r.warps,
                 row_cta_flops, row_cta_smem, 2.0, rates);
-            tot += mem_stage_us(cj * miss * (v_spec + v_z), cj * (v_spec + v_z), t3_c, rates);
+            tot += mem_stage_us(cj * miss * (v_spec + v_z), cj * (v_spec + v_z), t3_c, rates, 1.0, launch_us);
 
             // Stage 4 is a barrier-separated 2D stencil (halo loads -> __syncthreads() ->
             // SMEM/FMA stencil -> HR writes), so memory & compute partially serialize (smooth hypot roofline).
@@ -1022,7 +1033,7 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
                 sr_cta_flops, sr_cta_smem, sr_bars, rates);
             const double d4_us = (cj * (v_out + miss * halo_z * v_z + miss_y_sr * v_y)) / rates.b_dram_bp_us;
             const double l4_us = (cj * (v_out + halo_z * v_z + v_y)) / rates.b_l2_bp_us;
-            tot += kLaunchUs + std::hypot(std::max(d4_us, l4_us), t4_c);
+            tot += launch_us + std::hypot(std::max(d4_us, l4_us), t4_c);
         }
         if (tot < best.pred_us) {
             best.chunk = ch;
@@ -1035,7 +1046,8 @@ NearestFp32Plan eval_poly_form1_hot(const NearestFp32Problem &prob,
 NearestFp32Plan eval_poly_form2b_cold(const NearestFp32Problem &prob,
                                       const polyphase_detail::PolyStageAttrs &pa,
                                       const runtime::HardwareProfile &hw,
-                                      const HwRates &rates) {
+                                      const HwRates &rates,
+                                      double launch_us = kLaunchUs) {
     const int64_t H = prob.H, W = prob.W, s = prob.scale;
     const int64_t WH = W / 2 + 1;
     const int64_t planes = prob.B * prob.C;
@@ -1070,9 +1082,10 @@ NearestFp32Plan eval_poly_form2b_cold(const NearestFp32Problem &prob,
     const double r2c_cta_flops = static_cast<double>(row_f) * (row_folded ? r2c_fft_flops(W) : c2c_fft_flops(W));
     const double r2c_cta_smem = static_cast<double>(row_f) * static_cast<double>(W) * (row_folded ? 8.0 : 16.0);
     const double col_fft_flops = static_cast<double>(1 + s2) * c2c_fft_flops(H) * (factorized ? 1.35 : 1.0);
+    // 49-bit df64 (double-float pair) phase DFT in poly_col_form2b_cold_kernel.
     const double dft_flops =
-        static_cast<double>(H) * (static_cast<double>(s2) * 20.0 + 90.0) +
-        static_cast<double>(s2 * prob.kh * prob.kw) * 16.0;
+        static_cast<double>(H) * (static_cast<double>(s2) * 40.0 + 180.0) +
+        static_cast<double>(s2 * prob.kh * prob.kw) * 32.0;
     const double col_cta_flops = static_cast<double>(col_f) * (col_fft_flops + dft_flops);
     const double col_cta_smem =
         static_cast<double>(1 + s2) * static_cast<double>(H) * static_cast<double>(col_f) *
@@ -1095,17 +1108,17 @@ NearestFp32Plan eval_poly_form2b_cold(const NearestFp32Problem &prob,
             const double t1_c = wave_compute_us(
                 ceil_div_i64(cj_i * H, row_f), occ_r2c.r, occ_r2c.warps,
                 r2c_cta_flops, r2c_cta_smem, 2.0, rates);
-            tot += mem_stage_us(cj * (v_y + miss * v_in), cj * (v_y + v_in), t1_c, rates);
+            tot += mem_stage_us(cj * (v_y + miss * v_in), cj * (v_y + v_in), t1_c, rates, 1.0, launch_us);
 
             const double t2_c = wave_compute_us(
                 cj_i * col_groups, occ_col.r, occ_col.warps,
                 col_cta_flops, col_cta_smem, col_bars, rates);
-            tot += mem_stage_us(cj * miss * (v_in + v_ph), cj * (v_in + v_ph), t2_c, rates);
+            tot += mem_stage_us(cj * miss * (v_in + v_ph), cj * (v_in + v_ph), t2_c, rates, 1.0, launch_us);
 
             const double t3_c = wave_compute_us(
                 cj_i * H * s, occ_c2r.r, occ_c2r.warps,
                 c2r_cta_flops, c2r_cta_smem, 3.0, rates);
-            tot += mem_stage_us(cj * (v_out + miss * (v_ph + v_y)), cj * (v_out + v_ph + v_y), t3_c, rates);
+            tot += mem_stage_us(cj * (v_out + miss * (v_ph + v_y)), cj * (v_out + v_ph + v_y), t3_c, rates, 1.0, launch_us);
         }
         if (tot < best.pred_us) {
             best.chunk = ch;
@@ -1115,52 +1128,77 @@ NearestFp32Plan eval_poly_form2b_cold(const NearestFp32Problem &prob,
     return best;
 }
 
+ThreePassBest eval_alias_nearest_fp32(const NearestFp32Problem &prob,
+                                      const runtime::HardwareProfile &hw,
+                                      const HwRates &rates) {
+    ThreePassBest out{};
+    out.chunk = prob.B * prob.C;
+    out.pred_us = std::numeric_limits<double>::infinity();
+    if (!prob.alias_eligible)
+        return out;
+    const int64_t Hs = prob.H * prob.scale, Ws = prob.W * prob.scale;
+    const int64_t groups = ff::alias_groups(Hs, Ws, prob.scale, /*nearest=*/true);
+    const int64_t smem = ff::alias_smem(Hs, Ws, prob.scale, /*nearest=*/true);
+    if (groups <= 0 || smem <= 0 || (hw.max_smem > 0 && smem > hw.max_smem))
+        return out;
+    const auto c2r_a = prob.hr_row_dx
+        ? row_tma::stage_attrs(prob.dev, Hs, Ws, MixedDtype::Float32, false, true)
+        : KernelStageAttrs{};
+    const auto col_a = ff::alias_column_stage_attrs(
+        prob.dev, Hs, prob.W, prob.scale, /*nearest=*/true, prob.kh, /*use_pdl=*/false);
+    ThreePassSpec spec = build_alias_three_pass_spec(
+        /*scaled=*/false, /*nearest=*/true, prob.hr_row_dx,
+        prob.H, prob.W, prob.scale, prob.B * prob.C, prob.C, prob.kh, /*io_bytes=*/4,
+        ff::pitch(Ws), groups,
+        resolve_stage_occ(hw, KernelStageAttrs{}, 2, 8),
+        resolve_stage_occ(hw, col_a, 2, 8),
+        resolve_stage_occ(hw, c2r_a, 2, 8));
+    // Strict FP32 needs neither an LR FP16->FP32 cast before cuFFT nor an HR
+    // FP32->FP16 output cast after C2R (even when hr_row_dx == false on non-TMA
+    // GPUs such as sm_75/80/89); nearest column solve also has no explicit-prior
+    // alias-coupling SMEM read and runs straight-line tap FMAs at ~2x FFT-shuffle efficiency.
+    spec.v_lr_f32 = 0.0;
+    spec.plane_bytes_i64 -= prob.H * prob.W * 4;
+    if (!prob.hr_row_dx) {
+        spec.fused_row_io = true;
+        spec.plane_bytes_i64 -= Hs * Ws * 4;
+        spec.v_io_tmp = 0.0;
+    }
+    const double f_cols = static_cast<double>(
+        spec.occ_col.rows_or_cols > 0 ? spec.occ_col.rows_or_cols
+                                      : static_cast<int>(prob.scale * 4));
+    spec.col_cta_smem = std::max(0.0, spec.col_cta_smem - 2.0 * static_cast<double>(prob.H) * f_cols * 12.0);
+    return optimize_three_pass(spec, hw, rates);
+}
+
 NearestFp32Plan solve_nearest_fp32(const NearestFp32Problem &prob,
                                    const runtime::HardwareProfile &hw,
                                    const HwRates &rates) {
     const auto pa = polyphase_detail::query_stage_attrs(
         static_cast<int>(prob.H), static_cast<int>(prob.W), static_cast<int>(prob.scale));
-    NearestFp32Plan best = eval_poly_form2b_cold(prob, pa, hw, rates);
+    // Keep path selection (and AliasNearest chunk, which keys cuFFT plans) unified
+    // with Eager so warmed CUDA Graph replays stay bit-identical without new plan creation.
+    NearestFp32Plan best = eval_poly_form2b_cold(prob, pa, hw, rates, kLaunchUs);
 
     if (prob.form1_eligible) {
-        const NearestFp32Plan f1 = eval_poly_form1_hot(prob, pa, hw, rates);
+        const NearestFp32Plan f1 = eval_poly_form1_hot(prob, pa, hw, rates, kLaunchUs);
         if (f1.pred_us < best.pred_us)
             best = f1;
     }
 
-    if (prob.alias_eligible) {
-        const int64_t Hs = prob.H * prob.scale, Ws = prob.W * prob.scale;
-        const int64_t groups = ff::alias_groups(Hs, Ws, prob.scale, /*nearest=*/true);
-        const int64_t smem = ff::alias_smem(Hs, Ws, prob.scale, /*nearest=*/true);
-        if (groups > 0 && smem > 0 && (hw.max_smem <= 0 || smem <= hw.max_smem)) {
-            const auto c2r_a = prob.hr_row_dx
-                ? row_tma::stage_attrs(prob.dev, Hs, Ws, MixedDtype::Float32, false, true)
-                : KernelStageAttrs{};
-            const auto col_a = ff::alias_column_stage_attrs(
-                prob.dev, Hs, prob.W, prob.scale, /*nearest=*/true, prob.kh, /*use_pdl=*/false);
-            ThreePassSpec spec = build_alias_three_pass_spec(
-                /*scaled=*/false, /*nearest=*/true, prob.hr_row_dx,
-                prob.H, prob.W, prob.scale, prob.B * prob.C, prob.C, prob.kh, /*io_bytes=*/4,
-                ff::pitch(Ws), groups,
-                resolve_stage_occ(hw, KernelStageAttrs{}, 2, 8),
-                resolve_stage_occ(hw, col_a, 2, 8),
-                resolve_stage_occ(hw, c2r_a, 2, 8));
-            // Strict FP32 LR input needs no FP16->FP32 cast before cuFFT; nearest
-            // column solve has no explicit-prior alias-coupling SMEM read and runs
-            // straight-line tap FMAs at ~2x FFT-shuffle issue efficiency.
-            spec.v_lr_f32 = 0.0;
-            spec.plane_bytes_i64 -= prob.H * prob.W * 4;
-            const double f_cols = static_cast<double>(
-                spec.occ_col.rows_or_cols > 0 ? spec.occ_col.rows_or_cols
-                                              : static_cast<int>(prob.scale * 4));
-            spec.col_cta_smem = std::max(0.0, spec.col_cta_smem - 2.0 * static_cast<double>(prob.H) * f_cols * 12.0);
-            const double solve_per_bin = 4.0 * static_cast<double>(prob.kh) + 42.0;
-            spec.col_cta_flops = std::max(0.0, spec.col_cta_flops - 0.5 * f_cols * static_cast<double>(Hs) * solve_per_bin);
-            const ThreePassBest ab = optimize_three_pass(spec, hw, rates);
-            if (ab.pred_us < best.pred_us) {
-                best = NearestFp32Plan{
-                    NearestFp32Path::AliasNearest, ab.chunk, ab.use_persist, ab.window_bytes, ab.pred_us};
-            }
+    const ThreePassBest ab = eval_alias_nearest_fp32(prob, hw, rates);
+    if (ab.pred_us < best.pred_us) {
+        best = NearestFp32Plan{
+            NearestFp32Path::AliasNearest, ab.chunk, ab.use_persist, ab.window_bytes, ab.pred_us};
+    }
+
+    // Pure-cuFFTDx polyphase paths are plane-independent (bit-exact across chunks) and
+    // create zero cuFFT plans, so under CUDA Graph capture re-optimize chunk at kLaunchGraphUs.
+    if (prob.capturing) {
+        if (best.path == NearestFp32Path::PolyForm1Hot) {
+            best = eval_poly_form1_hot(prob, pa, hw, rates, kLaunchGraphUs);
+        } else if (best.path == NearestFp32Path::PolyForm2bCold) {
+            best = eval_poly_form2b_cold(prob, pa, hw, rates, kLaunchGraphUs);
         }
     }
     return best;
@@ -1300,12 +1338,14 @@ double eval_alias_train_us(const NearestTrainProblem &prob,
     return tot;
 }
 
-double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRates &rates) {
+double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRates &rates,
+                                     double launch_us = kLaunchUs) {
     const int64_t H = prob.H, W = prob.W, s = prob.scale;
     const int64_t Hs = H * s, Ws = W * s;
     const double p = static_cast<double>(prob.B * prob.C);
     const int64_t lr_half = W / 2 + 1, hr_half = Ws / 2 + 1;
-    const double kbc = static_cast<double>(prob.kb * prob.kc);
+    const int64_t kbc_i = prob.kb * prob.kc;
+    const double kbc = static_cast<double>(kbc_i);
     const double v_lr = static_cast<double>(H * W * 4);
     const double v_hr = static_cast<double>(Hs * Ws * 4);
     const double v_fy = static_cast<double>(H * lr_half * 8);
@@ -1323,44 +1363,95 @@ double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRa
 
     const double mf = 1.0 - l2_hit_fraction(p * (2.5 * v_fy + v_fz) + v_k, p * (v_lr + v_hr), false, rates);
     const double mk = 1.0 - l2_hit_fraction(v_k, p * v_hr, false, rates);
-    // half_psf_kernels.cu: kh in {3,5,7} uses FP32 symmetric synthesis; general kh uses complex<double> r64.
+    // half_psf_kernels.cu: kh in {3,5,7} uses FP32 symmetric synthesis + 32x4 coalesced adjoint;
+    // general kh uses complex<double> r64/s (16 B/elem reads) with kh-pass general adjoint.
     const bool odd_psf = (prob.kh == 3 || prob.kh == 5 || prob.kh == 7);
-    const double psf_bins = kbc * static_cast<double>(Hs * hr_half);
-    const double psf_f_c = odd_psf
-        ? std::max(psf_bins * (6.0 * prob.kh) / (rates.sm * rates.sm_fft_flops_per_us),
-                   kbc * static_cast<double>(hr_half * prob.kh * prob.kw) * 4.0 / (rates.sm * rates.sm_fp64_flops_per_us))
-        : (psf_bins * (6.0 * prob.kh) / (rates.sm * rates.sm_fp64_flops_per_us));
-    const double psf_b_c = odd_psf
-        ? (psf_bins * (10.0 * prob.kh) / (rates.sm * rates.sm_fft_flops_per_us))
-        : (psf_bins * (8.0 * prob.kh) / (rates.sm * rates.sm_fp64_flops_per_us));
+    const int64_t psf_bins_i = kbc_i * Hs * hr_half;
+    const double psf_bins = static_cast<double>(psf_bins_i);
+    const double kh_d = static_cast<double>(prob.kh);
+    const double kw_d = static_cast<double>(prob.kw);
+    double psf_f_us = 0.0, psf_b_us = 0.0;
+    if (odd_psf) {
+        const double t_prep = wave_compute_us(
+            ceil_div_i64(kbc_i * hr_half, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
+            256.0 * kh_d * kw_d * 4.0 / kFp64DensePipeMult);
+        const double t_syn = wave_compute_us(
+            ceil_div_i64(psf_bins_i, 256), 4, 8, 256.0 * 10.0 * kh_d, 0.0, 0.0, rates);
+        psf_f_us = mem_stage_us(mk * v_k, v_k + psf_bins * kh_d * 4.0, t_prep + t_syn, rates, 2.0, launch_us);
+        if (prob.need_kb) {
+            // psf_sym_adjoint_u: grid(ceil(wh/32), ceil(kbc/4)), block(32, 4); each warp walks
+            // Hs rows strided by wh (non-pow2 -> 2 cache lines/load), latency-bound at low CTA counts.
+            const int64_t adj_ctas = ceil_div_i64(hr_half, 32) * ceil_div_i64(kbc_i, 4);
+            const double t_adj_u = wave_compute_us(
+                adj_ctas, 2, 4, 128.0 * static_cast<double>(Hs) * (4.0 * kh_d + 8.0), 0.0,
+                static_cast<double>(Hs) * 320.0 / 32.0, rates);
+            // psf_adjoint_v_and_bias: tiny grid(ceil((kbc*kh*kw + C)/128)), underfills wide GPUs.
+            const int64_t v_ctas = ceil_div_i64(kbc_i * prob.kh * prob.kw + prob.C, 128);
+            const double t_adj_v = wave_compute_us(
+                v_ctas, 2, 4, 0.0, 0.0, static_cast<double>(hr_half) * 24.0 / 32.0, rates, 0,
+                128.0 * static_cast<double>(hr_half) * 10.0 / kFp64DensePipeMult);
+            psf_b_us = mem_stage_us(mk * v_k, v_k * 2.0, t_adj_u, rates, 1.0, launch_us) +
+                       mem_stage_us(0.0, static_cast<double>(kbc_i * prob.kh * hr_half * 16), t_adj_v, rates, 1.0, launch_us);
+        }
+    } else {
+        const double v_s64 = static_cast<double>(kbc_i * prob.kh * hr_half * 16);
+        const double v_r64 = static_cast<double>(prob.kh * Hs * 16);
+        const double t_prep = wave_compute_us(
+            ceil_div_i64(kbc_i * prob.kh * hr_half, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
+            256.0 * kw_d * 8.0 / kFp64DensePipeMult);
+        const double t_syn = wave_compute_us(
+            ceil_div_i64(psf_bins_i, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
+            256.0 * kh_d * 8.0 / kFp64DensePipeMult);
+        const double l2_syn = v_k + v_s64 + v_r64 + psf_bins * kh_d * 32.0;
+        const double dr_syn = mk * v_k + (1.0 - l2_hit_fraction(v_s64 + v_r64, v_k, false, rates)) * (v_s64 + v_r64);
+        psf_f_us = mem_stage_us(dr_syn, l2_syn, t_prep + t_syn, rates, 2.0, launch_us);
+        if (prob.need_kb) {
+            const int64_t adj_ctas = ceil_div_i64(kbc_i * prob.kh * hr_half, 256);
+            const double t_adj_u = wave_compute_us(
+                adj_ctas, 2, 8, 0.0, 0.0, static_cast<double>(Hs) * 80.0 / 32.0, rates, 0,
+                256.0 * static_cast<double>(Hs) * 8.0 / kFp64DensePipeMult);
+            const int64_t v_ctas = ceil_div_i64(kbc_i * prob.kh * prob.kw + prob.C, 128);
+            const double t_adj_v = wave_compute_us(
+                v_ctas, 2, 4, 0.0, 0.0, static_cast<double>(hr_half) * 24.0 / 32.0, rates, 0,
+                128.0 * static_cast<double>(hr_half) * 10.0 / kFp64DensePipeMult);
+            const double l2_adj = v_s64 + psf_bins * 24.0 * kh_d;
+            const double dr_adj = mk * v_k * kh_d * (mk < 0.5 ? 0.25 : 1.0);
+            psf_b_us = mem_stage_us(dr_adj, l2_adj, t_adj_u, rates, 1.0, launch_us) +
+                       mem_stage_us(0.0, v_s64, t_adj_v, rates, 1.0, launch_us);
+        }
+    }
+
+    // 2D cuFFT executes row + column stages with an internal transpose/scratch pass when dim > 32.
+    const double hr_2d_ext = (Hs > 32 || Ws > 32) ? (2.0 * v_fz) : 0.0;
+    const double lr_2d_ext = (H > 32 || W > 32) ? (2.0 * v_fy) : 0.0;
 
     double tot = 0.0;
-    tot += mem_stage_us(mk * v_k, v_k, psf_f_c, rates, 2.0);
-    tot += mem_stage_us(p * (v_lr + mf * v_fy), p * (v_lr + v_fy), lr_c, rates, 2.0);
+    tot += psf_f_us;
+    tot += mem_stage_us(p * (v_lr + mf * (v_fy + lr_2d_ext)), p * (v_lr + v_fy + lr_2d_ext), lr_c, rates, 2.0, launch_us);
     tot += mem_stage_us(p * mf * (v_fz + 2.5 * v_fy) + mk * v_k, p * (v_fz + 2.5 * v_fy) + v_k,
-                        p * static_cast<double>(Hs * hr_half) * 28.0 / (rates.sm * rates.sm_fft_flops_per_us),
-                        rates, 1.0);
-    tot += mem_stage_us(p * (v_hr + mf * v_fz), p * (v_hr + v_fz), hr_c, rates, 2.0);
+                        p * static_cast<double>(Hs * hr_half) * 45.0 / (rates.sm * rates.sm_fft_flops_per_us),
+                        rates, 1.0, launch_us);
+    tot += mem_stage_us(p * (v_hr + mf * (v_fz + hr_2d_ext)), p * (v_hr + v_fz + hr_2d_ext), hr_c, rates, 2.0, launch_us);
     if (!pow2_hr)
-        tot += mem_stage_us(p * 2.0 * v_hr, p * 2.0 * v_hr, 0.0, rates, 1.0);
+        tot += mem_stage_us(p * 2.0 * v_hr, p * 2.0 * v_hr, 0.0, rates, 1.0, launch_us);
 
     const double k_mult = prob.need_kb ? 2.0 : 1.0;
     const double mb = 1.0 - l2_hit_fraction(p * (v_fz + 3.0 * v_fy) + k_mult * v_k, p * (v_lr + v_hr), false, rates);
-    tot += mem_stage_us(p * (v_hr + mb * v_fz), p * (v_hr + v_fz), hr_c, rates, 2.0);
+    tot += mem_stage_us(p * (v_hr + mb * (v_fz + hr_2d_ext)), p * (v_hr + v_fz + hr_2d_ext), hr_c, rates, 2.0, launch_us);
     tot += mem_stage_us(p * mb * (v_fz + 3.0 * v_fy) + k_mult * mk * v_k,
                         p * (v_fz + 3.0 * v_fy) + k_mult * v_k,
-                        p * static_cast<double>(Hs * hr_half) * (prob.need_kb ? 45.0 : 28.0) /
+                        p * static_cast<double>(Hs * hr_half) * (prob.need_kb ? 75.0 : 45.0) /
                             (rates.sm * rates.sm_fft_flops_per_us),
-                        rates, 1.0);
-    tot += mem_stage_us(p * (v_lr + mb * v_fy), p * (v_lr + v_fy), lr_c, rates, 2.0);
-    if (prob.need_kb)
-        tot += mem_stage_us(mk * v_k, v_k, psf_b_c, rates, 2.0);
+                        rates, 1.0, launch_us);
+    tot += mem_stage_us(p * (v_lr + mb * (v_fy + lr_2d_ext)), p * (v_lr + v_fy + lr_2d_ext), lr_c, rates, 2.0, launch_us);
+    tot += psf_b_us;
     return tot;
 }
 
-double eval_aten_half_solve_train_us(const NearestTrainProblem &prob, const HwRates &rates) {
-    // Unfused upsample_nearest2d + SeparablePSF + 2 HR FFTs + HalfSolve + HR IFFT (+ backward).
-    return 1.8 * eval_spatial_nearest_train_us(prob, rates) + 12.0 * kLaunchUs;
+double eval_aten_half_solve_train_us(const NearestTrainProblem &prob, const HwRates &rates,
+                                     double launch_us = kLaunchUs) {
+    // Unfused upsample_nearest2d + SeparablePSF + 2 HR FFTs + HalfSolve + HR IFFT (+ backward, ~42 kernels).
+    return 3.0 * eval_spatial_nearest_train_us(prob, rates, launch_us) + 28.0 * launch_us;
 }
 
 struct PolyTrainEval {
@@ -1566,52 +1657,169 @@ PolyTrainEval eval_poly_train_form1(
     return out;
 }
 
-double eval_poly_train_form2b_us(const NearestTrainProblem &prob, const HwRates &rates) {
-    // Used under CUDA Graph capture (no build_num_den, no blocking D2H sync).
+PolyTrainEval eval_poly_train_form2b(
+    const NearestTrainProblem &prob,
+    const converse2d::half_training::poly_train_detail::PolyTrainStageAttrs &pa,
+    const runtime::HardwareProfile &hw,
+    const HwRates &rates,
+    double launch_us = kLaunchUs) {
+    // Chunked Form 2b training model (53-bit double phase DFT + reduce_col serialized chains).
+    // Used both for post-gate two-stage selection (eager) and zero-sync CUDA Graph capture.
     const int64_t H = prob.H, W = prob.W, s = prob.scale;
+    const int64_t Hs = H * s, Ws = W * s;
     const int64_t WH = W / 2 + 1, s2 = s * s;
-    const double p = static_cast<double>(prob.B * prob.C);
+    const int64_t planes = prob.B * prob.C;
+    const int64_t kbc = prob.kb * prob.kc;
     const double v_y = static_cast<double>(H * W * 4);
-    const double v_out = static_cast<double>((H * s) * (W * s) * 4);
+    const double v_out = static_cast<double>(Hs * Ws * 4);
     const double v_spec = static_cast<double>(H * WH * 8);
-    const double lr_fft = static_cast<double>(H) * r2c_fft_flops(W) +
-                          static_cast<double>(WH) * c2c_fft_flops(H);
-    const double eff = is_pow2_i64(H * W) ? 0.70 : 0.55;
-    const double fft_us = p * static_cast<double>(2 * (1 + s2)) * lr_fft /
-                          (rates.sm * rates.sm_fft_flops_per_us * eff);
-    const double fp64_per_bin = static_cast<double>(s2) * (18.0 + (prob.need_kb ? 36.0 : 20.0)) +
-                                (prob.need_kb ? 80.0 : 40.0);
-    const double fp64_us = p * static_cast<double>(H * WH) * fp64_per_bin /
-                           (rates.sm * rates.sm_fp64_flops_per_us);
-    const double dram_us = p * (2.0 * v_y + 2.0 * v_out + 2.0 * static_cast<double>(1 + s2) * v_spec) /
-                           rates.b_dram_bp_us;
-    return 14.0 * kLaunchUs + std::max({fft_us, fp64_us, dram_us});
+    const double v_ph = static_cast<double>(H * s2 * WH * 8);
+    const double v_ps = static_cast<double>(H * s2 * W * 4);
+    const double v_z64 = prob.need_kb ? static_cast<double>(H * WH * 16) : 0.0;
+    const double lr_fl = static_cast<double>(H) * r2c_fft_flops(W) +
+                         static_cast<double>(WH) * c2c_fft_flops(H);
+    const double eff_lr = is_pow2_i64(H * W) ? 0.70 : 0.55;
+    const double kn = static_cast<double>(prob.kh * prob.kw);
+
+    const int64_t max_grid = std::max<int64_t>(1, 65535 / std::max<int64_t>(1, s2));
+    const int64_t pb_2f = H * WH * 8 * (2 + 2 * s2) + H * W * 4 * s2;
+    const int64_t pb_2b = H * WH * 8 * (2 * s2 + 2) + H * W * 4 * s2 + (prob.need_kb ? H * WH * 16 : 0);
+    const int64_t iob = (H * W + Hs * Ws) * 4;
+    const int64_t ctas_pp = ceil_div_i64(WH, 8);
+
+    const double th_calls = static_cast<double>(std::min<int64_t>(H, 256));
+    const double tw_ops = 100.0; // double unit_twiddle_neg_f64 (sincospi + range reduction)
+    const int n_p = (s == 4) ? 2 : ((s == 3) ? 3 : 4);
+    const double n_red_bwd = prob.need_kb ? static_cast<double>(2 + 2 * (2 * n_p - 1)) : 0.0;
+    const double n_red_t1 = static_cast<double>(2 * n_p);
+    const double s2_d = static_cast<double>(s2);
+    const double f2_fwd_fp64 = (8.0 * static_cast<double>(H) * (32.0 * s2_d + 12.0) +
+                                (th_calls + 8.0 * s2_d) * tw_ops + 8.0 * s2_d * kn * 8.0) / kFp64DensePipeMult;
+    const double f2_bwd_fp64 = (8.0 * static_cast<double>(H) * (18.0 * s2_d + (prob.need_kb ? 58.0 : 18.0)) +
+                                (th_calls + 8.0 * s2_d) * tw_ops + 8.0 * s2_d * kn * 8.0) / kFp64DensePipeMult;
+    const double f2_t1_fp64 = prob.need_kb
+        ? (8.0 * static_cast<double>(H) * (10.0 + 4.0 * static_cast<double>(n_p)) + th_calls * tw_ops) / kFp64DensePipeMult
+        : 0.0;
+    const double f2_fwd_bars = ((th_calls / 32.0) * 600.0 + 128.0 + s2_d * 250.0) / 32.0;
+    const double f2_bwd_bars = ((th_calls / 32.0) * 600.0 + s2_d * 250.0 + (prob.need_kb ? n_red_bwd * 640.0 : 128.0)) / 32.0;
+    const double f2_t1_bars = ((th_calls / 32.0) * 600.0 + n_red_t1 * 640.0) / 32.0;
+
+    const auto occ_r2c = resolve_stage_occ(hw, pa.row_r2c, 4, 4);
+    const auto occ_cf = resolve_stage_occ(hw, pa.col_fwd, H >= 128 ? 2 : 4, 4);
+    const int64_t rf = std::max<int64_t>(1, occ_r2c.rows_or_cols > 0 ? occ_r2c.rows_or_cols : 8);
+    const int64_t cf_ = std::max<int64_t>(1, occ_cf.rows_or_cols > 0 ? occ_cf.rows_or_cols : 8);
+    const int64_t cgrps = ceil_div_i64(WH, cf_);
+    const bool fac = is_factorized_height(H);
+    const bool folded = is_pow2_i64(W);
+    const double row_fl = static_cast<double>(rf) * (folded ? r2c_fft_flops(W) : c2c_fft_flops(W));
+    const double row_sm = static_cast<double>(rf * W) * (folded ? 8.0 : 16.0);
+    const double col1_fl = static_cast<double>(cf_) * c2c_fft_flops(H) * (fac ? 1.35 : 1.0);
+    const double col1_sm = static_cast<double>(H * cf_) * (fac ? 48.0 : 36.0);
+    const double col1_bars = 3.0 + (fac ? 4.0 : 0.0);
+    auto fft2_us = [&](int64_t n_pl) {
+        if (!prob.use_dx)
+            return static_cast<double>(n_pl) * lr_fl / (rates.sm * rates.sm_fft_flops_per_us * eff_lr);
+        return wave_compute_us(ceil_div_i64(n_pl * H, rf), occ_r2c.r, occ_r2c.warps, row_fl, row_sm, 2.0, rates) +
+               wave_compute_us(n_pl * cgrps, occ_cf.r, occ_cf.warps, col1_fl, col1_sm, col1_bars, rates);
+    };
+
+    PolyTrainEval out{};
+    out.chunk_fwd = std::min(planes, max_grid);
+    out.chunk_bwd = std::min(planes, max_grid);
+    double bf = std::numeric_limits<double>::infinity();
+    for (int64_t ch : candidate_chunks(planes, pb_2f, pb_2f, iob, ctas_pp, hw.sm_count, 2, hw, false, max_grid)) {
+        double tf = 0.0;
+        for (int64_t off = 0; off < planes; off += ch) {
+            const int64_t cj_i = std::min(ch, planes - off);
+            const double cj = static_cast<double>(cj_i);
+            const double miss = 1.0 - l2_hit_fraction(cj * static_cast<double>(pb_2f), cj * (v_y + v_out), false, rates);
+            tf += mem_stage_us(cj * (v_y + miss * v_spec), cj * (v_y + v_spec), fft2_us(cj_i), rates, 2.0, launch_us);
+            const double t_sp = wave_compute_us(cj_i * ctas_pp, 2, 8, 0.0, static_cast<double>(H) * 32.0 + 4096.0,
+                                                f2_fwd_bars, rates, 0, f2_fwd_fp64);
+            tf += mem_stage_us(cj * miss * (v_spec + v_ph), cj * (v_spec + v_ph), t_sp, rates, 1.0, launch_us);
+            tf += mem_stage_us(cj * miss * (2.0 * v_ph + v_ps), cj * (2.0 * v_ph + v_ps),
+                               fft2_us(cj_i * s2), rates, 2.0, launch_us);
+            tf += mem_stage_us(cj * (v_out + miss * (v_ps + v_y)), cj * (v_out + v_ps + v_y),
+                               0.0, rates, 1.0, launch_us);
+        }
+        if (tf < bf) {
+            bf = tf;
+            out.chunk_fwd = ch;
+        }
+    }
+
+    double bb = std::numeric_limits<double>::infinity();
+    for (int64_t ch : candidate_chunks(planes, pb_2b, pb_2b, iob, ctas_pp, hw.sm_count, 1, hw, false, max_grid)) {
+        double tb = prob.need_kb ? launch_us : 0.0;
+        for (int64_t off = 0; off < planes; off += ch) {
+            const int64_t cj_i = std::min(ch, planes - off);
+            const double cj = static_cast<double>(cj_i);
+            const double miss = 1.0 - l2_hit_fraction(cj * static_cast<double>(pb_2b), cj * (v_y + v_out), false, rates);
+            tb += mem_stage_us(cj * (v_out + miss * (v_ps + v_y)), cj * (v_out + v_ps + v_y),
+                               0.0, rates, 1.0, launch_us);
+            tb += mem_stage_us(cj * miss * (v_ps + 2.0 * v_ph), cj * (v_ps + 2.0 * v_ph),
+                               fft2_us(cj_i * s2), rates, 2.0, launch_us);
+            const double t_sp = wave_compute_us(cj_i * ctas_pp, 1, 8, 0.0, static_cast<double>(H) * 32.0 + 6144.0,
+                                                f2_bwd_bars, rates, 0, f2_bwd_fp64);
+            tb += mem_stage_us(cj * miss * (v_ph + 2.0 * v_spec + v_z64), cj * (v_ph + 2.0 * v_spec + v_z64),
+                               t_sp, rates, 1.0, launch_us);
+            if (prob.need_kb) {
+                const double t_t1 = wave_compute_us(cj_i * ctas_pp * s2, 2, 8, 0.0, 4096.0,
+                                                    f2_t1_bars, rates, 0, f2_t1_fp64);
+                tb += mem_stage_us(cj * miss * (v_ph + v_z64), cj * (v_ph + v_z64), t_t1, rates, 1.0, launch_us);
+            }
+            tb += mem_stage_us(cj * (v_y + miss * 2.0 * v_spec), cj * (2.0 * v_y + 2.0 * v_spec),
+                               fft2_us(cj_i), rates, 2.0, launch_us);
+        }
+        if (tb < bb) {
+            bb = tb;
+            out.chunk_bwd = ch;
+        }
+    }
+
+    const double f2b_fin = prob.need_kb
+        ? (mem_stage_us(0.0, static_cast<double>(kbc * WH * 64) * s2_d,
+                        wave_compute_us(kbc, 4, 8, 0.0, 4096.0, 2.0, rates, 0,
+                                        static_cast<double>(WH) * kn * 10.0 * s2_d / kFp64DensePipeMult),
+                        rates, 2.0, launch_us) + 6.0 * launch_us)
+        : (4.0 * launch_us);
+    out.us = bf + bb + f2b_fin;
+    return out;
 }
 
 NearestTrainPlan solve_nearest_train(const NearestTrainProblem &prob,
                                      const runtime::HardwareProfile &hw,
                                      const HwRates &rates) {
-    double fb_us = 0.0;
-    if (prob.fallback == NearestTrainFallback::AliasNearest)
-        fb_us = eval_alias_train_us(prob, hw, rates);
-    else if (prob.fallback == NearestTrainFallback::SpatialNearest)
-        fb_us = eval_spatial_nearest_train_us(prob, rates);
-    else
-        fb_us = eval_aten_half_solve_train_us(prob, rates);
+    const double lu = prob.capturing ? kLaunchGraphUs : kLaunchUs;
+    const double inf = std::numeric_limits<double>::infinity();
+    const bool allow_alias = prob.alias_eligible && !prob.force_spatial;
+    const bool allow_spatial = prob.safe_spatial && !prob.force_alias;
+    const double al_us = allow_alias ? eval_alias_train_us(prob, hw, rates) : inf;
+    const double sp_us = allow_spatial ? eval_spatial_nearest_train_us(prob, rates, lu) : inf;
+    const double at_us = (!prob.safe_spatial) ? eval_aten_half_solve_train_us(prob, rates, lu) : inf;
+
+    NearestTrainFallback fb_path = NearestTrainFallback::AtenHalfSolve;
+    double fb_us = at_us;
+    if (prob.safe_spatial) {
+        if (allow_alias && al_us <= sp_us) {
+            fb_path = NearestTrainFallback::AliasNearest;
+            fb_us = al_us;
+        } else {
+            fb_path = NearestTrainFallback::SpatialNearest;
+            fb_us = sp_us;
+        }
+    }
 
     const auto pa = converse2d::half_training::poly_train_detail::query_stage_attrs(
         static_cast<int>(prob.H), static_cast<int>(prob.W), static_cast<int>(prob.scale));
 
+    const PolyTrainEval ev_save = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::SaveAll);
+    const PolyTrainEval ev_rec = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::RecomputeYZ);
+    const PolyTrainEval ev_all = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::RecomputeAll);
+
     PolyTrainRecompute rec = PolyTrainRecompute::RecomputeYZ;
-    PolyTrainEval chosen{};
-    if (!prob.need_kb) {
-        // Without weight/bias gradients, RecomputeYZ saves (num, dhat) for dy and neither
-        // saves nor recomputes (Y_spec, z).
-        chosen = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::RecomputeYZ);
-        rec = PolyTrainRecompute::RecomputeYZ;
-    } else {
-        const PolyTrainEval ev_save = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::SaveAll);
-        const PolyTrainEval ev_rec = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::RecomputeYZ);
+    PolyTrainEval chosen = ev_rec;
+    if (prob.need_kb) {
         const int64_t planes = prob.B * prob.C;
         const int64_t WH = prob.W / 2 + 1;
         const double saved_yz = static_cast<double>(planes) *
@@ -1619,13 +1827,10 @@ NearestTrainPlan solve_nearest_train(const NearestTrainProblem &prob,
         const double v_nd = static_cast<double>(prob.kb * prob.kc * prob.H * WH * 12);
         const double v_io = static_cast<double>(planes) *
                             static_cast<double>((prob.H * prob.W + (prob.H * prob.scale) * (prob.W * prob.scale)) * 4);
-        // Prefer chunked (Y_spec, z) recomputation when faster, or when saved LR activations
-        // already spill L2 within a single layer's I/O footprint and recompute stays within 8%
-        // of SaveAll while still beating the fallback path.
         const bool yz_spills_l2 = rates.l2_bytes > 0.0 &&
-                                  l2_hit_fraction(saved_yz + v_nd, v_io, false, rates) < 0.75;
+                                  l2_hit_fraction(saved_yz + v_nd, v_io, false, rates) < kRecompL2HitThresh;
         if (ev_rec.us <= ev_save.us ||
-            (yz_spills_l2 && ev_rec.us <= 1.08 * ev_save.us && ev_rec.us < fb_us)) {
+            (yz_spills_l2 && ev_rec.us <= kRecompTol * ev_save.us && ev_rec.us < fb_us)) {
             chosen = ev_rec;
             rec = PolyTrainRecompute::RecomputeYZ;
         } else {
@@ -1634,11 +1839,31 @@ NearestTrainPlan solve_nearest_train(const NearestTrainProblem &prob,
         }
     }
 
-    const double poly_us = prob.capturing ? eval_poly_train_form2b_us(prob, rates) : chosen.us;
+    const PolyTrainEval ev_f2b = eval_poly_train_form2b(prob, pa, hw, rates, lu);
+    const double poly_us = prob.capturing ? ev_f2b.us : chosen.us;
     const bool use_poly = poly_us < fb_us;
-    return NearestTrainPlan{
-        use_poly, rec, chosen.chunk_fwd, chosen.chunk_bwd,
-        false, 0, poly_us, fb_us, use_poly ? poly_us : fb_us};
+
+    NearestTrainPlan plan{};
+    plan.use_polyphase = use_poly;
+    plan.fallback_path = fb_path;
+    plan.recompute = rec;
+    plan.chunk_fwd = chosen.chunk_fwd;
+    plan.chunk_bwd = chosen.chunk_bwd;
+    plan.chunk_fwd_by_rec[0] = ev_save.chunk_fwd;
+    plan.chunk_bwd_by_rec[0] = ev_save.chunk_bwd;
+    plan.chunk_fwd_by_rec[1] = ev_rec.chunk_fwd;
+    plan.chunk_bwd_by_rec[1] = ev_rec.chunk_bwd;
+    plan.chunk_fwd_by_rec[2] = ev_all.chunk_fwd;
+    plan.chunk_bwd_by_rec[2] = ev_all.chunk_bwd;
+    plan.chunk_f2b_fwd = ev_f2b.chunk_fwd;
+    plan.chunk_f2b_bwd = ev_f2b.chunk_bwd;
+    plan.poly_us = poly_us;
+    plan.poly_f2b_us = ev_f2b.us;
+    plan.alias_us = al_us;
+    plan.spatial_us = sp_us;
+    plan.fallback_us = fb_us;
+    plan.pred_us = use_poly ? poly_us : fb_us;
+    return plan;
 }
 
 // -----------------------------------------------------------------------------
@@ -1762,6 +1987,24 @@ const char *nearest_fp32_path_name(NearestFp32Path path) {
     }
 }
 
+const char *nearest_train_fallback_name(NearestTrainFallback fb) {
+    switch (fb) {
+    case NearestTrainFallback::AliasNearest:   return "alias";
+    case NearestTrainFallback::SpatialNearest: return "spatial";
+    case NearestTrainFallback::AtenHalfSolve:  return "aten";
+    default:                                   return "unknown";
+    }
+}
+
+const char *poly_recompute_name(PolyTrainRecompute rec) {
+    switch (rec) {
+    case PolyTrainRecompute::SaveAll:      return "save_all";
+    case PolyTrainRecompute::RecomputeYZ:  return "recompute_yz";
+    case PolyTrainRecompute::RecomputeAll: return "recompute_all";
+    default:                               return "unknown";
+    }
+}
+
 int compute_active_blocks_per_sm(const runtime::HardwareProfile &hw,
                                  const KernelStageAttrs &attrs) {
     const int threads = attrs.threads;
@@ -1840,6 +2083,7 @@ NearestFp32Plan plan_nearest_fp32(const NearestFp32Problem &prob) {
         (prob.alias_eligible ? 1u << 0 : 0u) |
         (prob.form1_eligible ? 1u << 1 : 0u) |
         (prob.hr_row_dx ? 1u << 2 : 0u) |
+        (prob.capturing ? 1u << 3 : 0u) |
         (static_cast<uint32_t>(prob.kw) << 4);
     const PlanCacheKey key{
         prob.dev, prob.B * prob.C, prob.C, prob.H, prob.W, prob.scale,
@@ -1857,7 +2101,10 @@ NearestTrainPlan plan_nearest_train(const NearestTrainProblem &prob) {
         (prob.capturing ? 1u << 1 : 0u) |
         (prob.need_kb ? 1u << 2 : 0u) |
         (prob.kc == 1 ? 1u << 3 : 0u) |
-        (static_cast<uint32_t>(prob.fallback) << 4);
+        (prob.alias_eligible ? 1u << 4 : 0u) |
+        (prob.safe_spatial ? 1u << 5 : 0u) |
+        (prob.force_alias ? 1u << 6 : 0u) |
+        (prob.force_spatial ? 1u << 7 : 0u);
     const int64_t aux = (prob.scale << 20) | (std::min<int64_t>(prob.kb, 0xFFFFF));
     const PlanCacheKey key{
         prob.dev, prob.B * prob.C, prob.C, prob.H, prob.W, aux,
@@ -1867,6 +2114,44 @@ NearestTrainPlan plan_nearest_train(const NearestTrainProblem &prob) {
         const HwRates rates = resolve_hw_rates(hw);
         return solve_nearest_train(prob, hw, rates);
     });
+}
+
+NearestFp32Breakdown eval_nearest_fp32_breakdown(const NearestFp32Problem &prob) {
+    const runtime::HardwareProfile hw = runtime::query_hardware(prob.dev);
+    const HwRates rates = resolve_hw_rates(hw);
+    const auto pa = polyphase_detail::query_stage_attrs(
+        static_cast<int>(prob.H), static_cast<int>(prob.W), static_cast<int>(prob.scale));
+    const double lu = prob.capturing ? kLaunchGraphUs : kLaunchUs;
+    const NearestFp32Plan f2b = eval_poly_form2b_cold(prob, pa, hw, rates, lu);
+    const NearestFp32Plan f1 = eval_poly_form1_hot(prob, pa, hw, rates, lu);
+    const ThreePassBest ab = eval_alias_nearest_fp32(prob, hw, rates);
+    return NearestFp32Breakdown{
+        ab.pred_us, f1.pred_us, f2b.pred_us,
+        ab.chunk, f1.chunk, f2b.chunk, ab.use_persist};
+}
+
+NearestTrainBreakdown eval_nearest_train_breakdown(const NearestTrainProblem &prob) {
+    const runtime::HardwareProfile hw = runtime::query_hardware(prob.dev);
+    const HwRates rates = resolve_hw_rates(hw);
+    const double lu = prob.capturing ? kLaunchGraphUs : kLaunchUs;
+    const auto pa = converse2d::half_training::poly_train_detail::query_stage_attrs(
+        static_cast<int>(prob.H), static_cast<int>(prob.W), static_cast<int>(prob.scale));
+    const double inf = std::numeric_limits<double>::infinity();
+    const double a_us = prob.alias_eligible ? eval_alias_train_us(prob, hw, rates) : inf;
+    const double s_us = prob.safe_spatial ? eval_spatial_nearest_train_us(prob, rates, lu) : inf;
+    const double t_us = eval_aten_half_solve_train_us(prob, rates, lu);
+    const PolyTrainEval e0 = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::SaveAll);
+    const PolyTrainEval e1 = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::RecomputeYZ);
+    const PolyTrainEval e2 = eval_poly_train_form1(prob, pa, hw, rates, PolyTrainRecompute::RecomputeAll);
+    const PolyTrainEval f2b = eval_poly_train_form2b(prob, pa, hw, rates, lu);
+    const int64_t Hs = prob.H * prob.scale, Ws = prob.W * prob.scale;
+    const bool pref = Hs * (Ws / 2 + 1) * static_cast<int64_t>(sizeof(float) * 2) > 96 * 1024;
+    const int64_t best_fb = !prob.safe_spatial ? 2 : ((prob.alias_eligible && a_us <= s_us) ? 0 : 1);
+    return NearestTrainBreakdown{
+        a_us, s_us, t_us, e0.us, e1.us, e2.us, f2b.us,
+        e0.chunk_fwd, e0.chunk_bwd, e1.chunk_fwd, e1.chunk_bwd,
+        f2b.chunk_fwd, f2b.chunk_bwd,
+        prob.alias_eligible ? 1 : 0, prob.safe_spatial ? 1 : 0, pref ? 1 : 0, best_fb};
 }
 
 void clear_plan_cache() {

@@ -33,14 +33,8 @@ using converse2d::cache::fixed_parameter;
 using converse2d::cache::graph_cache_active;
 using converse2d::cache::retain_graph_resource;
 
-// Analytical FP32 forward-error estimator (condition-aware precision selection,
-// Higham Ch. 24 RMS rounding model + Parseval):
-// Form 1 is admitted iff its estimated single-tone L2 error
-//   eps_hat = max_w [ kappa_rms(w) * eps_LR(H, W) + kappa_add(w) * u32 + delta_dft(w) ]
-// stays within the FP32 tolerance floor kForm1MaxErrBound (1e-6).
-// Otherwise we route to Form 2b (direct total transfer M_ab = 1 + conj(H_ab) * G
-// evaluated in 49-bit df64), whose reconstruction amplification factor is identically 1.
-constexpr float kForm1MaxErrBound = 1.0e-6f;
+// kForm1MaxErrBound (1e-6) and hr_fallback_numerically_safe live in cost_model.h
+// so inference and training share identical condition-aware numerical safety gates.
 constexpr size_t kPolyCacheMaxBytes = 128 * 1024 * 1024;
 constexpr size_t kPolyCacheMaxEntries = 64;
 

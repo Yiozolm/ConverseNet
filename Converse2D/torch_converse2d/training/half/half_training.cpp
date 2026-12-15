@@ -1173,20 +1173,23 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
                               H <= INT32_MAX / scale && W <= INT32_MAX / scale &&
                               KB * C <= 65535 && B <= INT32_MAX;
     const int64_t Hs = H * scale, Ws = W * scale;
-    const bool alias_active = safe_spatial && dx_train &&
-                              prefer_alias_column_train(Hs, Ws) &&
-                              dx_col_alias_train_supported(Hs, Ws, scale, weight.size(2),
-                                                           true, dev);
-    const int64_t alias_groups = alias_active
+    const bool alias_supported = safe_spatial && dx_train &&
+                                 dx_col_alias_train_supported(Hs, Ws, scale, weight.size(2),
+                                                              true, dev);
+    const int64_t alias_groups = alias_supported
         ? dx_col_alias_train_groups(Hs, W, scale) : 0;
-    const int fallback_kind = alias_active ? 0 : (safe_spatial ? 1 : 2);
+    int chosen_fb = -1;
     if (auto poly_out = polyphase_nearest_train(x, weight, bias, scale, eps, dx_train,
-                                                fallback_kind, alias_groups);
+                                                alias_supported, safe_spatial,
+                                                alias_groups, &chosen_fb);
         poly_out.defined()) {
         return poly_out;
     }
     if (safe_spatial) {
-        if (alias_active) {
+        const bool use_alias = alias_supported &&
+                               (chosen_fb >= 0 ? (chosen_fb == 0)
+                                               : prefer_alias_column_train(Hs, Ws));
+        if (use_alias) {
             auto out = AliasNearestTrain::apply(x, weight, bias, scale, eps);
             if (!out.empty())
                 return out.front();

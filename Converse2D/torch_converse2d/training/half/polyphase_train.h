@@ -15,14 +15,18 @@ namespace converse2d::half_training {
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 
 // Autograd entry point called from half_training::nearest_spatial.
-// `fallback_kind` mirrors converse2d::inference::NearestTrainFallback
-// (0 = AliasNearest, 1 = SpatialNearest, 2 = AtenHalfSolve).
-// Returns undefined Tensor if ineligible or cost model selects fallback.
+// Runs unified hardware-aware planning (competing Polyphase against AliasNearest,
+// SpatialNearest, or AtenHalfSolve) plus two-stage post-gate fallback in Auto mode.
+// Returns undefined Tensor if ineligible or a fallback is selected; when
+// chosen_fallback_out is non-null, sets it to NearestTrainFallback (0/1/2) if the
+// planner chose a specific fallback, or leaves it -1 for legacy default routing.
 at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
                                    at::Tensor bias, int64_t scale,
                                    double eps, bool dx_train,
-                                   int fallback_kind = 1,
-                                   int64_t alias_groups = 0);
+                                   bool alias_eligible = false,
+                                   bool safe_spatial = true,
+                                   int64_t alias_groups = 0,
+                                   int *chosen_fallback_out = nullptr);
 
 namespace poly_train_detail {
 
