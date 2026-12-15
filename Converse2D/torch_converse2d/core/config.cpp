@@ -108,8 +108,6 @@ PolyphaseMode polyphase_mode() {
         return PolyphaseMode::Off;
     if (ieq(env, "form1_hot") || ieq(env, "f1_hot") || ieq(env, "hot"))
         return PolyphaseMode::Form1Hot;
-    if (ieq(env, "form1") || ieq(env, "f1"))
-        return PolyphaseMode::Form1;
     if (ieq(env, "form2b") || ieq(env, "f2b"))
         return PolyphaseMode::Form2b;
     return PolyphaseMode::Auto;

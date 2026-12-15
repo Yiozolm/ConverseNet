@@ -670,196 +670,6 @@ __global__ void poly_col_form1_hot_kernel(
     }
 }
 
-// Form 1 Cold Column Kernel (ZERO FP64 instructions: pure-FP32 df64 twiddles +
-// fast-FP32 default with first-principles per-bin df64 refinement).
-template <unsigned H, int S>
-__global__ void poly_col_form1_cold_kernel(
-    float2 *__restrict__ spec,
-    const float *__restrict__ weight,
-    const float *__restrict__ bias,
-    float eps_hi, float eps_lo,
-    int chunk_planes, int plane_offset, int C, int W,
-    int kb, int kc, int kh, int kw) {
-    using ColF = MakeColFFT<H, cufftdx::fft_direction::forward>;
-    using ColI = MakeColFFT<H, cufftdx::fft_direction::inverse>;
-    using Ctype = typename ColF::value_type;
-    constexpr unsigned TX = ColF::stride;
-    constexpr unsigned F = ColCfg<H>::F;
-    constexpr unsigned EPT = ColF::elements_per_thread;
-    constexpr unsigned PADF = F + 1u;
-    constexpr int SLOTS = kStoredSlots<S>;
-    constexpr unsigned main_bytes = dx::umax(
-        dx::round16(H * PADF * 8u),
-        dx::round16(dx::umax(ColF::shared_memory_size, ColI::shared_memory_size)));
-    constexpr unsigned hp_bytes = dx::round16(F * S * S * SLOTS * 16u);
-    constexpr unsigned th_bytes = dx::round16(H * 16u);
-
-    extern __shared__ __align__(16) unsigned char smem[];
-    float2 *tile = reinterpret_cast<float2 *>(smem);
-    float4 *s_hp = reinterpret_cast<float4 *>(smem + main_bytes);
-    float4 *s_th = reinterpret_cast<float4 *>(smem + main_bytes + hp_bytes);
-    float *s_k = reinterpret_cast<float *>(smem + main_bytes + hp_bytes + th_bytes);
-    __shared__ float2 s_lam;
-    __shared__ float s_dft_coeff;
-
-    const unsigned tid = dx::column_tid<ColF>();
-    const unsigned tx = tid % TX;
-    const unsigned f_lane = tid / TX;
-    const unsigned nthreads = TX * F;
-
-    const int WH = W / 2 + 1;
-    const int w0 = static_cast<int>(blockIdx.x * F);
-    const int local_plane = static_cast<int>(blockIdx.y);
-    if (local_plane >= chunk_planes) return;
-    const int global_plane = local_plane + plane_offset;
-    const int b_idx = global_plane / C;
-    const int c_idx = global_plane - b_idx * C;
-    const int kbc = (kb == 1 ? 0 : b_idx) * kc + (kc == 1 ? 0 : c_idx);
-
-    const int k_numel = kh * kw;
-    const float *k_global = weight + static_cast<size_t>(kbc) * k_numel;
-    for (int e = static_cast<int>(tid); e < k_numel; e += static_cast<int>(nthreads)) {
-        s_k[e] = k_global[e];
-    }
-
-    for (unsigned h = tid; h < H; h += nthreads) {
-        s_th[h] = unit_twiddle_neg_df64(static_cast<int>(h), static_cast<int>(H));
-    }
-
-    float2 *sp = spec + static_cast<size_t>(local_plane) * H * WH;
-    for (unsigned e = tid; e < H * F; e += nthreads) {
-        const unsigned h = e / F;
-        const unsigned f = e - h * F;
-        const int w = w0 + static_cast<int>(f);
-        tile[h * PADF + f] = (w < WH) ? sp[static_cast<size_t>(h) * WH + w] : make_float2(0.0f, 0.0f);
-    }
-    __syncthreads();
-
-    const int w_col = w0 + static_cast<int>(f_lane);
-    const bool active = w_col < WH;
-    if (active) {
-        for (int pid = static_cast<int>(tx); pid < S * S; pid += static_cast<int>(TX)) {
-            build_horizontal_hp_phase_df64<S>(
-                s_hp + (static_cast<int>(f_lane) * S * S + pid) * SLOTS,
-                s_k, w_col, W, kh, kw, pid);
-        }
-    }
-    if (tid == 0) {
-        const float2 sig_pair = sigmoid_m9_df64(__ldg(bias + c_idx));
-        s_lam = pair_add(sig_pair, make_float2(eps_hi, eps_lo));
-        float l1 = 0.0f;
-        for (int e = 0; e < k_numel; ++e) l1 += fabsf(s_k[e]);
-        // First-principles half-ULP FP32 phase-DFT error coefficient: (||w||_1 / S^2) * (0.5*u32 / 1e-6)
-        s_dft_coeff = (l1 / static_cast<float>(S * S)) * 0.0298023224f;
-    }
-
-    Ctype reg[ColF::storage_size];
-    #pragma unroll
-    for (unsigned i = 0; i < EPT; ++i) {
-        const float2 v = active ? tile[(tx + i * TX) * PADF + f_lane] : make_float2(0.0f, 0.0f);
-        reg[i] = Ctype{v.x, v.y};
-    }
-    __syncthreads();
-
-    ColF().execute(reg, smem);
-    __syncthreads();
-
-    const float inv_hw = 1.0f / static_cast<float>(static_cast<I>(H) * W);
-    if (active) {
-        #pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) {
-            tile[(tx + i * TX) * PADF + f_lane] = make_float2(reg[i].x * inv_hw, reg[i].y * inv_hw);
-        }
-    }
-    __syncthreads();
-
-    if (active) {
-        const float2 lam = s_lam;
-        const float lam_f = __fadd_rn(lam.x, lam.y);
-        const float dft_coeff = s_dft_coeff;
-        const float4 *hp_col = s_hp + f_lane * (S * S * SLOTS);
-        const bool has_p2 = (S == 2 && kh == 7);
-        constexpr float inv_s2 = 1.0f / static_cast<float>(S * S);
-
-        #pragma unroll 1
-        for (unsigned i = 0; i < EPT; ++i) {
-            const int h = static_cast<int>(tx + i * TX);
-            const float4 th = s_th[h];
-            float sum_re = 0.0f, sum_im = 0.0f, d_hat = 0.0f;
-            #pragma unroll
-            for (int pid = 0; pid < S * S; ++pid) {
-                const float2 hv = eval_phase_h_f32<S>(hp_col + pid * SLOTS, th.x, th.z, has_p2);
-                sum_re = __fadd_rn(sum_re, hv.x);
-                sum_im = __fadd_rn(sum_im, hv.y);
-                d_hat = __fmaf_rn(hv.x, hv.x, __fmaf_rn(hv.y, hv.y, d_hat));
-            }
-            const float num_re = __fsub_rn(1.0f, sum_re);
-            const float num_im = -sum_im;
-            const float den = __fadd_rn(d_hat, lam_f);
-            float g_re = __fdiv_rn(num_re, den);
-            float g_im = __fdiv_rn(num_im, den);
-            const float gx_sq = fmaxf(
-                1.0f + 2.0f * inv_s2 * (sum_re * g_re + sum_im * g_im) +
-                d_hat * inv_s2 * (g_re * g_re + g_im * g_im), 1.0e-12f);
-            const float num_mag = sqrtf(num_re * num_re + num_im * num_im);
-            const float lhs = dft_coeff * (num_mag + sqrtf(d_hat));
-            if (lhs * lhs > gx_sq * den * den) {
-                const float2 cs = make_float2(th.x, th.y);
-                const float2 sn = make_float2(th.z, th.w);
-                float2 sr = make_float2(0.0f, 0.0f), si = make_float2(0.0f, 0.0f), dh = make_float2(0.0f, 0.0f);
-                #pragma unroll 1
-                for (int pid = 0; pid < S * S; ++pid) {
-                    float2 h_re, h_im;
-                    eval_phase_h_df64<S>(hp_col + pid * SLOTS, cs, sn, has_p2, h_re, h_im);
-                    sr = pair_add(sr, h_re);
-                    si = pair_add(si, h_im);
-                    dh = pair_add(dh, pair_add(df_mul(h_re, h_re), df_mul(h_im, h_im)));
-                }
-                const float2 nr = pair_sub(make_float2(1.0f, 0.0f), sr);
-                const float2 ni = make_float2(-si.x, -si.y);
-                const float2 dn = pair_add(dh, lam);
-                const float2 gr = df_div(nr, dn);
-                const float2 gi = df_div(ni, dn);
-                g_re = __fadd_rn(gr.x, gr.y);
-                g_im = __fadd_rn(gi.x, gi.y);
-            }
-            const float2 y_val = tile[h * PADF + f_lane];
-            tile[h * PADF + f_lane] = cmul_f(y_val, make_float2(g_re, g_im));
-        }
-    }
-    __syncthreads();
-
-    if (active) {
-        #pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) {
-            const float2 v = tile[(tx + i * TX) * PADF + f_lane];
-            reg[i] = Ctype{v.x, v.y};
-        }
-    } else {
-        #pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) reg[i] = Ctype{0.0f, 0.0f};
-    }
-    __syncthreads();
-
-    ColI().execute(reg, smem);
-    __syncthreads();
-
-    if (active) {
-        #pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) {
-            tile[(tx + i * TX) * PADF + f_lane] = make_float2(reg[i].x, reg[i].y);
-        }
-    }
-    __syncthreads();
-
-    for (unsigned e = tid; e < H * F; e += nthreads) {
-        const unsigned h = e / F;
-        const unsigned f = e - h * F;
-        const int w = w0 + static_cast<int>(f);
-        if (w < WH) sp[static_cast<size_t>(h) * WH + w] = tile[h * PADF + f];
-    }
-}
-
 // Form 1 Transfer Builder (53-bit double) + analytical forward-error estimator
 template <int S>
 __global__ void poly_build_transfer_kernel(
@@ -1237,30 +1047,6 @@ cudaError_t launch_col_form1_hot_t(
 }
 
 template <unsigned H, int S>
-cudaError_t launch_col_form1_cold_t(
-    float2 *spec, const float *weight, const float *bias, double eps,
-    int chunk_planes, int plane_offset, int C, int W, int kb, int kc, int kh, int kw,
-    cudaStream_t stream) {
-    using ColF = MakeColFFT<H, cufftdx::fft_direction::forward>;
-    using ColI = MakeColFFT<H, cufftdx::fft_direction::inverse>;
-    constexpr unsigned F = ColCfg<H>::F;
-    constexpr int SLOTS = kStoredSlots<S>;
-    constexpr unsigned main_bytes = dx::umax(
-        dx::round16(H * (F + 1u) * 8u),
-        dx::round16(dx::umax(ColF::shared_memory_size, ColI::shared_memory_size)));
-    constexpr unsigned smem = main_bytes + dx::round16(F * S * S * SLOTS * 16u) +
-                              dx::round16(H * 16u) + 256u;
-    if (auto err = dx::configure_smem<poly_col_form1_cold_kernel<H, S>>(smem, stream)) return err;
-    const float eps_hi = static_cast<float>(eps);
-    const float eps_lo = static_cast<float>(eps - static_cast<double>(eps_hi));
-    const unsigned WH = static_cast<unsigned>(W / 2 + 1);
-    dim3 grid((WH + F - 1u) / F, static_cast<unsigned>(chunk_planes), 1);
-    poly_col_form1_cold_kernel<H, S><<<grid, ColF::block_dim, smem, stream>>>(
-        spec, weight, bias, eps_hi, eps_lo, chunk_planes, plane_offset, C, W, kb, kc, kh, kw);
-    return cudaGetLastError();
-}
-
-template <unsigned H, int S>
 cudaError_t launch_col_form2b_cold_t(
     const float2 *in_spec, float2 *phase_spec, const float *weight, const float *bias, double eps,
     int chunk_planes, int plane_offset, int C, int W, int kb, int kc, int kh, int kw,
@@ -1524,14 +1310,6 @@ cudaError_t launch_col_form1_hot(
     }                                                                       \
     return cudaErrorInvalidValue
 
-cudaError_t launch_col_form1_cold(
-    float2 *spec, const float *weight, const float *bias, double eps,
-    int chunk_planes, int plane_offset, int C, int H, int W,
-    int kb, int kc, int kh, int kw, int scale, cudaStream_t stream) {
-    POLY_DISPATCH_COL_S(launch_col_form1_cold_t,
-                        spec, weight, bias, eps, chunk_planes, plane_offset, C, W, kb, kc, kh, kw, stream);
-}
-
 cudaError_t launch_col_form2b_cold(
     const float2 *in_spec, float2 *phase_spec, const float *weight, const float *bias, double eps,
     int chunk_planes, int plane_offset, int C, int H, int W,
@@ -1597,8 +1375,6 @@ cudaError_t launch_build_transfer(const float *, const float *, double, float2 *
 cudaError_t launch_row_r2c(const float *, float2 *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_row_c2r(const float2 *, float *, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_col_form1_hot(float2 *, const float2 *, int, int, int, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
-cudaError_t launch_col_form1_cold(float2 *, const float *, const float *, double, int, int, int, int, int,
-    int, int, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_spatial_reconstruct(const float *, const float *, const float *, float *,
     int, int, int, int, int, int, int, int, int, int, cudaStream_t) { return cudaErrorNotSupported; }
 cudaError_t launch_col_form2b_cold(const float2 *, float2 *, const float *, const float *, double,

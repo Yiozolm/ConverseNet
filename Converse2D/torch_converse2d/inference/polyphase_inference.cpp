@@ -203,37 +203,6 @@ Tensor run_form1_hot(
     return out;
 }
 
-Tensor run_form1_cold(
-    const Tensor &y, const Tensor &w, const Tensor &b, double eps,
-    int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
-    int dev, cudaStream_t stream) {
-    const int WH = W / 2 + 1;
-    const int planes = B * C;
-    auto out = at::empty({B, C, static_cast<int64_t>(H) * scale, static_cast<int64_t>(W) * scale},
-                         y.options());
-    const int64_t bpp = static_cast<int64_t>(H) * WH * 8 + static_cast<int64_t>(H) * W * 4;
-    const int chunk = choose_l2_chunk(planes, bpp, dev);
-    auto spec = at::empty({chunk, H, WH}, y.options().dtype(at::kComplexFloat));
-    auto z = at::empty({chunk, H, W}, y.options());
-    for (int off = 0; off < planes; off += chunk) {
-        const int cnt = std::min(chunk, planes - off);
-        const float *y_ptr = y.data_ptr<float>() + static_cast<size_t>(off) * H * W;
-        C10_CUDA_CHECK(polyphase_detail::launch_row_r2c(
-            y_ptr, reinterpret_cast<float2 *>(spec.data_ptr()), cnt, H, W, stream));
-        C10_CUDA_CHECK(polyphase_detail::launch_col_form1_cold(
-            reinterpret_cast<float2 *>(spec.data_ptr()),
-            w.data_ptr<float>(), b.data_ptr<float>(), eps,
-            cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
-        C10_CUDA_CHECK(polyphase_detail::launch_row_c2r(
-            reinterpret_cast<const float2 *>(spec.data_ptr()),
-            z.data_ptr<float>(), cnt, H, W, stream));
-        C10_CUDA_CHECK(polyphase_detail::launch_spatial_reconstruct(
-            y.data_ptr<float>(), z.data_ptr<float>(), w.data_ptr<float>(),
-            out.data_ptr<float>(), cnt, off, C, H, W, kb, kc, kh, kw, scale, stream));
-    }
-    return out;
-}
-
 Tensor run_form2b_cold(
     const Tensor &y, const Tensor &w, const Tensor &b, double eps,
     int B, int C, int H, int W, int kb, int kc, int kh, int kw, int scale,
@@ -388,9 +357,6 @@ Tensor polyphase_nearest(const Tensor &x, const Tensor &weight,
     // Explicit debug/ablation overrides
     if (mode == PolyMode::Form2b) {
         return run_form2b_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
-    }
-    if (mode == PolyMode::Form1) {
-        return run_form1_cold(y, w, b, eps, Bi, Ci, Hi, Wi, kbi, kci, khi, kwi, si, dev, stream);
     }
     if (mode == PolyMode::Form1Hot && fixed_parameter(weight) && fixed_parameter(bias)) {
         const bool cap_h = c10::cuda::currentStreamCaptureStatusMayInitCtx() !=

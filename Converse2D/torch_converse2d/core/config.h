@@ -33,9 +33,8 @@ enum class RowCufftdxMode : int {
 enum class PolyphaseMode : int {
     Auto = 0,
     Off = 1,
-    Form1 = 2,
-    Form1Hot = 3,
-    Form2b = 4,
+    Form1Hot = 2,
+    Form2b = 3,
 };
 
 enum class PolyphaseTrainMode : int64_t {

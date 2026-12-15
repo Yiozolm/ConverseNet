@@ -75,11 +75,6 @@ cudaError_t launch_col_form1_hot(
     int chunk_planes, int plane_offset, int C, int H, int W, int kb,
     cudaStream_t stream);
 
-cudaError_t launch_col_form1_cold(
-    float2 *spec, const float *weight, const float *bias, double eps,
-    int chunk_planes, int plane_offset, int C, int H, int W,
-    int kb, int kc, int kh, int kw, int scale, cudaStream_t stream);
-
 cudaError_t launch_spatial_reconstruct(
     const float *y, const float *z, const float *weight, float *out,
     int chunk_planes, int plane_offset, int C, int H, int W,
