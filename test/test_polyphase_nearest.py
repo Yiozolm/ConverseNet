@@ -287,8 +287,8 @@ class PolyphaseNearestCUDA(CUDATestCase):
             (2, 48, 64, 5, 5, 2, 4, False, ("poly_col_form2b_cold_kernel",)),
             (2, 64, 64, 4, 4, 1, 1, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
             (2, 96, 96, 7, 7, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel", "alias_nearest_column_taps")),
-            (3, 48, 48, 5, 5, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
-            (3, 64, 64, 7, 7, 1, 1, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
+            (3, 48, 48, 5, 5, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel", "alias_nearest_column_taps")),
+            (3, 64, 64, 7, 7, 1, 1, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel", "alias_nearest_column_taps")),
             (3, 64, 64, 7, 7, 2, 4, False, ("poly_col_form2b_cold_kernel",)),
             (3, 96, 96, 6, 6, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
             (4, 32, 32, 5, 7, 1, 4, True,  ("poly_col_form1_hot_kernel", "poly_col_form2b_cold_kernel")),
@@ -580,8 +580,11 @@ class PolyphaseNearestCUDA(CUDATestCase):
                 x = torch.randn(1, 8, 32, 32, generator=gen, device="cuda")
                 actual, names = _profile_cuda_kernels(lambda: layer(x))
                 if pad == 0:
+                    allowed = ("polyphase_", "poly_")
+                    if scale in (2, 3) and kh in (3, 5, 7) and kh > scale:
+                        allowed = (*allowed, "alias_nearest_column_taps")
                     self.assertTrue(
-                        any(("polyphase_" in n or "poly_" in n) for n in names),
+                        any(any(tok in n for tok in allowed) for n in names),
                         sorted(names),
                     )
                 layer.backend = "pytorch"

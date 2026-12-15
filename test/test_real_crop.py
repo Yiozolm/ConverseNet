@@ -12,7 +12,7 @@ ROOT = pathlib.Path(os.environ.get("CONVERSE_TEST_ROOT", pathlib.Path(__file__).
 sys.path.insert(0, str(ROOT / "test"))
 sys.path.insert(0, str(ROOT))
 import torch
-from support import CUDATestCase, training_path_scope
+from support import CUDATestCase, profiler_activities, training_path_scope
 
 
 def candidate(z, pad):
@@ -134,7 +134,7 @@ class RealCropContracts(CUDATestCase):
             self.assertTrue(has_real_crop_node(out), "eligible reverse path was not selected")
             self.assertNotIn("SliceBackward0", node_names(out))
             g = upstream(out.shape, "contiguous")
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+            with torch.profiler.profile(activities=profiler_activities()) as trace:
                 dz = torch.autograd.grad(out, z, g)[0]
             events = {event.key for event in trace.key_averages()}
             self.assertTrue(any("RealCropBackward" in event for event in events),

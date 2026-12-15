@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, fixture, leaves, check_operator_results, training_path_scope
+from support import CUDATestCase, fixture, leaves, check_operator_results, profiler_activities, training_path_scope
 from models.converse_core import converse2d_reference
 from fp32_baseline import converse2d_reference as baseline_reference
 from numerical_policy import assert_budget
@@ -98,7 +98,7 @@ class PSFPreparationCUDA(CUDATestCase):
         data = leaves(raw, "cuda")
         gradient = up.cuda()
         with training_path_scope("half"):
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as half_trace:
+            with torch.profiler.profile(activities=profiler_activities()) as half_trace:
                 for _ in range(2):
                     output_half = torch.ops.converse2d.forward(*data, 1)
                     torch.autograd.grad(output_half, data, gradient)
@@ -113,7 +113,7 @@ class PSFPreparationCUDA(CUDATestCase):
 
         data = leaves(raw, "cuda")
         with training_path_scope("full"):
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+            with torch.profiler.profile(activities=profiler_activities()) as trace:
                 for _ in range(2):
                     output = torch.ops.converse2d.forward(*data, 1)
                     torch.autograd.grad(output, data, gradient)

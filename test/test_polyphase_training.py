@@ -10,7 +10,26 @@ import torch.nn.functional as F
 from fp32_baseline import converse2d_fp32
 from models.converse_core import converse2d_reference
 from numerical_policy import SEEDED_MIN_SEEDS, comparison, seeded_comparison
-from support import CUDATestCase
+from support import (
+    CUDATestCase,
+    has_full_solve,
+    has_half_training_node,
+    training_path_scope,
+)
+
+
+def _has_grad_node(tensor, token):
+    pending = [tensor.grad_fn] if tensor.grad_fn is not None else []
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if token in node.name():
+            return True
+        pending.extend(parent for parent, _ in node.next_functions if parent is not None)
+    return False
 
 
 class PolyphaseTrainingCUDA(CUDATestCase):
@@ -471,35 +490,101 @@ class PolyphaseTrainingCUDA(CUDATestCase):
         self.assertTrue(torch.equal(out_g.detach(), out_e.detach()))
         graph.reset()
 
+    def test_module_training_dispatch_converse2d_and_usrnet(self):
+        from models.converse_usrnet import ConvReverseDataNet
+        from models.util_converse import Converse2D
+
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        device = torch.device("cuda")
+
+        # Default strict FP32 auto dispatch across Converse2D and ConvReverseDataNet (64x64, pad=0)
+        for s, k in ((2, 2), (2, 6), (3, 7), (4, 7)):
+            with self.subTest(module_dispatch=(s, k)):
+                x = torch.randn(1, 64, 64, 64, device=device, requires_grad=True)
+                layer = Converse2D(64, 64, k, scale=s, padding=0, backend="cuda").cuda().train()
+                out_c2d = layer(x)
+                self.assertTrue(_has_grad_node(out_c2d, "PolyphaseNearestTrain"), out_c2d.grad_fn)
+                self.assertTrue(has_half_training_node(out_c2d))
+                self.assertFalse(has_full_solve(out_c2d))
+
+                dnet = ConvReverseDataNet(backend="cuda").cuda().train()
+                kw = (torch.randn(1, 64, k, k, device=device) * 0.1).requires_grad_(True)
+                out_d = dnet(x, kw, s)
+                self.assertTrue(_has_grad_node(out_d, "PolyphaseNearestTrain"), out_d.grad_fn)
+                self.assertTrue(has_half_training_node(out_d))
+                self.assertFalse(has_full_solve(out_d))
+
+                # Explicit CONVERSE2D_POLYPHASE_TRAIN=0 bypasses PolyphaseNearestTrain cleanly
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "0"}):
+                    out_c2d_off = layer(x)
+                    out_d_off = dnet(x, kw, s)
+                    self.assertFalse(_has_grad_node(out_c2d_off, "PolyphaseNearestTrain"))
+                    self.assertFalse(_has_grad_node(out_d_off, "PolyphaseNearestTrain"))
+                    self.assertTrue(has_half_training_node(out_c2d_off))
+                    self.assertTrue(has_half_training_node(out_d_off))
+
+                # Full training path must still bypass nearest/polyphase and use FullSolve
+                with training_path_scope("full"):
+                    out_c2d_full = layer(x)
+                    out_d_full = dnet(x, kw, s)
+                    self.assertTrue(has_full_solve(out_c2d_full))
+                    self.assertTrue(has_full_solve(out_d_full))
+                    self.assertFalse(_has_grad_node(out_c2d_full, "PolyphaseNearestTrain"))
+                    self.assertFalse(_has_grad_node(out_d_full, "PolyphaseNearestTrain"))
+
     def test_usrnet_short_adam_trajectory_parity(self):
         from models.converse_usrnet import ConverseUSRNet
-        torch.manual_seed(73001)
-        x = torch.rand(1, 3, 32, 32, device="cuda")
-        tgt = torch.rand(1, 3, 96, 96, device="cuda")
-        k = torch.randn(1, 1, 49, device="cuda").softmax(-1).view(1, 1, 7, 7)
 
-        m_ref = ConverseUSRNet(num_iterations=1, num_blocks=1, backend="cuda").cuda().train()
-        m_poly = ConverseUSRNet(num_iterations=1, num_blocks=1, backend="cuda").cuda().train()
-        m_poly.load_state_dict(m_ref.state_dict())
-        opt_ref = torch.optim.Adam(m_ref.parameters(), lr=1e-4)
-        opt_poly = torch.optim.Adam(m_poly.parameters(), lr=1e-4)
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
 
-        for _ in range(3):
-            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "0"}):
-                opt_ref.zero_grad()
-                l_ref = F.mse_loss(m_ref(x, k, 3), tgt)
-                l_ref.backward()
-                opt_ref.step()
-            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "force"}):
-                opt_poly.zero_grad()
-                l_poly = F.mse_loss(m_poly(x, k, 3), tgt)
-                l_poly.backward()
-                opt_poly.step()
+        # Verify actual PolyphaseNearestTrain execution inside ConverseUSRNet in auto mode
+        # (sf=3 at 64x64 and sf=4 at 32x32) and force mode (sf=2 at 32x32).
+        for sf, hw, poly_env in ((3, 64, "auto"), (4, 32, "auto"), (2, 32, "force")):
+            with self.subTest(usrnet_adam=(sf, hw, poly_env)):
+                torch.manual_seed(73001 + sf * 100 + hw)
+                x = torch.rand(1, 3, hw, hw, device="cuda")
+                tgt = torch.rand(1, 3, hw * sf, hw * sf, device="cuda")
+                k = torch.randn(1, 1, 49, device="cuda").softmax(-1).view(1, 1, 7, 7)
 
-        self.assertLess(abs(l_poly.item() - l_ref.item()) / max(abs(l_ref.item()), 1e-12), 1e-5)
-        for (_, pr), (_, pp) in zip(m_ref.named_parameters(), m_poly.named_parameters()):
-            rel = float((pp.detach() - pr.detach()).norm() / pr.detach().norm().clamp_min(1e-12))
-            self.assertLess(rel, 1e-4)
+                m_ref = ConverseUSRNet(num_iterations=1, num_blocks=1, backend="cuda").cuda().train()
+                m_poly = ConverseUSRNet(num_iterations=1, num_blocks=1, backend="cuda").cuda().train()
+                m_poly.load_state_dict(m_ref.state_dict())
+                opt_ref = torch.optim.Adam(m_ref.parameters(), lr=1e-4)
+                opt_poly = torch.optim.Adam(m_poly.parameters(), lr=1e-4)
+
+                for step in range(3):
+                    with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": "0"}):
+                        opt_ref.zero_grad()
+                        out_ref = m_ref(x, k, sf)
+                        if step == 0:
+                            self.assertFalse(
+                                _has_grad_node(out_ref, "PolyphaseNearestTrain"),
+                                f"sf={sf}: ref unexpectedly hit PolyphaseNearestTrain",
+                            )
+                        l_ref = F.mse_loss(out_ref, tgt)
+                        l_ref.backward()
+                        opt_ref.step()
+                    with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE_TRAIN": poly_env}):
+                        opt_poly.zero_grad()
+                        out_poly = m_poly(x, k, sf)
+                        if step == 0:
+                            self.assertTrue(
+                                _has_grad_node(out_poly, "PolyphaseNearestTrain"),
+                                f"sf={sf} env={poly_env}: poly did NOT hit PolyphaseNearestTrain",
+                            )
+                            self.assertTrue(has_half_training_node(out_poly))
+                        l_poly = F.mse_loss(out_poly, tgt)
+                        l_poly.backward()
+                        opt_poly.step()
+
+                self.assertLess(abs(l_poly.item() - l_ref.item()) / max(abs(l_ref.item()), 1e-12), 1e-5)
+                for (name, pr), (_, pp) in zip(m_ref.named_parameters(), m_poly.named_parameters()):
+                    rel = float((pp.detach() - pr.detach()).norm() / pr.detach().norm().clamp_min(1e-12))
+                    self.assertLess(rel, 1e-4, f"sf={sf} param={name} rel={rel}")
 
 
 if __name__ == "__main__":

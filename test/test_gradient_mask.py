@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, fixture, leaves, check_operator_results, training_path_scope
+from support import CUDATestCase, compare_spatial, fixture, leaves, check_operator_results, profiler_activities, training_path_scope
 from models.converse_core import converse2d_reference
 
 
@@ -57,7 +57,7 @@ class GradientMaskCUDA(CUDATestCase):
                     data = leaves(raw, "cuda", needs=tuple(i == index for i in range(4)))
                     output = torch.ops.converse2d.forward(*data, scale)
                     gradient = upstream.cuda()
-                    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+                    with torch.profiler.profile(activities=profiler_activities()) as trace:
                         torch.autograd.grad(output, data[index], gradient)
                     sums = sum(event.count for event in trace.key_averages()
                                if event.key == "aten::sum")

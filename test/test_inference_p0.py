@@ -4,7 +4,7 @@ import unittest
 import torch
 
 from support import (CUDATestCase, ExtensionTestCase, compare_spatial, fixture,
-                     has_half_training_node, leaves, profiled, training_path_scope)
+                     has_half_training_node, leaves, profiled, profiler_activities, training_path_scope)
 from models.converse_core import converse2d_reference
 from fp32_baseline import converse2d_fp32
 from numerical_policy import assert_budget
@@ -38,7 +38,7 @@ class InferenceP0(CUDATestCase):
                     with first():
                         torch.ops.converse2d.forward(*data, scale)
                     with second():
-                        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+                        with torch.profiler.profile(activities=profiler_activities()) as trace:
                             cached = torch.ops.converse2d.forward(*data, scale)
                         counts = {event.key: event.count for event in trace.key_averages()}
                         self.assertEqual(counts.get("aten::fft_rfft2"), 2)
@@ -77,7 +77,7 @@ class InferenceP0(CUDATestCase):
         torch.ops.converse2d.clear_cache()
         with torch.enable_grad():
             _, cold = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+            with torch.profiler.profile(activities=profiler_activities()) as trace:
                 torch.ops.converse2d.forward(*data, 2)
             events = {event.key: event.count for event in trace.key_averages()}
             self.assertIn("aten::constant_pad_nd", cold)

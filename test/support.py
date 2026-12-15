@@ -62,6 +62,7 @@ HALF_TRAINING_NODES = (
     "ZSplitS1Train",
     "ColumnS1Train",
     "TapsS1SharedTrain",
+    "PolyphaseNearestTrain",
     "AliasNearestTrain",
     "AliasIndepTrain",
     "SpatialSelfOrNearestTrain",
@@ -97,15 +98,20 @@ class training_path_scope:
         torch.ops.converse2d._set_training_path(self.previous)
 
 
-def profiled(call):
-    """Inspect CPU dispatcher events for routing, never performance timing."""
-    # Include CUDA activity when available so Linux PyTorch 2.11+cu130 Kineto
-    # (SyncActivityProfilerHandler) does not lock the process into CPU-only mode
-    # for later CUDA-kernel profiling tests.
+def profiler_activities():
+    """Include CUDA activity when available so Linux PyTorch 2.11+cu130 Kineto
+    (SyncActivityProfilerHandler) does not lock the process into CPU-only mode
+    for later CUDA-kernel profiling tests.
+    """
     activities = [torch.profiler.ProfilerActivity.CPU]
     if CUDA_BUILD:
         activities.append(torch.profiler.ProfilerActivity.CUDA)
-    with torch.profiler.profile(activities=activities) as trace:
+    return activities
+
+
+def profiled(call):
+    """Inspect CPU dispatcher events for routing, never performance timing."""
+    with torch.profiler.profile(activities=profiler_activities()) as trace:
         output = call()
     return output, {
         event.key for event in trace.key_averages()

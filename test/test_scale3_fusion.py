@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, fixture, leaves, training_path_scope
+from support import CUDATestCase, compare_spatial, fixture, leaves, profiler_activities, training_path_scope
 from numerical_policy import assert_budget
 
 
@@ -115,7 +115,7 @@ class Scale3FusionCUDA(CUDATestCase):
                                  generator=generator).cuda()
             regularizer = torch.full((1, 3, 1, 1), .1, device="cuda")
             upstream = torch.ones_like(prior)
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+            with torch.profiler.profile(activities=profiler_activities()) as trace:
                 output = torch.ops.converse2d._training_full_spectral(y, prior, kernel, regularizer, 3)
                 torch.autograd.grad(output, y, upstream)
             counts = {event.key: event.count for event in trace.key_averages()}

@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, leaves, check_operator_results, training_path_scope
+from support import CUDATestCase, compare_spatial, leaves, check_operator_results, profiler_activities, training_path_scope
 from models.converse_core import converse2d_reference
 from fp32_baseline import converse2d_reference as baseline_reference
 from numerical_policy import assert_budget
@@ -93,7 +93,7 @@ class BatchReduceCUDA(CUDATestCase):
             incoming = torch.ones_like(p)
             out = torch.ops.converse2d._training_full_spectral(y, p, k, regularizer, 1)
             requested = [value for value in (y, p, k) if value.requires_grad]
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+            with torch.profiler.profile(activities=profiler_activities()) as trace:
                 torch.autograd.grad(out, requested, incoming)
             sums = sum(event.count for event in trace.key_averages() if event.key == "aten::sum")
             with self.subTest(batch=batch, width=width, kb=kb, kc=kc, ny=ny, np=np):

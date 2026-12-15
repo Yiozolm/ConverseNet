@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT_HINT))
 
 import torch
 import torch.nn.functional as F
-from support import CUDATestCase, profiled, training_path_scope
+from support import CUDATestCase, profiled, profiler_activities, training_path_scope
 from models.converse_core import converse2d_reference, converse2d_fp32
 from fp32_baseline import converse2d_reference as baseline_reference
 from numerical_policy import assert_budget
@@ -357,7 +357,7 @@ class CircularPreparationContracts(CUDATestCase):
     def test_kernel_fft_runs_per_call_and_parameter_updates_are_observed(self):
         raw, g = fixture(batch=2)
         a = leaves(raw)
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        with torch.profiler.profile(activities=profiler_activities()) as trace:
             first = candidate_spatial(*a, 2)
             second = candidate_spatial(*a, 2)
         calls = {event.key: event.count for event in trace.key_averages()}

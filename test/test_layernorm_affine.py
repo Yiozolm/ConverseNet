@@ -1,7 +1,7 @@
 """LayerNorm keeps its affine gradient order and routes training statistics to the fused kernel."""
 import unittest
 import torch
-from support import CUDATestCase
+from support import CUDATestCase, profiler_activities
 from numerical_policy import comparison
 
 
@@ -89,20 +89,20 @@ class LayerNormAffineCUDA(CUDATestCase):
         from models.util_converse import LayerNorm
         layer = LayerNorm(64, data_format='channels_first').cuda()
         x = torch.randn(2, 64, 128, 128, device='cuda', requires_grad=True)
-        with torch.no_grad(), torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        with torch.no_grad(), torch.profiler.profile(activities=profiler_activities()) as trace:
             layer(x)
         counts = {event.key:event.count for event in trace.key_averages()}
         self.assertNotIn('aten::mean', counts)
         self.assertEqual(counts.get('converse2d::_channel_layernorm'), 1)
         self.assertNotIn('converse2d::_channel_affine', counts)
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        with torch.profiler.profile(activities=profiler_activities()) as trace:
             layer(x)
         training = {event.key:event.count for event in trace.key_averages()}
         self.assertNotIn('aten::mean', training)
         self.assertEqual(training.get('converse2d::_channel_layernorm_forward_stats'), 1)
         self.assertNotIn('converse2d::_channel_affine', training)
         self.assertNotIn('converse2d::_channel_layernorm', training)
-        with torch.no_grad(), torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        with torch.no_grad(), torch.profiler.profile(activities=profiler_activities()) as trace:
             layer(x[:, :, :5, :7].contiguous())
         small = {event.key:event.count for event in trace.key_averages()}
         self.assertNotIn('aten::mean', small)

@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from support import CUDATestCase, compare_spatial, leaves, check_operator_results, training_path_scope
+from support import CUDATestCase, compare_spatial, leaves, check_operator_results, profiler_activities, training_path_scope
 
 
 def spectral_reference(y, prior, kernel, regularizer):
@@ -96,7 +96,7 @@ class Scale2KernelFusionCUDA(CUDATestCase):
                 upstream = torch.randn(prior.shape, dtype=torch.complex64, generator=generator).cuda()
                 output = torch.ops.converse2d._training_full_spectral(y, prior, kernel, regularizer, 2)
                 requested = (kernel, regularizer) if need_bias else (kernel,)
-                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+                with torch.profiler.profile(activities=profiler_activities()) as trace:
                     torch.autograd.grad(output, requested, upstream)
                 events = {event.key for event in trace.key_averages()}
                 with self.subTest(kb=kb, kc=kc, need_bias=need_bias):

@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from support import (ROOT, CUDATestCase, ExtensionTestCase, has_full_solve,
-                     has_half_training_node, training_path_scope)
+                     has_half_training_node, profiler_activities, training_path_scope)
 from fp32_baseline import converse2d_fp32 as frozen_half
 from fp32_baseline import converse2d_reference as frozen_full
 from models.converse_core import converse2d_reference as reference64
@@ -35,9 +35,13 @@ def production(values, eps=1e-5, variant='v7'):
 
 
 def traced(call):
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+    with torch.profiler.profile(activities=profiler_activities()) as trace:
         out = call()
-    return out, {event.key: event.count for event in trace.key_averages()}
+    return out, {
+        event.key: event.count
+        for event in trace.key_averages()
+        if event.device_type == torch.autograd.DeviceType.CPU
+    }
 
 
 def check_budget(test, actual, values, eps=1e-5):
