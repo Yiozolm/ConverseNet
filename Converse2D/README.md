@@ -1,5 +1,7 @@
 # Converse2D FP32
 
+> For mathematical derivations, the compact 6-layer directory layout (`math/`, `runtime/`, `planner/`, `solvers/`, `peripheral/`, `reference/`), the frozen `T2-GS + C3 + C4a` numerical safety policy, the hardware-aware cost model, cache lifecycle, sync inventory, and the 15-minute live debugging playbook, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 By default, production inputs, weights, regularization parameters and outputs are
 `torch.float32`, and FFT spectra are `complex64`. Other tensor dtypes and historical v2–v6 variants
 are rejected; `variant="v7"` remains for checkpoint/configuration compatibility.
@@ -19,7 +21,7 @@ selects the CUDA training path, and `torch.ops.converse2d._set_training_path(nam
 / `torch.ops.converse2d._training_path()` switch or inspect it at run time:
 - `half` (default): Tier H1 + Tier H2 cuFFTDx half-spectrum training (`CONVERSE2D_ALIAS_COLUMN_TRAIN=1|0` overrides the 96 KiB `s in {2,3}` column threshold for diagnosis);
 - `half_h1`: Tier H1 general half-spectrum CUDA kernels only;
-- `full`: legacy v0.4.0 full-spectrum fused first-order solver (`training/legacy_full/`).
+- `full`: legacy v0.4.0 full-spectrum fused first-order solver (`solvers/legacy_full/`).
 
 In `ConverseBlockAlphaVariant` and `MultiConverseBlockAlphaVariant`, NHWC peripheral
 fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/TC
