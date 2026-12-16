@@ -6,6 +6,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
 
 namespace converse2d::otf {
@@ -58,6 +60,8 @@ __global__ void column_sums_kernel(const float *__restrict__ weight,
     s[i] = converse2d::math::df_pack(sum);
 }
 
+constexpr int kBlockThreads = 256;
+
 // Coalesced half-spectrum OTF[kbc, u, v] = round_f32(sum_a R[a, u] S[kbc, a, v]).
 __global__ void otf_from_pair_kernel(const float4 *__restrict__ r,
                                      const float4 *__restrict__ s,
@@ -67,23 +71,55 @@ __global__ void otf_from_pair_kernel(const float4 *__restrict__ r,
                                      const int *__restrict__ pred = nullptr) {
     if (pred && __ldg(pred) == 0)
         return;
-    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= total)
-        return;
-    const long long v = i % half, rest = i / half;
-    const long long u = rest % H, kbc = rest / H;
-    const float4 *column = s + kbc * kh * half + v;
-    Complex fb{{0.f, 0.f}, {0.f, 0.f}};
-    for (long long a = 0; a < kh; ++a)
-        fb = converse2d::math::df_cmul_add(
-            converse2d::math::df_unpack(r[a * H + u]),
-            converse2d::math::df_unpack(column[a * half]), fb);
-    fb_out[i] = make_float2(converse2d::math::df_round(fb.re),
-                            converse2d::math::df_round(fb.im));
+    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const long long v = i % half, rest = i / half;
+        const long long u = rest % H, kbc = rest / H;
+        const float4 *column = s + kbc * kh * half + v;
+        Complex fb{{0.f, 0.f}, {0.f, 0.f}};
+        for (long long a = 0; a < kh; ++a)
+            fb = converse2d::math::df_cmul_add(
+                converse2d::math::df_unpack(r[a * H + u]),
+                converse2d::math::df_unpack(column[a * half]), fb);
+        fb_out[i] = make_float2(converse2d::math::df_round(fb.re),
+                                converse2d::math::df_round(fb.im));
+    }
 }
 
 inline unsigned grid_256(int64_t n) {
-    return static_cast<unsigned>((n + 255) / 256);
+    return static_cast<unsigned>((n + kBlockThreads - 1) / kBlockThreads);
+}
+
+// One resident wave (SM_count * max_active_blocks_per_SM) cached per device.
+// Limits empty-CTA launch/retire overhead on the predicated flag==0 fast path
+// while keeping every SM saturated via the grid-stride loop when flag!=0.
+// Unconditional callers (build_otf_and_lam) keep the full grid_256 launch.
+unsigned predicated_otf_grid(int dev, int64_t n) {
+    const int64_t full = (n + kBlockThreads - 1) / kBlockThreads;
+    static std::atomic<int> cap_cache[64]{};
+    const bool cacheable = dev >= 0 && dev < 64;
+    int cap = cacheable ? cap_cache[dev].load(std::memory_order_relaxed) : 0;
+    if (cap <= 0) {
+        int sms = 0, active = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            cudaGetLastError();
+            sms = 0;
+        }
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &active, otf_from_pair_kernel, kBlockThreads, 0) != cudaSuccess) {
+            cudaGetLastError();
+            active = 0;
+        }
+        if (sms > 0 && active > 0) {
+            const int64_t prod = static_cast<int64_t>(sms) * active;
+            cap = static_cast<int>(std::min<int64_t>(prod, INT_MAX));
+            if (cacheable)
+                cap_cache[dev].store(cap, std::memory_order_relaxed);
+        }
+    }
+    const int64_t limited = cap > 0 ? std::min<int64_t>(full, static_cast<int64_t>(cap)) : full;
+    return static_cast<unsigned>(std::min<int64_t>(limited, int64_t{UINT_MAX}));
 }
 } // namespace
 
@@ -132,11 +168,15 @@ at::Tensor build_otf_df64_if(
     const int *pred = pred_if_nonzero.defined() ? pred_if_nonzero.const_data_ptr<int>() : nullptr;
     auto [r, s] = build_pair_tables_df64(source, H, W, kc, at::Tensor(), 0, 0.0, nullptr, pred);
     auto fb = at::empty({kb, kc, H, half}, source.options().dtype(at::kComplexFloat));
-    otf_from_pair_kernel<<<grid_256(fb.numel()), 256, 0, stream>>>(
-        reinterpret_cast<const float4 *>(r.const_data_ptr<float>()),
-        reinterpret_cast<const float4 *>(s.const_data_ptr<float>()),
-        reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half, pred);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (fb.numel() > 0) {
+        const unsigned grid = pred ? predicated_otf_grid(source.get_device(), fb.numel())
+                                   : grid_256(fb.numel());
+        otf_from_pair_kernel<<<grid, kBlockThreads, 0, stream>>>(
+            reinterpret_cast<const float4 *>(r.const_data_ptr<float>()),
+            reinterpret_cast<const float4 *>(s.const_data_ptr<float>()),
+            reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half, pred);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
     return fb;
 }
 
