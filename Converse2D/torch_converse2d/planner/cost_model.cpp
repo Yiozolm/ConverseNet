@@ -41,6 +41,9 @@ constexpr double kLaunchGraphUs = 0.80;
 constexpr double kPersistSetupUs = 3.0;
 // Dense FP64 FMA loops without FFT shuffles achieve ~2x kFftEff pipe utilization.
 constexpr double kFp64DensePipeMult = 2.0;
+// Dense straight-line IEEE-754 df64 FP32 loops (no FFT shuffles/barriers) sustain
+// ~0.45 of FMA peak (~90% of 1-op/cycle FP32 ALU issue rate = 2.25 * kFftEff).
+constexpr double kDf64DensePipeMult = 2.25;
 // Blocking D2H error-gate readback (err_t.item()) plus pipeline-drain latency
 // for Polyphase Form 1 training; calibrated on bare-metal/WDDM/datacenter plateau [44, 66] us.
 constexpr double kGateSyncUs = 50.0;
@@ -1348,8 +1351,8 @@ double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRa
 
     const double mf = 1.0 - l2_hit_fraction(p * (2.5 * v_fy + v_fz) + v_k, p * (v_lr + v_hr), false, rates);
     const double mk = 1.0 - l2_hit_fraction(v_k, p * v_hr, false, rates);
-    // half_psf_kernels.cu: kh in {3,5,7} uses FP32 symmetric synthesis + 32x4 coalesced adjoint;
-    // general kh uses complex<double> r64/s (16 B/elem reads) with kh-pass general adjoint.
+    // Forward uses unified high-precision df64/FP64 OTF (core/otf_df64.cu).
+    // Backward: kh in {3,5,7} uses 32x4 coalesced symmetric adjoint; general kh uses kh-pass adjoint.
     const bool odd_psf = (prob.kh == 3 || prob.kh == 5 || prob.kh == 7);
     const int64_t psf_bins_i = kbc_i * Hs * hr_half;
     const double psf_bins = static_cast<double>(psf_bins_i);
@@ -1358,21 +1361,36 @@ double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRa
     double psf_f_us = 0.0, psf_b_us = 0.0;
     {
         // Unified high-precision OTF forward (core/otf_df64.cu): df64 separable for kh*kw<=64.
+        // df_cmul_add = 4*df_mul(7) + 4*df_add(20) = 108 FP32 ops; df_twiddle_neg + accum ~= 648 FP32 ops.
+        // Modeled as 3 separate stages: row_twiddles, column_sums, and otf_from_pair.
         const bool df64_otf = (prob.kh * prob.kw <= 64);
-        const double v_s_df = static_cast<double>(kbc_i * prob.kh * hr_half * 16);
-        const double v_r_df = static_cast<double>(prob.kh * Hs * 16);
-        const double t_prep = df64_otf
-            ? wave_compute_us(ceil_div_i64(kbc_i * prob.kh * hr_half, 256), 4, 8,
-                              256.0 * kw_d * 72.0, 0.0, 0.0, rates)
-            : wave_compute_us(ceil_div_i64(psf_bins_i, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
-                              256.0 * std::log2(std::max(4.0, static_cast<double>(Hs * Ws))) * 5.0 / kFp64DensePipeMult);
-        const double t_syn = df64_otf
-            ? wave_compute_us(ceil_div_i64(psf_bins_i, 256), 4, 8,
-                              256.0 * kh_d * 72.0, 0.0, 0.0, rates)
-            : 0.0;
-        const double l2_syn = v_k + v_s_df + v_r_df + psf_bins * kh_d * 16.0;
-        const double dr_syn = mk * v_k + (1.0 - l2_hit_fraction(v_s_df + v_r_df, v_k, false, rates)) * (v_s_df + v_r_df);
-        psf_f_us = mem_stage_us(dr_syn, l2_syn, t_prep + t_syn, rates, df64_otf ? 3.0 : 4.0, launch_us);
+        if (df64_otf) {
+            constexpr double kDf64CmulAddOps = 108.0;
+            constexpr double kDf64TwiddleAccumOps = 648.0;
+            const double v_s_df = static_cast<double>(kbc_i * prob.kh * hr_half * 16);
+            const double v_r_df = static_cast<double>(prob.kh * Hs * 16);
+            const double ms = 1.0 - l2_hit_fraction(v_s_df + v_r_df, v_k, false, rates);
+            const double t_row = wave_compute_us(
+                ceil_div_i64(prob.kh * Hs, 256), 4, 8,
+                256.0 * kDf64TwiddleAccumOps / kDf64DensePipeMult, 0.0, 0.0, rates);
+            const double t_prep = wave_compute_us(
+                ceil_div_i64(kbc_i * prob.kh * hr_half, 256), 4, 8,
+                256.0 * kw_d * kDf64TwiddleAccumOps / kDf64DensePipeMult, 0.0, 0.0, rates);
+            const double t_syn = wave_compute_us(
+                ceil_div_i64(psf_bins_i, 256), 4, 8,
+                256.0 * kh_d * kDf64CmulAddOps / kDf64DensePipeMult, 0.0, 0.0, rates);
+            psf_f_us =
+                mem_stage_us(ms * v_r_df, v_r_df, t_row, rates, 1.0, launch_us) +
+                mem_stage_us(ms * v_s_df, v_s_df, t_prep, rates, 1.0, launch_us) +
+                mem_stage_us(mk * v_k + ms * (v_s_df + v_r_df),
+                             v_k + v_s_df + v_r_df + psf_bins * kh_d * 16.0,
+                             t_syn, rates, 1.0, launch_us);
+        } else {
+            const double t_fp64 = wave_compute_us(
+                ceil_div_i64(psf_bins_i, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
+                256.0 * std::log2(std::max(4.0, static_cast<double>(Hs * Ws))) * 5.0 / kFp64DensePipeMult);
+            psf_f_us = mem_stage_us(mk * v_k, v_k * 2.0, t_fp64, rates, 4.0, launch_us);
+        }
     }
     if (odd_psf) {
         if (prob.need_kb) {

@@ -59,7 +59,10 @@ __global__ void check_alias_taps_safe_kernel(
     const float pw_mean = pw_sum * (1.0f / static_cast<float>(SCALE * SCALE));
     const float den = pw_mean + lam_c;
     if (bad || !isfinite(den) || (den + sqrtf(pw_mean) < kTapsCheckRatio * m_max)) {
-        *needs_df64 = 1;
+        const unsigned active = __activemask();
+        if ((static_cast<int>(threadIdx.x) & 31) == __ffs(static_cast<int>(active)) - 1) {
+            atomicOr(needs_df64, 1);
+        }
     }
 }
 

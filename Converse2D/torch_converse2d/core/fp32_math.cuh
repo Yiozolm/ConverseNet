@@ -151,7 +151,7 @@ __device__ __forceinline__ float taps_l1_bound(const float2 *ctab) {
 }
 
 // Device-side alias-group condition check (zero CPU-GPU sync, CUDA-Graph safe):
-// sets *needs_df64 = 1 iff any alias group has a non-finite tap bound, lam, or
+// atomically sets *needs_df64 = 1 iff any alias group has a non-finite tap bound, lam, or
 // denominator, or den + sqrt(pw_mean) < M_max / 64 (the prior M/4 guard is
 // strictly redundant for S <= 16 in exact arithmetic and yields FN = 0 in
 // IEEE-754 binary32 RNE, with conservative-only FP for M_max <= 0x1.bb67aep-73).

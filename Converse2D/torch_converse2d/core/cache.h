@@ -56,13 +56,19 @@ inline bool fixed_parameter(const Tensor &t) {
 // own budget and admission (fixed_filter.cpp). Either `transfer` (G^T for
 // general small kernels) or separable tap tables (`tab`, `twid`, `lambda` for
 // odd kh in {3, 5, 7}) is populated.
+inline constexpr int8_t kTapSafetyUnverified = 0;
+inline constexpr int8_t kTapSafetySafe = 1;
+inline constexpr int8_t kTapSafetyUnsafe = -1;
+
 struct TransferEntry {
     // Holding the sources prevents TensorImpl address reuse.
     Tensor weight, bias, transfer, tab, twid, lambda, uz;
     Snapshot weight_state, bias_state;
     double eps;
     int64_t h, w, stream, nearest_scale;
+    int device;
     bool inference, is_taps;
+    int8_t fp32_safety; // kTapSafety{Unverified,Safe,Unsafe}; rejected sentinel may omit tab
     size_t bytes;
     uint64_t last_used; // transfer_clock of the latest lookup that used it
 };
