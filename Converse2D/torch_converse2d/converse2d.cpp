@@ -1,15 +1,15 @@
-#include "core/cache.h"
-#include "core/mixed_io.h"
-#include "core/runtime.h"
+#include "runtime/cache.h"
+#include "runtime/mixed_io.h"
+#include "runtime/runtime.h"
 #include "dispatch.h"
-#include "inference/cufftdx_inference.h"
-#include "inference/polyphase_inference.h"
+#include "solvers/spectral/cufftdx_inference.h"
+#include "solvers/polyphase/polyphase_inference.h"
 #include "planner/cost_model.h"
 #ifdef CONVERSE2D_WITH_CUDA
-#include "core/cufftdx_row_tma.h"
-#include "inference/cufftdx_infer.h"
-#include "training/half/cufftdx_train.h"
-#include "training/half/polyphase_train.h"
+#include "runtime/cufftdx_row_tma.h"
+#include "solvers/spectral/cufftdx_infer.h"
+#include "solvers/spectral/cufftdx_train.h"
+#include "solvers/polyphase/polyphase_train.h"
 #endif
 #include "peripheral/alpha_residual.h"
 #include "peripheral/fused_block_tc.h"
@@ -17,10 +17,10 @@
 #include "peripheral/layernorm.h"
 #include "peripheral/pointwise_lt.h"
 #include "peripheral/pointwise_wgrad.h"
-#include "training/half/half_training.h"
-#include "training/legacy_full/full_training.h"
+#include "solvers/spectral/half_training.h"
+#include "solvers/legacy_full/full_training.h"
 #ifdef CONVERSE2D_WITH_CUDA
-#include "training/legacy_full/fft_callbacks.h"
+#include "solvers/legacy_full/fft_callbacks.h"
 #endif
 #include <torch/extension.h>
 

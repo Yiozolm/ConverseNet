@@ -1,5 +1,7 @@
 # Converse2D FP32
 
+> For mathematical derivations, the compact 6-layer directory layout (`math/`, `runtime/`, `planner/`, `solvers/`, `peripheral/`, `reference/`), the frozen `T2-GS + C3 + C4a` numerical safety policy, the hardware-aware cost model, cache lifecycle, sync inventory, and the 15-minute live debugging playbook, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 By default, production inputs, weights, regularization parameters and outputs are
 `torch.float32`, and FFT spectra are `complex64`. Other tensor dtypes and historical v2–v6 variants
 are rejected; `variant="v7"` remains for checkpoint/configuration compatibility.
@@ -8,8 +10,11 @@ With gradients enabled and at least one differentiable input, CUDA defaults to
 the half-spectrum training solver (`CONVERSE2D_TRAINING_PATH=half`), combining
 Tier H1 general half-spectrum CUDA kernels with Tier H2 cuFFTDx single-pass SMEM
 (`ZSplitS1Train`), three-pass column (`ColumnS1Train`), and alias-coupled column
-(`AliasIndepTrain` / `AliasNearestTrain`, engaged when the HR half-spectrum plane
-exceeds 96 KiB) training kernels, plus separable 1D PSF synthesis/adjoints and
+(`AliasNearestTrain`, selected against `SpatialSelfOrNearestTrain` and
+`PolyphaseNearestTrain` by the unified hardware-aware cost model in default
+`CONVERSE2D_POLYPHASE_TRAIN=auto`, and `AliasIndepTrain`, which—along with
+`AliasNearestTrain` when Polyphase routing is disabled or ineligible—uses the
+`> 96 KiB` HR half-spectrum plane heuristic) training kernels, plus separable 1D PSF synthesis/adjoints and
 in-kernel spatial padding/folding across all four padding modes. Higher
 derivatives use differentiable ATen reference fallbacks, and CPU training uses
 the full-spectrum ATen fallback.
@@ -17,9 +22,9 @@ the full-spectrum ATen fallback.
 `CONVERSE2D_TRAINING_PATH=half|half_h1|full` (default `half`, read at first use)
 selects the CUDA training path, and `torch.ops.converse2d._set_training_path(name)`
 / `torch.ops.converse2d._training_path()` switch or inspect it at run time:
-- `half` (default): Tier H1 + Tier H2 cuFFTDx half-spectrum training (`CONVERSE2D_ALIAS_COLUMN_TRAIN=1|0` overrides the 96 KiB `s in {2,3}` column threshold for diagnosis);
+- `half` (default): Tier H1 + Tier H2 cuFFTDx half-spectrum training (`CONVERSE2D_ALIAS_COLUMN_TRAIN=1|0` overrides `s in {2,3}` alias-column selection for diagnosis, bypassing `Polyphase` auto routing in `nearest_spatial` and the 96 KiB heuristic in `AliasIndepTrain`);
 - `half_h1`: Tier H1 general half-spectrum CUDA kernels only;
-- `full`: legacy v0.4.0 full-spectrum fused first-order solver (`training/legacy_full/`).
+- `full`: legacy v0.4.0 full-spectrum fused first-order solver (`solvers/legacy_full/`).
 
 In `ConverseBlockAlphaVariant` and `MultiConverseBlockAlphaVariant`, NHWC peripheral
 fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/TC
@@ -251,7 +256,7 @@ Valid small padding is omitted across all Path A1 shapes (`s in {2, 3, 4}`,
 `kh <= 2, kw <= 2`) because every active polyphase offset is `(0, 0)` and
 cropping complete `s x s` phase blocks cancels it. This eligible module output
 is contiguous with storage offset zero, instead of a view into the padded
-output. Path A2 (`kh > 2` or `kw > 2`, e.g. `s3k3`, `s4k4`) has neighborhood
+output. Path A2 (`kh <= s, kw <= s` with `kh > 2` or `kw > 2`, e.g. `s3k3`, `s4k4`) has neighborhood
 dependence and retains padding. Invalid padding retains the original errors;
 larger valid padding still uses pad/solve/crop. The fast path requires
 normal-range FP32 `eps` and active polyphase/non-legacy routing; other positive

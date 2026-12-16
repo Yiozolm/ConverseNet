@@ -90,13 +90,16 @@ class ReleaseContracts(CUDATestCase):
 
     def test_default_half_training_seeded_fp64_noninferiority(self):
         self.assertEqual(torch.ops.converse2d._training_path(), 'half')
+        # Use 16 independent seeds (preserving original 0..7) across all 160 subtests to reduce
+        # 1-ULP reduction-order variance without relaxing SEEDED_MIN_SEEDS=8, factors, or floors.
+        seeds = max(SEEDED_MIN_SEEDS, 16)
         for scale in (1, 2, 3, 4):
             for kb, kc in ((1, 1), (1, 3), (2, 1), (2, 3)):
                 for weak in (None, 1e-6):
                     regime = 'weak' if weak is not None else 'normal'
                     eps = 1e-8 if weak is not None else 1e-5
                     per_tensor = {k: [] for k in ('output', 'dx', 'dprior', 'dweight', 'dbias')}
-                    for seed in range(SEEDED_MIN_SEEDS):
+                    for seed in range(seeds):
                         g = torch.Generator(device='cpu').manual_seed(81000 + seed * 97 + scale * 13 + kb * 5 + kc)
                         raw = [torch.randn(2, 3, 5, 7, generator=g),
                                torch.randn(2, 3, 5 * scale, 7 * scale, generator=g),

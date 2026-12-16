@@ -888,6 +888,272 @@ class PolyphaseNearestCUDA(CUDATestCase):
             self.assertTrue(torch.equal(f_def, f_32))
             self.assertTrue(torch.equal(s1_def, s1_32))
 
+    def test_cross_dtype_cache_safety_mode_switch_and_graph_cache(self):
+        """Unverified mixed-precision tap caches must never bypass strict FP32 safety gating."""
+        ops = torch.ops.converse2d
+        if not ops._fixed_filter_kind(64, 64):
+            self.skipTest("extension built without cuFFTDx")
+        major, minor = torch.cuda.get_device_capability()
+        cc = major * 10 + minor
+        low_dtypes = []
+        if cc >= 75:
+            low_dtypes.append(torch.float16)
+        if cc >= 80:
+            low_dtypes.append(torch.bfloat16)
+        if not low_dtypes:
+            self.skipTest(f"mixed I/O requires sm_75+, got sm_{cc}")
+
+        device = torch.device("cuda")
+        ops._set_mixed_io(True)
+        self.addCleanup(ops._set_mixed_io, None)
+
+        def rel_l2(got, ref64):
+            return (got.double() - ref64).norm().item() / max(ref64.norm().item(), 1e-30)
+
+        def make_diag(hw, ch=1):
+            hh = torch.arange(hw, device=device, dtype=torch.float32)[:, None]
+            ww = torch.arange(hw, device=device, dtype=torch.float32)[None, :]
+            return torch.cos(2.0 * math.pi * (hh / 3.0 - ww / 3.0)).view(1, 1, hw, hw).expand(1, ch, hw, hw).contiguous()
+
+        def assert_zero_sync(fn):
+            torch.cuda.synchronize()
+            prev = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode(2)
+            try:
+                return fn()
+            finally:
+                torch.cuda.set_sync_debug_mode(prev)
+                torch.cuda.synchronize()
+
+        kd7 = torch.zeros((1, 1, 7, 7), device=device)
+        kd7[:, :, 0:2, 0:2] = 0.25
+        kd7[:, :, 4:6, 4:6] = -0.25
+        ax = torch.arange(7, device=device, dtype=torch.float32) - 3.0
+        xx, yy = torch.meshgrid(ax, ax, indexing="ij")
+        kg7 = torch.exp(-(xx ** 2 + yy ** 2) / 4.5)
+        kg7 = (kg7 / kg7.sum()).view(1, 1, 7, 7).contiguous()
+        b_m40 = torch.full((1, 1, 1, 1), -40.0, device=device)
+
+        with patch.dict(os.environ, {"CONVERSE2D_AMP_MODE": "io", "CONVERSE2D_BACKEND": "cuda"}):
+            # 1. Exact cross-dtype pollution repro (72^2, 84^2 auto; 48^2 POLYPHASE=0)
+            for hw, pe in ((72, "auto"), (84, "auto"), (48, "0")):
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": pe}), torch.no_grad():
+                    x32 = make_diag(hw)
+                    ref = converse2d_reference(
+                        x32.double(), x32.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                        kd7.double(), b_m40.double(), 2, 1e-8,
+                    )
+                    wp = torch.nn.Parameter(kd7.clone(), requires_grad=True)
+                    bp = torch.nn.Parameter(b_m40.clone(), requires_grad=True)
+                    ops.clear_cache()
+                    direct = ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7")
+                    self.assertLess(rel_l2(direct, ref), 2e-6)
+                    for dt in low_dtypes:
+                        with self.subTest(hw=hw, pe=pe, dt=dt):
+                            xl = x32.to(dt)
+                            ops.clear_cache()
+                            fresh_low = ops._nearest_forward(xl, wp, bp, 2, 1e-8, "v7")
+                            self.assertTrue(fresh_low.isfinite().all())
+                            after_low = ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7")
+                            self.assertLess(rel_l2(after_low, ref), 2e-6)
+                            self.assertTrue(torch.equal(after_low, direct))
+                            # Repeated FP32 call hits cached rejection sentinel with 0 blocking sync.
+                            hot_after_low = assert_zero_sync(
+                                lambda: ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7")
+                            )
+                            self.assertTrue(torch.equal(hot_after_low, direct))
+                            # FP32 -> low -> FP32 must keep sentinel safety while allowing low-dtype upgrade.
+                            ops.clear_cache()
+                            _ = ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7")
+                            mid_low = ops._nearest_forward(xl, wp, bp, 2, 1e-8, "v7")
+                            self.assertTrue(mid_low.isfinite().all())
+                            torch.testing.assert_close(mid_low, fresh_low, atol=0, rtol=0)
+                            end_32 = assert_zero_sync(
+                                lambda: ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7")
+                            )
+                            self.assertTrue(torch.equal(end_32, direct))
+
+            # 2. Rejected-entry caching skips check_alias_taps_safe on hot FP32 calls and
+            #    precise_otf fallback does not re-enter unrefined fixed_filter_alias.
+            for hw, pe in ((72, "auto"), (48, "0")):
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": pe}), torch.no_grad():
+                    x32 = make_diag(hw)
+                    wp = torch.nn.Parameter(kd7.clone(), requires_grad=True)
+                    bp = torch.nn.Parameter(b_m40.clone(), requires_grad=True)
+                    ops.clear_cache()
+                    _, cold_names = _profile_cuda_kernels(
+                        lambda: ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7"), warm=False
+                    )
+                    hot_out, hot_names = _profile_cuda_kernels(
+                        lambda: ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7"), warm=False
+                    )
+                    self.assertTrue(any("check_alias_taps_safe" in n for n in cold_names))
+                    self.assertTrue(any("otf_from_pair" in n for n in cold_names))
+                    self.assertFalse(any("check_alias_taps_safe" in n for n in hot_names))
+                    self.assertFalse(any("alias_column" in n or "alias_nearest_column" in n for n in hot_names))
+                    assert_zero_sync(lambda: ops._nearest_forward(x32, wp, bp, 2, 1e-8, "v7"))
+                    self.assertTrue(hot_out.isfinite().all())
+
+            # 3. Single unsafe channel among safe channels (atomicOr flag) + safe kernel FP16->FP32.
+            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "auto"}), torch.no_grad():
+                w_mix = kg7.repeat(1, 8, 1, 1).contiguous()
+                w_mix[:, 5:6] = kd7
+                wp_m = torch.nn.Parameter(w_mix, requires_grad=True)
+                bp_m = torch.nn.Parameter(torch.full((1, 8, 1, 1), -40.0, device=device), requires_grad=True)
+                xm = make_diag(72, ch=8)
+                ref_m = converse2d_reference(
+                    xm.double(), xm.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                    w_mix.double(), bp_m.double(), 2, 1e-8,
+                )
+                ops.clear_cache()
+                _ = ops._nearest_forward(xm.to(low_dtypes[0]), wp_m, bp_m, 2, 1e-8, "v7")
+                got_m = ops._nearest_forward(xm, wp_m, bp_m, 2, 1e-8, "v7")
+                self.assertLess(rel_l2(got_m, ref_m), 2e-6)
+
+                wp_g = torch.nn.Parameter(kg7.clone(), requires_grad=True)
+                bp_g = torch.nn.Parameter(torch.zeros((1, 1, 1, 1), device=device), requires_grad=True)
+                xg = make_diag(72)
+                ops.clear_cache()
+                ref_g = ops._nearest_forward(xg, wp_g, bp_g, 2, 1e-5, "v7")
+                ops.clear_cache()
+                _ = ops._nearest_forward(xg.to(low_dtypes[0]), wp_g, bp_g, 2, 1e-5, "v7")
+                got_g = ops._nearest_forward(xg, wp_g, bp_g, 2, 1e-5, "v7")
+                self.assertTrue(torch.equal(got_g, ref_g))
+                assert_zero_sync(lambda: ops._nearest_forward(xg, wp_g, bp_g, 2, 1e-5, "v7"))
+                # In-place weight update from safe -> unsafe and unsafe -> safe invalidates entry.
+                wp_g.copy_(kd7)
+                bp_g.copy_(b_m40)
+                ref_72 = converse2d_reference(
+                    xg.double(), xg.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                    kd7.double(), b_m40.double(), 2, 1e-8,
+                )
+                self.assertLess(rel_l2(ops._nearest_forward(xg, wp_g, bp_g, 2, 1e-8, "v7"), ref_72), 2e-6)
+                wp_g.copy_(kg7)
+                bp_g.zero_()
+                self.assertTrue(torch.equal(ops._nearest_forward(xg, wp_g, bp_g, 2, 1e-5, "v7"), ref_g))
+
+            # 4. Mode switches: POLYPHASE auto <-> 0, no_grad <-> inference_mode <-> frozen GradMode.
+            x48 = make_diag(48)
+            ref48 = converse2d_reference(
+                x48.double(), x48.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                kd7.double(), b_m40.double(), 2, 1e-8,
+            )
+            wp48 = torch.nn.Parameter(kd7.clone(), requires_grad=True)
+            bp48 = torch.nn.Parameter(b_m40.clone(), requires_grad=True)
+            ops.clear_cache()
+            with torch.no_grad():
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "auto"}):
+                    _ = ops._nearest_forward(x48.to(low_dtypes[0]), wp48, bp48, 2, 1e-8, "v7")
+                    self.assertLess(rel_l2(ops._nearest_forward(x48, wp48, bp48, 2, 1e-8, "v7"), ref48), 2e-6)
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "0"}):
+                    self.assertLess(rel_l2(ops._nearest_forward(x48, wp48, bp48, 2, 1e-8, "v7"), ref48), 2e-6)
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "auto"}):
+                    self.assertLess(rel_l2(ops._nearest_forward(x48, wp48, bp48, 2, 1e-8, "v7"), ref48), 2e-6)
+            x72 = make_diag(72)
+            ref72 = converse2d_reference(
+                x72.double(), x72.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                kd7.double(), b_m40.double(), 2, 1e-8,
+            )
+            for ctx_a, ctx_b in ((torch.no_grad, torch.inference_mode), (torch.inference_mode, torch.no_grad)):
+                wp_c = torch.nn.Parameter(kd7.clone(), requires_grad=True)
+                bp_c = torch.nn.Parameter(b_m40.clone(), requires_grad=True)
+                ops.clear_cache()
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "auto"}):
+                    with ctx_a():
+                        _ = ops._nearest_forward(x72.to(low_dtypes[0]), wp_c, bp_c, 2, 1e-8, "v7")
+                    with ctx_b():
+                        _ = ops._nearest_forward(x72.to(low_dtypes[0]), wp_c, bp_c, 2, 1e-8, "v7")
+                        self.assertLess(rel_l2(ops._nearest_forward(x72, wp_c, bp_c, 2, 1e-8, "v7"), ref72), 2e-6)
+            # Frozen GradMode after low-dtype no_grad warmup
+            ops.clear_cache()
+            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "auto"}):
+                with torch.no_grad():
+                    _ = ops._nearest_forward(x72.to(low_dtypes[0]), kd7, b_m40, 2, 1e-8, "v7")
+                with torch.enable_grad():
+                    self.assertLess(rel_l2(ops._nearest_forward(x72, kd7, b_m40, 2, 1e-8, "v7"), ref72), 2e-6)
+
+            # 5. Graph Cache isolation & capture safety after low-dtype warmup (72^2 auto, 48^2 pe=0).
+            for hw, pe, warmup_seq in (
+                (72, "auto", ("low",)),
+                (72, "auto", ("low", "fp32")),
+                (72, "auto", ("fp32", "low")),
+                (48, "0", ("low",)),
+                (48, "0", ("fp32", "low")),
+            ):
+                with self.subTest(graph_hw=hw, pe=pe, warmup=warmup_seq):
+                    with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": pe}), torch.no_grad():
+                        xg = make_diag(hw)
+                        ref_g = converse2d_reference(
+                            xg.double(), xg.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                            kd7.double(), b_m40.double(), 2, 1e-8,
+                        )
+                        wp_g = torch.nn.Parameter(kd7.clone(), requires_grad=True)
+                        bp_g = torch.nn.Parameter(b_m40.clone(), requires_grad=True)
+                        ops.clear_cache()
+                        # Pre-warm cuFFT plans outside capture
+                        _ = ops._nearest_forward(xg, kd7, b_m40, 2, 1e-8, "v7")
+                        # Seed eager cache with low-dtype before entering graph scope
+                        _ = ops._nearest_forward(xg.to(low_dtypes[0]), wp_g, bp_g, 2, 1e-8, "v7")
+                        stream = torch.cuda.Stream()
+                        stream.wait_stream(torch.cuda.current_stream())
+                        ops.begin_graph_cache()
+                        graph = torch.cuda.CUDAGraph()
+                        try:
+                            with torch.cuda.stream(stream):
+                                for step in warmup_seq:
+                                    inp = xg.to(low_dtypes[0]) if step == "low" else xg
+                                    _ = ops._nearest_forward(inp, wp_g, bp_g, 2, 1e-8, "v7")
+                            stream.synchronize()
+                            with torch.cuda.graph(graph, stream=stream):
+                                out_g = ops._nearest_forward(xg, wp_g, bp_g, 2, 1e-8, "v7")
+                        finally:
+                            owned = ops.end_graph_cache()
+                        graph.replay()
+                        torch.cuda.synchronize()
+                        self.assertLess(rel_l2(out_g, ref_g), 2e-6)
+                        graph.reset()
+                        del owned
+                        # Eager cache remains unpoisoned after closing graph scope
+                        self.assertLess(rel_l2(ops._nearest_forward(xg, wp_g, bp_g, 2, 1e-8, "v7"), ref_g), 2e-6)
+            # Safe Gaussian graph capture after low-dtype + FP32 warmup, plus safe 48^2 auto->0 mode switch.
+            with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "auto"}), torch.no_grad():
+                xg72 = make_diag(72)
+                wp_s = torch.nn.Parameter(kg7.clone(), requires_grad=True)
+                bp_s = torch.nn.Parameter(torch.zeros((1, 1, 1, 1), device=device), requires_grad=True)
+                ops.clear_cache()
+                ref_s = ops._nearest_forward(xg72, wp_s, bp_s, 2, 1e-5, "v7")
+                st = torch.cuda.Stream()
+                st.wait_stream(torch.cuda.current_stream())
+                ops.begin_graph_cache()
+                cg = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.stream(st):
+                        _ = ops._nearest_forward(xg72.to(low_dtypes[-1]), wp_s, bp_s, 2, 1e-5, "v7")
+                        _ = ops._nearest_forward(xg72, wp_s, bp_s, 2, 1e-5, "v7")
+                    st.synchronize()
+                    with torch.cuda.graph(cg, stream=st):
+                        out_s = ops._nearest_forward(xg72, wp_s, bp_s, 2, 1e-5, "v7")
+                finally:
+                    owned_s = ops.end_graph_cache()
+                cg.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(out_s, ref_s))
+                cg.reset()
+                del owned_s
+            with torch.no_grad():
+                wp_sw = torch.nn.Parameter(kg7.clone(), requires_grad=True)
+                bp_sw = torch.nn.Parameter(torch.zeros((1, 1, 1, 1), device=device), requires_grad=True)
+                ref_sw = converse2d_reference(
+                    x48.double(), x48.double().repeat_interleave(2, -2).repeat_interleave(2, -1),
+                    kg7.double(), bp_sw.double(), 2, 1e-5,
+                )
+                ops.clear_cache()
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "auto"}):
+                    self.assertLess(rel_l2(ops._nearest_forward(x48, wp_sw, bp_sw, 2, 1e-5, "v7"), ref_sw), 2e-6)
+                with patch.dict(os.environ, {"CONVERSE2D_POLYPHASE": "0"}):
+                    self.assertLess(rel_l2(ops._nearest_forward(x48, wp_sw, bp_sw, 2, 1e-5, "v7"), ref_sw), 2e-6)
+                    assert_zero_sync(lambda: ops._nearest_forward(x48, wp_sw, bp_sw, 2, 1e-5, "v7"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

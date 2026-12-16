@@ -1,6 +1,6 @@
 #include "fused_block_tc.h"
-#include "../core/mixed_io.h"
-#include "../core/runtime.h"
+#include "../runtime/mixed_io.h"
+#include "../runtime/runtime.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
 #include <ATen/MemoryOverlap.h>

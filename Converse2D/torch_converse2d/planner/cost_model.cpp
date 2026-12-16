@@ -1,9 +1,9 @@
 #include "cost_model.h"
-#include "../core/config.h"
+#include "../runtime/config.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
-#include "../core/cufftdx_row_tma.h"
-#include "../core/kernel_catalog.h"
+#include "../runtime/cufftdx_row_tma.h"
+#include "../runtime/kernel_catalog.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +41,9 @@ constexpr double kLaunchGraphUs = 0.80;
 constexpr double kPersistSetupUs = 3.0;
 // Dense FP64 FMA loops without FFT shuffles achieve ~2x kFftEff pipe utilization.
 constexpr double kFp64DensePipeMult = 2.0;
+// Dense straight-line IEEE-754 df64 FP32 loops (no FFT shuffles/barriers) sustain
+// ~0.45 of FMA peak (~90% of 1-op/cycle FP32 ALU issue rate = 2.25 * kFftEff).
+constexpr double kDf64DensePipeMult = 2.25;
 // Blocking D2H error-gate readback (err_t.item()) plus pipeline-drain latency
 // for Polyphase Form 1 training; calibrated on bare-metal/WDDM/datacenter plateau [44, 66] us.
 constexpr double kGateSyncUs = 50.0;
@@ -1348,21 +1351,48 @@ double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRa
 
     const double mf = 1.0 - l2_hit_fraction(p * (2.5 * v_fy + v_fz) + v_k, p * (v_lr + v_hr), false, rates);
     const double mk = 1.0 - l2_hit_fraction(v_k, p * v_hr, false, rates);
-    // half_psf_kernels.cu: kh in {3,5,7} uses FP32 symmetric synthesis + 32x4 coalesced adjoint;
-    // general kh uses complex<double> r64/s (16 B/elem reads) with kh-pass general adjoint.
+    // Forward uses unified high-precision df64/FP64 OTF (core/otf_df64.cu).
+    // Backward: kh in {3,5,7} uses 32x4 coalesced symmetric adjoint; general kh uses kh-pass adjoint.
     const bool odd_psf = (prob.kh == 3 || prob.kh == 5 || prob.kh == 7);
     const int64_t psf_bins_i = kbc_i * Hs * hr_half;
     const double psf_bins = static_cast<double>(psf_bins_i);
     const double kh_d = static_cast<double>(prob.kh);
     const double kw_d = static_cast<double>(prob.kw);
     double psf_f_us = 0.0, psf_b_us = 0.0;
+    {
+        // Unified high-precision OTF forward (core/otf_df64.cu): df64 separable for kh*kw<=64.
+        // df_cmul_add = 4*df_mul(7) + 4*df_add(20) = 108 FP32 ops; df_twiddle_neg + accum ~= 648 FP32 ops.
+        // Modeled as 3 separate stages: row_twiddles, column_sums, and otf_from_pair.
+        const bool df64_otf = (prob.kh * prob.kw <= 64);
+        if (df64_otf) {
+            constexpr double kDf64CmulAddOps = 108.0;
+            constexpr double kDf64TwiddleAccumOps = 648.0;
+            const double v_s_df = static_cast<double>(kbc_i * prob.kh * hr_half * 16);
+            const double v_r_df = static_cast<double>(prob.kh * Hs * 16);
+            const double ms = 1.0 - l2_hit_fraction(v_s_df + v_r_df, v_k, false, rates);
+            const double t_row = wave_compute_us(
+                ceil_div_i64(prob.kh * Hs, 256), 4, 8,
+                256.0 * kDf64TwiddleAccumOps / kDf64DensePipeMult, 0.0, 0.0, rates);
+            const double t_prep = wave_compute_us(
+                ceil_div_i64(kbc_i * prob.kh * hr_half, 256), 4, 8,
+                256.0 * kw_d * kDf64TwiddleAccumOps / kDf64DensePipeMult, 0.0, 0.0, rates);
+            const double t_syn = wave_compute_us(
+                ceil_div_i64(psf_bins_i, 256), 4, 8,
+                256.0 * kh_d * kDf64CmulAddOps / kDf64DensePipeMult, 0.0, 0.0, rates);
+            psf_f_us =
+                mem_stage_us(ms * v_r_df, v_r_df, t_row, rates, 1.0, launch_us) +
+                mem_stage_us(ms * v_s_df, v_s_df, t_prep, rates, 1.0, launch_us) +
+                mem_stage_us(mk * v_k + ms * (v_s_df + v_r_df),
+                             v_k + v_s_df + v_r_df + psf_bins * kh_d * 16.0,
+                             t_syn, rates, 1.0, launch_us);
+        } else {
+            const double t_fp64 = wave_compute_us(
+                ceil_div_i64(psf_bins_i, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
+                256.0 * std::log2(std::max(4.0, static_cast<double>(Hs * Ws))) * 5.0 / kFp64DensePipeMult);
+            psf_f_us = mem_stage_us(mk * v_k, v_k * 2.0, t_fp64, rates, 4.0, launch_us);
+        }
+    }
     if (odd_psf) {
-        const double t_prep = wave_compute_us(
-            ceil_div_i64(kbc_i * hr_half, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
-            256.0 * kh_d * kw_d * 4.0 / kFp64DensePipeMult);
-        const double t_syn = wave_compute_us(
-            ceil_div_i64(psf_bins_i, 256), 4, 8, 256.0 * 10.0 * kh_d, 0.0, 0.0, rates);
-        psf_f_us = mem_stage_us(mk * v_k, v_k + psf_bins * kh_d * 4.0, t_prep + t_syn, rates, 2.0, launch_us);
         if (prob.need_kb) {
             // psf_sym_adjoint_u: grid(ceil(wh/32), ceil(kbc/4)), block(32, 4); each warp walks
             // Hs rows strided by wh (non-pow2 -> 2 cache lines/load), latency-bound at low CTA counts.
@@ -1380,16 +1410,6 @@ double eval_spatial_nearest_train_us(const NearestTrainProblem &prob, const HwRa
         }
     } else {
         const double v_s64 = static_cast<double>(kbc_i * prob.kh * hr_half * 16);
-        const double v_r64 = static_cast<double>(prob.kh * Hs * 16);
-        const double t_prep = wave_compute_us(
-            ceil_div_i64(kbc_i * prob.kh * hr_half, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
-            256.0 * kw_d * 8.0 / kFp64DensePipeMult);
-        const double t_syn = wave_compute_us(
-            ceil_div_i64(psf_bins_i, 256), 4, 8, 0.0, 0.0, 0.0, rates, 0,
-            256.0 * kh_d * 8.0 / kFp64DensePipeMult);
-        const double l2_syn = v_k + v_s64 + v_r64 + psf_bins * kh_d * 32.0;
-        const double dr_syn = mk * v_k + (1.0 - l2_hit_fraction(v_s64 + v_r64, v_k, false, rates)) * (v_s64 + v_r64);
-        psf_f_us = mem_stage_us(dr_syn, l2_syn, t_prep + t_syn, rates, 2.0, launch_us);
         if (prob.need_kb) {
             const int64_t adj_ctas = ceil_div_i64(kbc_i * prob.kh * hr_half, 256);
             const double t_adj_u = wave_compute_us(
@@ -1777,9 +1797,11 @@ NearestTrainPlan solve_nearest_train(const NearestTrainProblem &prob,
                                      const HwRates &rates) {
     const double lu = prob.capturing ? kLaunchGraphUs : kLaunchUs;
     const double inf = std::numeric_limits<double>::infinity();
+    // T2: AliasNearestTrain is 0-sync and CUDA-Graph safe via on-device predicated otf_df64
+    // fallback (1 check_alias + 3 fwd + 3 bwd guarded launches = 7 launches when safe).
     const bool allow_alias = prob.alias_eligible && !prob.force_spatial;
     const bool allow_spatial = prob.safe_spatial && !prob.force_alias;
-    const double al_us = allow_alias ? eval_alias_train_us(prob, hw, rates) : inf;
+    const double al_us = allow_alias ? (eval_alias_train_us(prob, hw, rates) + 7.0 * lu) : inf;
     const double sp_us = allow_spatial ? eval_spatial_nearest_train_us(prob, rates, lu) : inf;
     const double at_us = (!prob.safe_spatial) ? eval_aten_half_solve_train_us(prob, rates, lu) : inf;
 

@@ -18,7 +18,7 @@ This repository provides a production C++/CUDA extension (`torch_converse2d`) an
   - Default `CONVERSE2D_AMP_MODE=off` enforces strict FP32 public tensors (`complex64` spectra) gated against the frozen FP32 baseline and independent Python FP64 reference (`test/numerical_policy.py`), with fast-math and TF32 disabled.
   - Opt-in `io`, `branch` (recommended: keeps the residual highway and 2D FFT spectral core in FP32 while fusing 16-bit spatial I/O and Tensor Core 1×1 GEMMs with FP32 `wgrad`), and `full` modes enable SM-gated FP16 (`sm_75+`) and BF16 (`sm_80+`) acceleration with `USRNetCUDAGraph` support.
 - **Modular layout & verification**:
-  - Clean layered C++/CUDA structure (`core/`, `inference/`, `training/half/`, `training/legacy_full/`, `peripheral/`, `reference/`), checked source/header/binary fingerprints, CPU-only build support (`CONVERSE2D_CPU_ONLY=1`), **0 register spills** (`STACK=0, LOCAL=0`) across `sm_75`/`sm_80`/`sm_89`/`sm_90`/`sm_120`, and **320/320** CUDA regression tests passing (including higher-order mixed-IO training, fresh-process cold-start CUDA Graph capture, and bounded plan-cache stress tests).
+  - Compact layered C++/CUDA structure (`math/`, `runtime/`, `planner/`, `solvers/{polyphase,spectral,legacy_full}/`, `peripheral/`, `reference/` — see [Converse2D/ARCHITECTURE.md](Converse2D/ARCHITECTURE.md)), checked source/header/binary fingerprints, CPU-only build support (`CONVERSE2D_CPU_ONLY=1`), and the frozen `T2-GS + C3 + C4a` solver pipeline (`351/351` local RTX 5060 Ti `sm_120` and `351` run / `0` fail / `0` err / `1` expected skip on H200 `sm_90`; `3,485` / `3,437` compiled CUDA functions on `sm_120` / `sm_90`, 1 pre-existing spill in `psf_tables.cu::tap_tables_kernel`).
 
 ## Performance Highlights (`v1.1.0` vs `v1.0.0` & Upstream PyTorch)
 
@@ -124,6 +124,7 @@ Codes
 ----------
 
 * [Converse2D](Converse2D/README.md): _Current C++/CUDA operator, installation and API_
+* [Architecture & 15-min debugging guide](Converse2D/ARCHITECTURE.md): _Mathematical derivations, 6-layer layout, `T2-GS + C3 + C4a` safety policy, cost model, cache lifecycle, and debugging playbook_
 * [Release tests](test/README.md): _Numerical regressions, routing and pretrained-model preservation_
 
 * [main_test_converse_dncnn.py](main_test_converse_dncnn.py):  _Code to denoise images by Converse-DnCNN_

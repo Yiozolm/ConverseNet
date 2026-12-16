@@ -1,12 +1,12 @@
 #include "dispatch.h"
-#include "core/mixed_io.h"
-#include "core/runtime.h"
-#include "inference/cufftdx_inference.h"
-#include "inference/polyphase_inference.h"
-#include "inference/spectral_inference.h"
+#include "runtime/mixed_io.h"
+#include "runtime/runtime.h"
+#include "solvers/spectral/cufftdx_inference.h"
+#include "solvers/polyphase/polyphase_inference.h"
+#include "solvers/spectral/spectral_inference.h"
 #include "reference/cpu_reference.h"
-#include "training/half/half_training.h"
-#include "training/legacy_full/full_training.h"
+#include "solvers/spectral/half_training.h"
+#include "solvers/legacy_full/full_training.h"
 #include <ATen/ATen.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/core/grad_mode.h>
@@ -130,7 +130,7 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
             auto out = inference::fixed_filter(x, weight, bias, eps);
             if (out.defined())
                 return out;
-        } else if (scale == 2 || scale == 3) {
+        } else if (!precise_otf && (scale == 2 || scale == 3)) {
             auto out = inference::fixed_filter_alias(x, x0, weight, bias, scale, eps);
             if (out.defined())
                 return out;

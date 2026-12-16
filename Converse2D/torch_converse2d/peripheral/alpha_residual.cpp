@@ -1,6 +1,6 @@
 #include "alpha_residual.h"
-#include "../core/mixed_io.h"
-#include "../core/runtime.h"
+#include "../runtime/mixed_io.h"
+#include "../runtime/runtime.h"
 #include <ATen/ExpandUtils.h>
 #include <ATen/core/grad_mode.h>
 #ifdef CONVERSE2D_WITH_CUDA
