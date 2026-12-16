@@ -134,8 +134,8 @@ cutting FFT grid size by $s^2$ ($4\times$ for $s=2$, $9\times$ for $s=3$). This 
 
 | Regime | Condition | Mathematical Mechanism |
 | :--- | :--- | :--- |
-| **Path A1** (FFT-free) | $s \in \{2,3,4\}$, $k_h \le 2, k_w \le 2$ | Every active polyphase tap has offset $(0, 0)$ (no spatial shift). $K_p$ are scalars; $X^*[sm+r_0, sn+c_0] = (1 + c_{r_0, c_0}) Y[m, n]$ computed with per-block 49-bit `df64` coefficients and 0 FFTs. Valid small padding is elided. |
-| **Path A2** (local) | $k_h > 2$ or $k_w > 2$ (small local support) | Neighborhood-dependent FFT-free polyphase kernel; retains explicit padding. |
+| **Path A1** (FFT-free) | $s \in \{2,3,4\}$, $k_h \le 2,\; k_w \le 2$, normal-range FP32 $\varepsilon$ | Every active polyphase tap has offset $(0, 0)$ (no spatial shift). $K_p$ are scalars; $X^*[sm+r_0, sn+c_0] = (1 + c_{r_0, c_0}) Y[m, n]$ computed with per-block 49-bit `df64` coefficients and 0 FFTs. Valid small padding is elided. |
+| **Path A2** (local) | $s \in \{2,3,4\}$ (effectively $s \in \{3,4\}$), $k_h \le s,\; k_w \le s$ with $k_h > 2$ or $k_w > 2$, normal-range FP32 $\varepsilon$, $BC \le 65535$ | All active polyphase tap offsets lie in $\{0, 1\}^2$. General 2D SMEM-tiled neighborhood-dependent FFT-free kernel (`polyphase_kernels.cu`); retains explicit padding. |
 | **Form 1** (LR scalar $G$) | `err_f1 <= 1e-6` | Caches single LR complex transfer $G(\omega) = \frac{1 - \hat{S}(\omega)}{\hat{D}(\omega) + \lambda}$ (or `num, dhat` in training), runs **1** LR R2C + **1** LR C2R, then reconstructs $X^* = X_0 + q \otimes^T K$ spatially in `polyphase_shared.cu`. |
 | **Form 2b** (LR phase) | Always safe fallback | Never multiplies $Q$ back through spatial FP32 reconstruction when $\|q\|$ cancels against $Y$; instead evaluates all $s^2$ phases spectrally with 49-bit `df64` refinement, then performs LR C2R per phase chunk. |
 
@@ -157,7 +157,14 @@ Because $L(X) = (X \otimes K)\downarrow_s$ and the regularizer are linear-quadra
 
 $$H Z = G \implies F_Z = \frac{1}{\lambda}\left(F_G - \overline{F_B} \odot_s \frac{(F_B F_G) \Downarrow_s}{D}\right),$$
 
-followed by residual accumulation for $\partial \mathcal{L}/\partial Y$ (projection of $F_B F_Z$), $\partial \mathcal{L}/\partial X_0$ ($\lambda Z$), $\partial \mathcal{L}/\partial K$ (separable vertical tap adjoint + inverse horizontal DFT), and $\partial \mathcal{L}/\partial \text{bias}_c = \sigma'(b_c - 9) \langle X_0 - X^*, Z \rangle_c$ accumulated via block-wide strict IEEE-754 Knuth `TwoSum` warp reductions (`math/fp32_math.cuh`) to prevent catastrophic cancellation in FP32. Higher-order derivatives (`at::GradMode::is_enabled()` inside `backward`) delegate to differentiable ATen `spatial_half_reference`.
+followed by residual accumulation for $\partial \mathcal{L}/\partial Y$ (projection of $F_B F_Z$), $\partial \mathcal{L}/\partial X_0$ ($\lambda Z$), $\partial \mathcal{L}/\partial K$ (separable vertical tap adjoint + inverse horizontal DFT), and $\partial \mathcal{L}/\partial \text{bias}_c = \sigma'(b_c - 9) \langle X_0 - X^*, Z \rangle_c$. Accumulation precision for $\partial \mathcal{L}/\partial \text{bias}_c$ differs by solver family:
+
+- **Tier H2 cuFFTDx (`ZSplitS1Train`, `ColumnS1Train`, `AliasIndepTrain`, `AliasNearestTrain`):** inner-loop per-thread and block reductions use strict IEEE-754 compensated FP32 Knuth `TwoSum` (`two_sum_f32` / `warp_reduce_two_sum_f32` in `math/fp32_math.cuh`), writing `double` per-block `grad_lam_partials` at `tid == 0` (`warp0_finalize_two_sum_f32`); cross-block reduction and $\sigma'(b_c - 9)$ scaling run in `double` inside `solvers/spectral/half_psf_kernels.cu::dx_train_finalize_both_kernel`, rounding once to FP32.
+- **Tier H1 half-spectrum (`TapsS1SharedTrain`, `SpatialSelfOrNearestTrain`, `SpatialIndepTrain`, `HalfSolve`):** per-thread accumulation and block reduction run directly in `double` (`half_spectral_kernels.cu::block_reduce_gd256` with `__shared__ double s_gd[256]`, or `gd64.sum` in `HalfSolve`), followed by `double` finalization and $\sigma'(b_c - 9)$ scaling (`dx_train_finalize_both_kernel`, `psf_adjoint_v_and_bias_kernel`, or ATen `bias.to(at::kDouble)` for `HalfSolve`).
+- **Polyphase training (`PolyphaseNearestTrain`, Form 1 & Form 2b):** per-thread `dlam_acc` and column reductions run in `double` with `double` `atomicAdd` into `dlam_buf`, finalized in `double` by `poly_train_finalize_db_kernel` (`solvers/polyphase/polyphase_train_kernels.cu`).
+- **Isolated legacy full-spectrum (`CONVERSE2D_TRAINING_PATH=full`):** reduces `at::real(gd)` via `at::sum_to` in the input dtype (FP32) through ATen autograd (`solvers/legacy_full/full_training.cpp`).
+
+Higher-order derivatives (`at::GradMode::is_enabled()` inside `backward`) delegate to differentiable ATen `spatial_half_reference`.
 
 ---
 
@@ -243,7 +250,9 @@ In `solvers/spectral/half_training.cpp` and `cufftdx_train_alias_column.cu`:
 ### 4.4 Condition-Aware Polyphase & Mixed-I/O Gates (`planner/numerical_policy.h`)
 
 - `kForm1MaxErrBound = 1.0e-6f` (Form 1 single-tone $L_2$ error bound).
-- `kHrFallbackMaxErr = 1.0e-5f` (HR Alias/Spatial direct DFT-rounding bound $\frac{\|K\|_1 \cdot 2^{-48}}{g_x (\hat{D} + \lambda)}$; rejects NaN/Inf).
+- `kHrFallbackMaxErr = 1.0e-5f` (`hr_fallback_numerically_safe(err_hr)` requires `0 <= err_hr <= 1e-5`, rejecting NaN/Inf). Inference and training evaluate `err_hr` with different rounding units matching their active HR arithmetic:
+  - **Inference (`solvers/polyphase/polyphase_kernels.cu`):** $\hat{\varepsilon}_{\text{HR, infer}} = \frac{\|K\|_1 \cdot 2^{-24}}{g_x (\hat{D} + \lambda)}$ (`kU32 = 2^-24`, computed in `double` with $g_x = \sqrt{\max(g_x^2, 10^{-24})}$; invalid/non-finite entries clamp to `1e30f`), because `C3` `AliasNearest` evaluates taps in pure FP32 without `df64` refinement.
+  - **Training (`solvers/polyphase/polyphase_train_kernels.cu`):** $\hat{\varepsilon}_{\text{HR, train}} = \frac{\|K\|_1 \cdot 2^{-48}}{g_x (\hat{D} + \lambda)}$ (`kUdf48 = 2^-48`, computed in FP32 with $g_x = \sqrt{\max(g_x^2, 10^{-18})}$; invalid/non-finite/overflowing entries clamp to `1e30f`), because `SpatialNearest` uses `C4a` `df64` OTF and `AliasNearestTrain` falls back to `T2-OTF` `df64`. Before skipping `check_alias_taps_safe_kernel`, `polyphase_train.cpp` also checks `err_hr_32 = err_hr * 2^24` (`16777216.0f = u32 / u48`) against `kHrFallbackMaxErr` to set `alias_pre_verified`.
 - `kScaledSpectrumMinLambda = 1.0e-5f` (required `min_lambda` for `__half2` spectrum staging).
 
 ### 4.5 Known Limitations & Retained Disclosures
@@ -347,6 +356,7 @@ torch.backends.cudnn.allow_tf32 = False
 os.environ["CONVERSE2D_AMP_MODE"] = "off"
 ops = torch.ops.converse2d
 
+torch.manual_seed(0)
 B, C, H, W, s, k, eps = 1, 8, 128, 128, 2, 7, 1e-8
 y = torch.randn(B, C, H, W, device="cuda", requires_grad=True)
 w = torch.zeros(1, C, k, k, device="cuda"); w[:, :, 0:2, 0:2] = 0.25; w[:, :, 4:6, 4:6] = -0.25
@@ -375,21 +385,61 @@ try:
 finally:
     torch.cuda.set_sync_debug_mode(0)
 
-# 4. Inspect otf_from_pair_kernel grid/regs/duration (expect grid=[G_cap,1,1], regs=32)
-with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-    o3 = ops._nearest_forward(y, w, b, s, eps, "v7")
-    torch.autograd.grad(o3, (y, w, b), g)
-    torch.cuda.synchronize()
-for ev in prof.key_averages():
-    if any(t in ev.key for t in ("check_alias", "otf_from_pair", "col_alias_train")):
-        print(f"  {ev.count}x {ev.device_time_total:.1f} us  {ev.key[:75]}")
+# 4. Inspect kernel duration, grid, block, and registers via Chrome trace
+#    (prof.key_averages() only reports counts/durations; Chrome trace carries
+#    CUPTI launch grid, block, and registers per thread).
+with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+    trace_path = tf.name
+try:
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        o3 = ops._nearest_forward(y, w, b, s, eps, "v7")
+        torch.autograd.grad(o3, (y, w, b), g)
+        torch.cuda.synchronize()
+    prof.export_chrome_trace(trace_path)
+    with open(trace_path, encoding="utf-8") as f:
+        trace = json.load(f)
+finally:
+    os.unlink(trace_path)
 
-# 5. Independent FP64 accuracy check
+targets = ("check_alias", "otf_from_pair", "col_alias_train")
+stats = {}
+for ev in trace.get("traceEvents", []):
+    if ev.get("ph") != "X" or str(ev.get("cat", "")).lower() != "kernel":
+        continue
+    name = ev.get("name", "")
+    tag = next((t for t in targets if t in name), None)
+    if tag is None:
+        continue
+    a = ev.get("args", {})
+    st = stats.setdefault(name, [tag, 0, 0.0, set(), set(), a.get("registers per thread")])
+    st[1] += 1
+    st[2] += float(ev.get("dur", 0.0))
+    if "grid" in a:
+        st[3].add(tuple(a["grid"]))
+    if "block" in a:
+        st[4].add(tuple(a["block"]))
+for name, (tag, cnt, dur_us, grids, blocks, regs) in stats.items():
+    label = name[name.find(tag):name.find(tag) + 40]
+    print(f"  {cnt}x {dur_us:6.1f} us  grid={sorted(grids)} block={sorted(blocks)} regs={regs}  {label}")
+
+# 5. Independent FP64 accuracy check (print rel_l2, max_abs, and ref_l2 together;
+#    at b=-40, sigma'(b-9) ~= 5.2e-22 so db ref_l2 is ~1e-16 and rel_l2 alone misleads)
 y64, w64, b64, g64 = [t.detach().double().requires_grad_(True) for t in (y, w, b, g)]
 o64 = converse2d_reference(y64, y64.repeat_interleave(s, -2).repeat_interleave(s, -1), w64, b64, s, eps)
 dy64, dw64, db64 = torch.autograd.grad(o64, (y64, w64, b64), g64)
-rl2 = lambda a, r: float((a.double() - r).norm() / r.norm().clamp_min(1e-30))
-print(f"rel_l2 vs FP64: out={rl2(out,o64):.2e} dy={rl2(dy,dy64):.2e} dw={rl2(dw,dw64):.2e} db={rl2(db,db64):.2e}")
+print("vs FP64:")
+for tag, a, r in (("out", out, o64), ("dy", dy, dy64), ("dw", dw, dw64), ("db", db, db64)):
+    diff = a.double() - r
+    ref_l2 = float(r.norm())
+    max_abs = float(diff.abs().max())
+    rel_l2 = float(diff.norm()) / max(ref_l2, 1e-30)
+    print(f"  {tag:3s}: rel_l2={rel_l2:.2e}  max_abs={max_abs:.2e}  ref_l2={ref_l2:.2e}")
+```
+
+For an authoritative static register and spill (`STACK`/`LOCAL`) audit (also useful if CUPTI omits register counts), run `cuobjdump` on the compiled object (or on `.build/cuda/converse2d_checked_ext*.{so,pyd}` when intermediate `.o` files were pruned):
+
+```sh
+cuobjdump -res-usage .build/cuda/otf_df64.cuda.o
 ```
 
 **Source trace for the example above (6 files total):**
