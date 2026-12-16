@@ -1,6 +1,6 @@
 # Converse2D Architecture & Live Debugging Guide
 
-**Frozen candidate baseline:** `T2-GS + C3 + C4a` (`frozen/t2-gs-16e914d`, commit `16e914d`; layout reorganized without behavioral edits on `reorg/compact-layout`).  
+**Frozen candidate baseline:** `T2-GS + C3 + C4a` (`frozen/t2-gs-16e914d`, commit `16e914d`; layout reorganized without behavioral edits on `reorg/compact-layout`).
 **Target architectures:** primary `sm_80` (A100) and `sm_120` (RTX 5060 Ti); tested/supported across `sm_75` (T4), `sm_89` (L4), and `sm_90` (H200), plus CPU-only builds (`CONVERSE2D_CPU_ONLY=1`).
 
 `torch_converse2d` solves regularized 2D depthwise reverse convolution strictly in IEEE-754 FP32 (`complex64` spectra, no `--use_fast_math`, no TF32), with opt-in FP16/BF16 spatial I/O (`CONVERSE2D_AMP_MODE`). All solver kernels are general, theory-driven, and contain no architecture-specific lookup hacks or inline PTX.
@@ -429,8 +429,8 @@ o64 = converse2d_reference(y64, y64.repeat_interleave(s, -2).repeat_interleave(s
 dy64, dw64, db64 = torch.autograd.grad(o64, (y64, w64, b64), g64)
 print("vs FP64:")
 for tag, a, r in (("out", out, o64), ("dy", dy, dy64), ("dw", dw, dw64), ("db", db, db64)):
-    diff = a.double() - r
-    ref_l2 = float(r.norm())
+    diff = a.detach().double() - r.detach()
+    ref_l2 = float(r.detach().norm())
     max_abs = float(diff.abs().max())
     rel_l2 = float(diff.norm()) / max(ref_l2, 1e-30)
     print(f"  {tag:3s}: rel_l2={rel_l2:.2e}  max_abs={max_abs:.2e}  ref_l2={ref_l2:.2e}")
