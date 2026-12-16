@@ -125,6 +125,7 @@ struct DxTrainTapPrep {
     at::Tensor twid;       // (H) complex64 (cached read-only)
     at::Tensor lam;        // (C) float32
     at::Tensor uz;         // (W/2+1) complex64 for implicit nearest
+    at::Tensor needs_df64; // (1) int32 device flag set atomically when taps fail M/64 (T2)
 };
 
 DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,

@@ -567,9 +567,6 @@ DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
     const int64_t kb = w.size(0), kc = w.size(1), kh = w.size(2), kw = w.size(3);
     const bool do_check = check_safety && (nearest_scale == 2 || nearest_scale == 3) &&
                           H % nearest_scale == 0 && W % nearest_scale == 0;
-    if (do_check &&
-        c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None)
-        return {};
     const int64_t wh = W / 2 + 1;
     const int64_t total_tab = kb * C * wh;
     const int64_t launch_n = std::max(total_tab, C);
@@ -579,22 +576,21 @@ DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
         geom.twid,
         at::empty({C}, w.options().dtype(at::kFloat)),
         geom.uz,
+        at::Tensor(),
     };
     sym_tap_prep_kernel<<<(launch_n + 255) / 256, 256, 0, stream>>>(
         w.data_ptr<float>(), b.data_ptr<float>(), geom.ew64.data_ptr<cd>(),
         reinterpret_cast<float2 *>(prep.tab.data_ptr()),
         prep.lam.data_ptr<float>(), total_tab, C, C, kc, kh, kw, wh, eps);
     if (do_check) {
-        auto flag_t = at::zeros({1}, w.options().dtype(at::kInt));
+        // T2: keep condition flag strictly on-device (0 D2H sync, CUDA Graph safe).
+        prep.needs_df64 = at::zeros({1}, w.options().dtype(at::kInt));
         converse2d::taps_detail::launch_check_alias_taps_safe(
             reinterpret_cast<const float2 *>(prep.tab.const_data_ptr()),
             reinterpret_cast<const float2 *>(prep.twid.const_data_ptr()),
-            prep.lam.const_data_ptr<float>(), flag_t.data_ptr<int>(),
+            prep.lam.const_data_ptr<float>(), prep.needs_df64.data_ptr<int>(),
             kb, C, C, H / nearest_scale, W / nearest_scale,
             nearest_scale, kh, stream.stream());
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        if (flag_t.item<int>() != 0)
-            return {};
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return prep;

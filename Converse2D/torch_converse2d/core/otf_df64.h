@@ -19,7 +19,14 @@ constexpr int64_t kMaxDf64Dim = int64_t{1} << 22;
 std::pair<at::Tensor, at::Tensor> build_pair_tables_df64(
     const at::Tensor &weight, int64_t H, int64_t W, int64_t channels,
     const at::Tensor &bias = at::Tensor(), int64_t lam_C = 0, double eps = 0.0,
-    at::Tensor *lam_out = nullptr);
+    at::Tensor *lam_out = nullptr, const int *pred_if_nonzero = nullptr);
+
+// Device-predicated df64 half-spectrum OTF FB[kb, kc, H, W/2 + 1] (complex64).
+// Requires kh * kw <= kMaxDf64Taps and H, W <= kMaxDf64Dim. When pred_if_nonzero
+// holds 0 on-device, all three kernels exit immediately (0 D2H sync, Graph safe).
+at::Tensor build_otf_df64_if(
+    const at::Tensor &weight, int64_t H, int64_t W,
+    const at::Tensor &pred_if_nonzero);
 
 // Builds half-spectrum OTF FB[kb, kc, H, W/2 + 1] (complex64) rounded once from
 // ~48-bit df64 (kh * kw <= 64 and H, W <= 2^22, unless force_fp64) or FP64 rfft2,

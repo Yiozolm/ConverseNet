@@ -110,6 +110,9 @@ struct DxColAliasTrainArgs {
     double *grad_lam_partials;
     int64_t count, first, channels, H, W, scale;
     bool batch_kernels, need_p;
+    int64_t kc = 0;
+    const void *fb_exact = nullptr;
+    const int *needs_df64 = nullptr;
 };
 
 // AliasTrainStageAttrs and dx_col_alias_train_stage_attrs live in core/kernel_catalog.h.

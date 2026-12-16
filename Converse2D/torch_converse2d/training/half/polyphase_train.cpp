@@ -754,11 +754,11 @@ at::Tensor polyphase_nearest_train(at::Tensor x, at::Tensor weight,
         if (hr_fb) {
             const float err_hr_32 = err_hr * 16777216.0f; // 2^24 = u32 / u48
             if (plan.fallback_path == NearestTrainFallback::AliasNearest &&
-                hr_fallback_numerically_safe(err_hr_32) && plan.fallback_us < plan.poly_f2b_us) {
+                hr_fallback_numerically_safe(err_hr) && plan.fallback_us < plan.poly_f2b_us) {
                 if (chosen_fallback_out)
                     *chosen_fallback_out = static_cast<int>(NearestTrainFallback::AliasNearest);
                 if (alias_pre_verified_out)
-                    *alias_pre_verified_out = true;
+                    *alias_pre_verified_out = hr_fallback_numerically_safe(err_hr_32);
                 return Tensor();
             }
             if (safe_spatial && hr_fallback_numerically_safe(err_hr) && plan.spatial_us < plan.poly_f2b_us) {

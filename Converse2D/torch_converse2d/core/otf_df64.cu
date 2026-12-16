@@ -12,7 +12,10 @@ namespace converse2d::otf {
 namespace {
 using Complex = converse2d::math::Df64Complex;
 
-__global__ void row_twiddles_kernel(float4 *__restrict__ r, long long kh, long long H) {
+__global__ void row_twiddles_kernel(float4 *__restrict__ r, long long kh, long long H,
+                                    const int *__restrict__ pred = nullptr) {
+    if (pred && __ldg(pred) == 0)
+        return;
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= kh * H)
         return;
@@ -28,7 +31,10 @@ __global__ void column_sums_kernel(const float *__restrict__ weight,
                                    long long total_s, long long lam_c,
                                    long long channels, long long kernel_channels,
                                    long long kh, long long kw,
-                                   long long W, long long half, double eps) {
+                                   long long W, long long half, double eps,
+                                   const int *__restrict__ pred = nullptr) {
+    if (pred && __ldg(pred) == 0)
+        return;
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (lam && i < lam_c) {
         const double bd = static_cast<double>(bias[i]) - 9.0;
@@ -57,7 +63,10 @@ __global__ void otf_from_pair_kernel(const float4 *__restrict__ r,
                                      const float4 *__restrict__ s,
                                      float2 *__restrict__ fb_out,
                                      long long total, long long kh,
-                                     long long H, long long half) {
+                                     long long H, long long half,
+                                     const int *__restrict__ pred = nullptr) {
+    if (pred && __ldg(pred) == 0)
+        return;
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total)
         return;
@@ -80,7 +89,8 @@ inline unsigned grid_256(int64_t n) {
 
 std::pair<at::Tensor, at::Tensor> build_pair_tables_df64(
     const at::Tensor &weight, int64_t H, int64_t W, int64_t channels,
-    const at::Tensor &bias, int64_t lam_C, double eps, at::Tensor *lam_out) {
+    const at::Tensor &bias, int64_t lam_C, double eps, at::Tensor *lam_out,
+    const int *pred_if_nonzero) {
     auto source = weight.resolve_conj().resolve_neg().contiguous();
     const bool has_bias = bias.defined() && lam_out != nullptr && lam_C > 0;
     auto b = has_bias ? bias.resolve_conj().resolve_neg().contiguous() : at::Tensor();
@@ -95,7 +105,7 @@ std::pair<at::Tensor, at::Tensor> build_pair_tables_df64(
     if (has_bias)
         *lam_out = at::empty({1, lam_C, 1, 1}, options.dtype(at::kFloat));
     row_twiddles_kernel<<<grid_256(kh * H), 256, 0, stream>>>(
-        reinterpret_cast<float4 *>(r.data_ptr<float>()), kh, H);
+        reinterpret_cast<float4 *>(r.data_ptr<float>()), kh, H, pred_if_nonzero);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const int64_t sums = planes * kh * half;
     const int64_t launch_n = std::max(sums, has_bias ? lam_C : int64_t{0});
@@ -104,9 +114,30 @@ std::pair<at::Tensor, at::Tensor> build_pair_tables_df64(
         has_bias ? b.const_data_ptr<float>() : nullptr,
         reinterpret_cast<float4 *>(s.data_ptr<float>()),
         has_bias ? lam_out->data_ptr<float>() : nullptr,
-        sums, has_bias ? lam_C : 0, channels, kc, kh, kw, W, half, eps);
+        sums, has_bias ? lam_C : 0, channels, kc, kh, kw, W, half, eps, pred_if_nonzero);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {r, s};
+}
+
+at::Tensor build_otf_df64_if(
+    const at::Tensor &weight, int64_t H, int64_t W,
+    const at::Tensor &pred_if_nonzero) {
+    auto source = weight.resolve_conj().resolve_neg().contiguous();
+    const int64_t kb = source.size(0), kc = source.size(1);
+    const int64_t kh = source.size(2), kw = source.size(3), half = W / 2 + 1;
+    TORCH_CHECK(kh * kw <= kMaxDf64Taps && H <= kMaxDf64Dim && W <= kMaxDf64Dim,
+                "build_otf_df64_if requires kh*kw <= 64 and H, W <= 2^22");
+    c10::cuda::CUDAGuard guard(source.device());
+    auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
+    const int *pred = pred_if_nonzero.defined() ? pred_if_nonzero.const_data_ptr<int>() : nullptr;
+    auto [r, s] = build_pair_tables_df64(source, H, W, kc, at::Tensor(), 0, 0.0, nullptr, pred);
+    auto fb = at::empty({kb, kc, H, half}, source.options().dtype(at::kComplexFloat));
+    otf_from_pair_kernel<<<grid_256(fb.numel()), 256, 0, stream>>>(
+        reinterpret_cast<const float4 *>(r.const_data_ptr<float>()),
+        reinterpret_cast<const float4 *>(s.const_data_ptr<float>()),
+        reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half, pred);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return fb;
 }
 
 std::pair<at::Tensor, at::Tensor> build_otf_and_lam(

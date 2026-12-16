@@ -74,9 +74,11 @@ struct Args {
     float2 *grad_tab;
     double *grad_lam;
     int64_t first;
-    unsigned channels, W, Ws, lr_half, hr_half, pitch;
+    unsigned channels, W, Ws, lr_half, hr_half, pitch, kc;
     float inv_hw, inv_ws;
     bool batch_kernels, need_p;
+    const float2 *fb_exact;
+    const int *needs_df64;
 };
 
 struct Column {
@@ -172,16 +174,19 @@ struct Tables {
         uz = twid + P::twid_bytes / sizeof(float2);
     }
 
-    __device__ __forceinline__ void load(const Args &a, unsigned tid, unsigned w0, int64_t plane) {
+    __device__ __forceinline__ void load(const Args &a, unsigned tid, unsigned w0,
+                                         int64_t plane, bool skip_taps = false) {
         if (tid < P::F) {
             const Column col = Column::get<P>(a, w0, tid);
             if (col.active) {
-                const auto table_plane = a.batch_kernels ? plane : plane % a.channels;
-                const auto *src = a.tab + (table_plane * a.hr_half + col.v) * KH;
+                if (!skip_taps) {
+                    const auto table_plane = a.batch_kernels ? plane : plane % a.channels;
+                    const auto *src = a.tab + (table_plane * a.hr_half + col.v) * KH;
 #pragma unroll
-                for (unsigned m = 0; m < KH; ++m) {
-                    const float2 t = src[m];
-                    tap[tid * KH + m] = col.mirrored ? mirror_tap(t, m) : t;
+                    for (unsigned m = 0; m < KH; ++m) {
+                        const float2 t = src[m];
+                        tap[tid * KH + m] = col.mirrored ? mirror_tap(t, m) : t;
+                    }
                 }
                 if constexpr (Nearest)
                     uz[tid] = taps_detail::nearest_horizontal_factor(a.uz, col.v, col.mirrored);
@@ -196,6 +201,25 @@ struct Tables {
     }
 
     __device__ __forceinline__ float2 filter(unsigned f_lane, float2 tw) const {
+        return dx::eval_taps<KH>(tap + f_lane * KH, tw);
+    }
+
+    // T2: warp-uniform fallback to precomputed df64-rounded OTF when FP32 taps fail M/64.
+    __device__ __forceinline__ float2 filter_or_otf(
+        const Args &a, unsigned f_lane, float2 tw, unsigned u,
+        const Column &col, int64_t plane, bool use_fb) const {
+        if constexpr (Nearest) {
+            if (__builtin_expect(use_fb, 0)) {
+                const int64_t fb_plane =
+                    (a.batch_kernels ? (plane / a.channels) : int64_t{0}) * a.kc +
+                    (a.kc == 1u ? int64_t{0} : (plane % a.channels));
+                const unsigned u_m = col.mirrored ? (u == 0u ? 0u : P::height - u) : u;
+                float2 k = __ldg(&a.fb_exact[(static_cast<size_t>(fb_plane) * P::height + u_m) * a.hr_half + col.v]);
+                if (col.mirrored)
+                    k.y = -k.y;
+                return k;
+            }
+        }
         return dx::eval_taps<KH>(tap + f_lane * KH, tw);
     }
 
@@ -252,9 +276,11 @@ col_alias_train_fwd_kernel(Args a) {
     const unsigned w0 = blockIdx.x * P::G_, g = f_lane % P::G_;
     const bool active = w0 + g < a.lr_half;
     const int64_t plane = a.first + blockIdx.y;
+    const Column col = Column::get<P>(a, w0, f_lane);
+    const bool use_fb = Nearest && (a.needs_df64 != nullptr) && (__ldg(a.needs_df64) != 0);
     auto *z = reinterpret_cast<C *>(a.u) + static_cast<size_t>(blockIdx.y) * P::height * a.pitch;
     Tables<P, Nearest, false, KH> tables(work);
-    tables.load(a, tid, w0, plane);
+    tables.load(a, tid, w0, plane, use_fb);
     C reg[P::storage];
     if constexpr (!Nearest)
         load_column<P>(a, z, reg, work, tid, tx, f_lane, w0, active);
@@ -273,7 +299,7 @@ col_alias_train_fwd_kernel(Args a) {
             for (unsigned di = 0; di < P::S; ++di) {
                 const unsigned i = m + di * P::K_SUB;
                 const auto tw = tables.twiddle(tx, i);
-                const auto k = tables.filter(f_lane, tw);
+                const auto k = tables.filter_or_otf(a, f_lane, tw, tx + i * P::TX, col, plane, use_fb);
                 const float2 p = Nearest ? tables.phi(f_lane, tw) : make_float2(reg[i].x, reg[i].y);
                 add_product(kp, k, p);
                 power = fmaf(k.x, k.x, fmaf(k.y, k.y, power));
@@ -303,7 +329,7 @@ col_alias_train_fwd_kernel(Args a) {
             for (unsigned di = 0; di < P::S; ++di) {
                 const unsigned i = m + di * P::K_SUB;
                 const auto tw = tables.twiddle(tx, i);
-                const auto k = tables.filter(f_lane, tw);
+                const auto k = tables.filter_or_otf(a, f_lane, tw, tx + i * P::TX, col, plane, use_fb);
                 float2 value{};
                 if constexpr (Nearest)
                     value = dx::cmul(y, tables.phi(f_lane, tw));
@@ -385,8 +411,9 @@ col_alias_train_bwd_kernel(Args a) {
     auto *u = reinterpret_cast<C *>(a.u) + offset;
     [[maybe_unused]] auto *p_tile = reinterpret_cast<C *>(work + P::template smem_size<Nearest, true>() -
                                          (Nearest ? 0 : P::tile_bytes));
+    const bool use_fb = Nearest && (a.needs_df64 != nullptr) && (__ldg(a.needs_df64) != 0);
     Tables<P, Nearest, true, KH> tables(work);
-    tables.load(a, tid, w0, plane);
+    tables.load(a, tid, w0, plane, use_fb);
     C reg[P::storage];
     if constexpr (!Nearest) {
         if (need_kb) {
@@ -415,7 +442,7 @@ col_alias_train_bwd_kernel(Args a) {
             for (unsigned di = 0; di < P::S; ++di) {
                 const unsigned i = m + di * P::K_SUB;
                 const auto tw = tables.twiddle(tx, i);
-                const auto k = tables.filter(f_lane, tw);
+                const auto k = tables.filter_or_otf(a, f_lane, tw, tx + i * P::TX, col, plane, use_fb);
                 const float2 gt = make_float2(reg[i].x * a.inv_hw, reg[i].y * a.inv_hw);
                 add_product(part.fg, k, gt);
                 part.power = fmaf(k.x, k.x, fmaf(k.y, k.y, part.power));
@@ -486,7 +513,7 @@ col_alias_train_bwd_kernel(Args a) {
                     for (unsigned di = 0; di < P::S; ++di) {
                         const unsigned i = m + di * P::K_SUB;
                         const auto tw = tables.twiddle(tx, i);
-                        const auto k = tables.filter(f_lane, tw);
+                        const auto k = tables.filter_or_otf(a, f_lane, tw, tx + i * P::TX, col, plane, use_fb);
                         float2 p;
                         if constexpr (Nearest) {
                             p = dx::cmul(y, tables.phi(f_lane, tw));
@@ -673,8 +700,10 @@ cudaError_t launch_dx_col_alias_train(const DxColAliasTrainArgs &args, int kh,
                  static_cast<unsigned>(Ws), static_cast<unsigned>(args.W / 2 + 1),
                  static_cast<unsigned>(Ws / 2 + 1),
                  static_cast<unsigned>(converse2d::row_pitch(Ws)),
+                 static_cast<unsigned>(args.kc > 0 ? args.kc : args.channels),
                  static_cast<float>(1.0 / (static_cast<double>(Hs) * Ws)),
-                 static_cast<float>(1.0 / Ws), args.batch_kernels, args.need_p};
+                 static_cast<float>(1.0 / Ws), args.batch_kernels, args.need_p,
+                 static_cast<const float2 *>(args.fb_exact), args.needs_df64};
     return visit_shape(Hs, args.scale, cudaErrorInvalidValue, [&](auto shape) {
         using P = decltype(shape);
         const dim3 grid((a.lr_half + P::G_ - 1) / P::G_, static_cast<unsigned>(args.count));

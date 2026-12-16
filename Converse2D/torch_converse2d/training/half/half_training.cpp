@@ -5,6 +5,7 @@
 #include "../../core/common.h"
 #include "../../core/config.h"
 #include "../../core/mixed_io.h"
+#include "../../core/otf_df64.h"
 #include "../../core/runtime.h"
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -592,20 +593,28 @@ torch::autograd::variable_list alias_forward(
         return {};
     C10_CUDA_CHECK(configured);
 
+    const int64_t KC = weight.size(1);
+    if (nearest && !pre_verified &&
+        (weight.size(2) * weight.size(3) > converse2d::otf::kMaxDf64Taps ||
+         Hs > converse2d::otf::kMaxDf64Dim || Ws > converse2d::otf::kMaxDf64Dim))
+        return {};
     DxTrainTapPrep prep;
-    if (nearest) {
-        prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, scale, /*check_safety=*/!pre_verified);
-        if (!prep.tab.defined())
-            return {};
-    }
+    Tensor fb_exact;
     const auto column = [&](void *z, const void *fy, int64_t count, int64_t first, cudaStream_t s) {
-        if (!nearest && first == 0)
-            prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, 1, false);
+        if (first == 0) {
+            prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps,
+                                         nearest ? scale : 1, nearest && !pre_verified);
+            if (nearest && prep.needs_df64.defined())
+                fb_exact = converse2d::otf::build_otf_df64_if(weight, Hs, Ws, prep.needs_df64);
+        }
         C10_CUDA_CHECK(launch_dx_col_alias_train(
             {z, nullptr, fy, nullptr, prep.tab.const_data_ptr(), prep.twid.const_data_ptr(),
              nearest ? prep.uz.const_data_ptr() : nullptr, prep.lam.const_data_ptr<float>(),
              nullptr, nullptr, count, first, C, H, W, scale,
-             weight.size(0) == B && B > 1, false}, kh, false, s));
+             weight.size(0) == B && B > 1, false,
+             KC, fb_exact.defined() ? fb_exact.const_data_ptr() : nullptr,
+             prep.needs_df64.defined() ? prep.needs_df64.const_data_ptr<int>() : nullptr},
+            kh, false, s));
     };
     auto out = at::empty({B, C, Hs, Ws}, x.options());
     if (!converse2d::runtime::run_alias_row_column_forward(
@@ -613,7 +622,7 @@ torch::autograd::variable_list alias_forward(
             dx_col_alias_train_groups(Hs, W, scale), column))
         return {};
     if (nearest)
-        ctx->save_for_backward({x, weight, bias});
+        ctx->save_for_backward({x, weight, bias, prep.needs_df64.defined() ? prep.needs_df64 : Tensor()});
     else
         ctx->save_for_backward({x, prior, weight, bias});
     ctx->saved_data["scale"] = scale;
@@ -684,16 +693,24 @@ torch::autograd::variable_list alias_backward(
                                  x.options().dtype(at::kComplexFloat)) : Tensor();
     auto gd = need_b ? at::empty({B * groups, C},
                                  x.options().dtype(at::kDouble)) : Tensor();
+    const Tensor saved_flag = (Nearest && a.size() > 3) ? a[3] : Tensor();
     DxTrainTapPrep prep;
+    Tensor fb_exact;
     const auto column = [&](void *u, const void *p, const void *fy, void *gy,
                             int64_t count, int64_t first, cudaStream_t s) {
-        if (first == 0)
+        if (first == 0) {
             prep = dx_train_prepare_taps(weight, bias, Hs, Ws, C, eps, Nearest ? scale : 1, false);
+            if (saved_flag.defined())
+                fb_exact = converse2d::otf::build_otf_df64_if(weight, Hs, Ws, saved_flag);
+        }
         C10_CUDA_CHECK(launch_dx_col_alias_train(
             {u, p, fy, gy, prep.tab.const_data_ptr(), prep.twid.const_data_ptr(),
              Nearest ? prep.uz.const_data_ptr() : nullptr, prep.lam.const_data_ptr<float>(),
              need_k ? gt.data_ptr() : nullptr, need_b ? gd.data_ptr<double>() : nullptr,
-             count, first, C, H, W, scale, KB == B && B > 1, need_p}, kh, true, s));
+             count, first, C, H, W, scale, KB == B && B > 1, need_p,
+             KC, fb_exact.defined() ? fb_exact.const_data_ptr() : nullptr,
+             saved_flag.defined() ? saved_flag.const_data_ptr<int>() : nullptr},
+            kh, true, s));
     };
     if (!converse2d::runtime::run_alias_row_column_backward(
             need_kb ? column_input(x, 0) : x,
@@ -1181,6 +1198,7 @@ at::Tensor nearest_spatial(at::Tensor x, at::Tensor weight, at::Tensor bias,
     const bool safe_spatial = safe_nearest_spatial_shape(B, C, H, W, scale, KB);
     const int64_t Hs = H * scale, Ws = W * scale;
     const bool alias_supported = safe_spatial && dx_train &&
+                                 weight.size(2) * weight.size(3) <= converse2d::otf::kMaxDf64Taps &&
                                  dx_col_alias_train_supported(Hs, Ws, scale, weight.size(2),
                                                               true, dev);
     const int64_t alias_groups = alias_supported

@@ -1797,9 +1797,11 @@ NearestTrainPlan solve_nearest_train(const NearestTrainProblem &prob,
                                      const HwRates &rates) {
     const double lu = prob.capturing ? kLaunchGraphUs : kLaunchUs;
     const double inf = std::numeric_limits<double>::infinity();
-    const bool allow_alias = prob.alias_eligible && !prob.force_spatial && !prob.capturing;
+    // T2: AliasNearestTrain is 0-sync and CUDA-Graph safe via on-device predicated otf_df64
+    // fallback (1 check_alias + 3 fwd + 3 bwd guarded launches = 7 launches when safe).
+    const bool allow_alias = prob.alias_eligible && !prob.force_spatial;
     const bool allow_spatial = prob.safe_spatial && !prob.force_alias;
-    const double al_us = allow_alias ? (eval_alias_train_us(prob, hw, rates) + kGateSyncUs) : inf;
+    const double al_us = allow_alias ? (eval_alias_train_us(prob, hw, rates) + 7.0 * lu) : inf;
     const double sp_us = allow_spatial ? eval_spatial_nearest_train_us(prob, rates, lu) : inf;
     const double at_us = (!prob.safe_spatial) ? eval_aten_half_solve_train_us(prob, rates, lu) : inf;
 
