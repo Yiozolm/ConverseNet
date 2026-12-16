@@ -1,7 +1,7 @@
 # Converse2D Architecture & Live Debugging Guide
 
-**Frozen candidate baseline:** `T2-GS + C3 + C4a` (`frozen/t2-gs-16e914d`, commit `16e914d`; layout reorganized without behavioral edits on `reorg/compact-layout`).
-**Target architectures:** primary `sm_80` (A100) and `sm_120` (RTX 5060 Ti); tested/supported across `sm_75` (T4), `sm_89` (L4), and `sm_90` (H200), plus CPU-only builds (`CONVERSE2D_CPU_ONLY=1`).
+**Frozen baseline:** `T2-GS + C3 + C4a` (algorithm frozen at `frozen/t2-gs-16e914d`, commit `16e914d`; compact 6-layer layout merged into `main` without behavioral edits).
+**Target architectures:** primary `sm_90` (H200) and `sm_120` (RTX 5060 Ti); optional compatibility targets `sm_75` (T4), `sm_80` (A100, follow-up post-merge measurement pending capacity), and `sm_89` (L4), plus CPU-only builds (`CONVERSE2D_CPU_ONLY=1`).
 
 `torch_converse2d` solves regularized 2D depthwise reverse convolution strictly in IEEE-754 FP32 (`complex64` spectra, no `--use_fast_math`, no TF32), with opt-in FP16/BF16 spatial I/O (`CONVERSE2D_AMP_MODE`). All solver kernels are general, theory-driven, and contain no architecture-specific lookup hacks or inline PTX.
 
@@ -266,6 +266,7 @@ No special-case branches are added for these items; they remain explicitly track
 - **Pre-existing single spill:** `solvers/spectral/psf_tables.cu::tap_tables_kernel` (`REG:42 STACK:112`); all other compiled CUDA functions (`3,484` of `3,485` on `sm_120`; `3,436` of `3,437` on `sm_90`) have `STACK:0 LOCAL:0`.
 - **Local Windows WDDM variance:** RTX 5060 Ti benchmarks can observe desktop GPU jitter (`0–17%`) and intermittent Graph-pool paging near 16 GB (e.g., `ConverseUSRNet 5×7 128 B1` at `10.3 GB` Eager).
 - **H200 expected skipped test:** `test_fixed_filter_capture_preserves_eager_chunks` skips on H200 (`50 MB / 132 SM ≈ 388 KiB/SM < 512 KiB/SM`).
+- **A100 (`sm_80`) coverage pending:** `T2-GS + C3 + C4a` and the compact 6-layer layout are verified on `sm_120` (RTX 5060 Ti, `351/351`) and `sm_90` (H200, `351` run / `0` fail / `0` err / `1` skip at `16e914d`); `sm_80` follow-up measurement is deferred until Colab A100 capacity returns (prior `503 Service Unavailable` across 284 consecutive probes).
 
 ---
 
