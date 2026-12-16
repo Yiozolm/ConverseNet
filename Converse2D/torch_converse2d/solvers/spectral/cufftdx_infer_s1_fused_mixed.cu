@@ -13,8 +13,8 @@
 #include <type_traits>
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
-#include "../core/cufftdx_s1.cuh"
-#include "../core/mixed_io.cuh"
+#include "../../runtime/cufftdx_s1.cuh"
+#include "../../runtime/mixed_io.cuh"
 
 #ifndef CONVERSE2D_DX_ARCH
 #define CONVERSE2D_DX_ARCH 800

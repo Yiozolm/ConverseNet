@@ -1,6 +1,6 @@
 #pragma once
-#include "../core/mixed_io.h"
-#include "../core/runtime.h"
+#include "../runtime/mixed_io.h"
+#include "../runtime/runtime.h"
 #include "numerical_policy.h"
 #include "problem.h"
 

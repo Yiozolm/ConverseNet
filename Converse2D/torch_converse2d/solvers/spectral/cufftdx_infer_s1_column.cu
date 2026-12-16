@@ -12,10 +12,10 @@
 #include <type_traits>
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
-#include "../core/config.h"
-#include "../core/cufftdx_s1.cuh"
-#include "../core/cufftdx_tma.cuh"
-#include "../core/spectrum_storage.cuh"
+#include "../../runtime/config.h"
+#include "../../runtime/cufftdx_s1.cuh"
+#include "../../runtime/cufftdx_tma.cuh"
+#include "../../math/spectrum_storage.cuh"
 
 #ifndef CONVERSE2D_DX_ARCH
 #define CONVERSE2D_DX_ARCH 800

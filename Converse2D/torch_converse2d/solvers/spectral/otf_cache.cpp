@@ -1,11 +1,11 @@
-#include "../core/cache.h"
-#include "../core/common.h"
-#include "../core/config.h"
+#include "../../runtime/cache.h"
+#include "../../math/common.h"
+#include "../../runtime/config.h"
 #include "spectral_inference.h"
 #include <ATen/core/grad_mode.h>
 #include <c10/core/InferenceMode.h>
 #ifdef CONVERSE2D_WITH_CUDA
-#include "../core/otf_df64.h"
+#include "../../math/otf_df64.h"
 #include "cufftdx_inference.h"
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>

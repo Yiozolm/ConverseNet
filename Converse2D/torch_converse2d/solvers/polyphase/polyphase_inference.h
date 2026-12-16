@@ -17,8 +17,8 @@
 #include <cstdint>
 
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
-#include "../core/kernel_catalog.h"
-#include "../core/mixed_io.h"
+#include "../../runtime/kernel_catalog.h"
+#include "../../runtime/mixed_io.h"
 #include <cuda_runtime.h>
 #endif
 

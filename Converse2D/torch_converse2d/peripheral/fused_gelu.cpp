@@ -1,6 +1,6 @@
 #include "fused_gelu.h"
-#include "../core/mixed_io.h"
-#include "../core/runtime.h"
+#include "../runtime/mixed_io.h"
+#include "../runtime/runtime.h"
 #ifdef CONVERSE2D_WITH_CUDA
 #include <c10/cuda/CUDAGuard.h>
 #endif

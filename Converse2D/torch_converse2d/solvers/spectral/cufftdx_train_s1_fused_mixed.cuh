@@ -6,8 +6,8 @@
 #include "cufftdx_train.h"
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
-#include "../../core/cufftdx_s1.cuh"
-#include "../../core/mixed_io.cuh"
+#include "../../runtime/cufftdx_s1.cuh"
+#include "../../runtime/mixed_io.cuh"
 #include "train_ops.cuh"
 #include <cstdint>
 #include <type_traits>

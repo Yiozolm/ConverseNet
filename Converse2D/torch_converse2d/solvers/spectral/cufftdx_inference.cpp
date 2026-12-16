@@ -1,10 +1,10 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "cufftdx_inference.h"
-#include "../core/cache.h"
-#include "../core/cufftdx_row_tma.h"
-#include "../core/mixed_io.h"
-#include "../core/runtime.h"
-#include "../planner/cost_model.h"
+#include "../../runtime/cache.h"
+#include "../../runtime/cufftdx_row_tma.h"
+#include "../../runtime/mixed_io.h"
+#include "../../runtime/runtime.h"
+#include "../../planner/cost_model.h"
 #include "cufftdx_infer.h"
 #include "spectral_inference.h"
 

@@ -2,7 +2,7 @@
 // Clean, non-tricky cuFFTDx kernels shared by inference (s=1 fixed filter,
 // s in {2, 3} alias-coupled column fusion) and half-spectrum training.
 // Standard C++ CUDA + official cuFFTDx Block API only.
-#include "fp32_math.cuh"
+#include "../math/fp32_math.cuh"
 #include "mixed_io.h"
 #ifdef _MSC_VER
 #include <iso646.h>

@@ -1,11 +1,11 @@
 #pragma once
 // Shared device helpers and cuFFTDx row/column descriptors for Polyphase
 // nearest-prior inference and training kernels (kh, kw <= 7, s in {2, 3, 4}).
-#include "compensated_math.cuh"
-#include "mixed_io.h"
+#include "../../math/compensated_math.cuh"
+#include "../../runtime/mixed_io.h"
 #include <cuda_runtime.h>
 #ifdef CONVERSE2D_WITH_CUFFTDX
-#include "cufftdx_s1.cuh"
+#include "../../runtime/cufftdx_s1.cuh"
 #include <type_traits>
 #endif
 

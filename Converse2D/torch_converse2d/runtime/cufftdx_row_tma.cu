@@ -9,7 +9,7 @@
 #include "config.h"
 #include "cufftdx_tma.cuh"
 #include "mixed_io.cuh"
-#include "spectrum_storage.cuh"
+#include "../math/spectrum_storage.cuh"
 
 #include <algorithm>
 #include <type_traits>

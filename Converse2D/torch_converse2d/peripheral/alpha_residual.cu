@@ -1,5 +1,5 @@
 #include "alpha_residual.h"
-#include "../core/mixed_io.cuh"
+#include "../runtime/mixed_io.cuh"
 #include <algorithm>
 #include <atomic>
 #include <climits>

@@ -1,7 +1,7 @@
 #pragma once
 // Problem descriptions, path enums, and execution plan descriptors for the
 // unified hardware-aware cost model (shared by inference & training).
-#include "../core/mixed_io.h"
+#include "../runtime/mixed_io.h"
 #include <cstddef>
 #include <cstdint>
 

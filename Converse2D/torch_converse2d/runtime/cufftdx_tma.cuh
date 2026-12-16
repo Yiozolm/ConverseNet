@@ -6,7 +6,7 @@
 #include "config.h"
 #include "cufftdx_s1.cuh"
 #include <cuda.h>
-#include "spectrum_storage.cuh"
+#include "../math/spectrum_storage.cuh"
 #include <cuda_runtime.h>
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
 #include <cuda/ptx>

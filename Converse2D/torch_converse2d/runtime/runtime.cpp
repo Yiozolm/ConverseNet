@@ -2,7 +2,7 @@
 #include "cache.h"
 #include "config.h"
 #include "cufftdx_row_tma.h"
-#include "fp32_math.cuh"
+#include "../math/fp32_math.cuh"
 #include "mixed_io.h"
 
 #include <atomic>

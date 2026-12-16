@@ -1,6 +1,6 @@
 #pragma once
-#include "../../core/kernel_catalog.h"
-#include "../../core/mixed_io.h"
+#include "../../runtime/kernel_catalog.h"
+#include "../../runtime/mixed_io.h"
 #include <cstdint>
 #include <cuda_runtime.h>
 

@@ -8,9 +8,9 @@
 #undef __CUDA_NO_HALF2_OPERATORS__
 
 #include "polyphase_train.h"
-#include "../../core/compensated_math.cuh"
-#include "../../core/polyphase_common.cuh"
-#include "../../core/polyphase_shared.h"
+#include "../../math/compensated_math.cuh"
+#include "polyphase_common.cuh"
+#include "polyphase_shared.h"
 
 #include <algorithm>
 #include <cmath>

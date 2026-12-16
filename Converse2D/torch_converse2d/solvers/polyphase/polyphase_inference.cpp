@@ -1,13 +1,13 @@
 #include "polyphase_inference.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
-#include "../planner/cost_model.h"
-#include "cufftdx_infer.h"
-#include "cufftdx_inference.h"
-#include "../core/cache.h"
-#include "../core/config.h"
-#include "../core/cufftdx_row_tma.h"
-#include "../core/runtime.h"
+#include "../../planner/cost_model.h"
+#include "../spectral/cufftdx_infer.h"
+#include "../spectral/cufftdx_inference.h"
+#include "../../runtime/cache.h"
+#include "../../runtime/config.h"
+#include "../../runtime/cufftdx_row_tma.h"
+#include "../../runtime/runtime.h"
 
 #include <ATen/autocast_mode.h>
 #include <ATen/core/grad_mode.h>

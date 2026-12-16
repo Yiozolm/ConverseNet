@@ -1,6 +1,6 @@
 #include "pointwise_lt.h"
-#include "../core/mixed_io.h"
-#include "../core/runtime.h"
+#include "../runtime/mixed_io.h"
+#include "../runtime/runtime.h"
 #include <ATen/Context.h>
 #include <ATen/core/grad_mode.h>
 #include <algorithm>

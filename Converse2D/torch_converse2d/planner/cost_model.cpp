@@ -1,9 +1,9 @@
 #include "cost_model.h"
-#include "../core/config.h"
+#include "../runtime/config.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
-#include "../core/cufftdx_row_tma.h"
-#include "../core/kernel_catalog.h"
+#include "../runtime/cufftdx_row_tma.h"
+#include "../runtime/kernel_catalog.h"
 
 #include <algorithm>
 #include <cmath>

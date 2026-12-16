@@ -5,7 +5,7 @@
 #include "cufftdx_train.h"
 
 #ifdef CONVERSE2D_WITH_CUFFTDX
-#include "../../core/cufftdx_alias.cuh"
+#include "../../runtime/cufftdx_alias.cuh"
 #include "train_ops.cuh"
 
 #include <climits>

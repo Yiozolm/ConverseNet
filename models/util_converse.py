@@ -819,7 +819,7 @@ def _batch_slab_ranges(B, C, H, W, device, live_planes=3,
         if budget_frac <= 0.0:
             return ((0, B),)
     else:
-        # Match the C++ high-L2-per-SM threshold in core/runtime.h.
+        # Match the C++ high-L2-per-SM threshold in runtime/runtime.h.
         if 0 < _device_l2_per_sm(device) < 512 * 1024:
             return ((0, B),)
         ridge = _device_fp32_ridge_point(device)

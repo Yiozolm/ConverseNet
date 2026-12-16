@@ -1,5 +1,5 @@
 #include "cpu_reference.h"
-#include "../core/common.h"
+#include "../math/common.h"
 namespace converse2d::reference {
 using namespace converse2d::detail;
 using at::Tensor;

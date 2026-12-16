@@ -1,5 +1,5 @@
 #include "half_training.h"
-#include "../../core/fp32_math.cuh"
+#include "../../math/fp32_math.cuh"
 #include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
 #include <c10/cuda/CUDAException.h>

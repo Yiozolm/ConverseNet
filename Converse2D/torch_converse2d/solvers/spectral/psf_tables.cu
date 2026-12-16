@@ -11,9 +11,9 @@
 // significant bits) and only G is rounded to FP32: its error is then one
 // rounding instead of the FP32 rounding of FB.
 #include "cufftdx_inference.h"
-#include "../core/compensated_math.cuh"
-#include "../core/fp32_math.cuh"
-#include "../core/otf_df64.h"
+#include "../../math/compensated_math.cuh"
+#include "../../math/fp32_math.cuh"
+#include "../../math/otf_df64.h"
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>

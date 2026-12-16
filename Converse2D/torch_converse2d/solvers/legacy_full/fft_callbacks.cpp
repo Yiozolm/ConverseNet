@@ -1,6 +1,6 @@
 #ifdef CONVERSE2D_WITH_CUDA
 #include "fft_callbacks.h"
-#include "../../core/cache.h"
+#include "../../runtime/cache.h"
 
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/core/grad_mode.h>

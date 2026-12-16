@@ -1,6 +1,6 @@
 #include "spectral_inference.h"
-#include "../core/common.h"
-#include "../core/fp32_math.cuh"
+#include "../../math/common.h"
+#include "../../math/fp32_math.cuh"
 
 #include <ATen/ATen.h>
 #include <ATen/Dispatch.h>

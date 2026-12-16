@@ -1,10 +1,10 @@
 #include "polyphase_train.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
-#include "half_training.h"
-#include "../../core/common.h"
-#include "../../core/config.h"
-#include "../../core/runtime.h"
+#include "../spectral/half_training.h"
+#include "../../math/common.h"
+#include "../../runtime/config.h"
+#include "../../runtime/runtime.h"
 #include "../../planner/cost_model.h"
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>

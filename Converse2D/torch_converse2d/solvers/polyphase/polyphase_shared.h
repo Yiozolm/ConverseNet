@@ -2,7 +2,7 @@
 // Single-TU shared Polyphase launchers (row R2C/C2R cuFFTDx and Form 1 spatial
 // reconstruction) reused by both inference/polyphase_kernels.cu and
 // training/half/polyphase_train_kernels.cu (saves 17 duplicate kernel instances).
-#include "mixed_io.h"
+#include "../../runtime/mixed_io.h"
 #include <cuda_runtime.h>
 
 namespace converse2d::polyphase_shared {

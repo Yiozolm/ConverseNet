@@ -1,4 +1,4 @@
-#include "../../core/common.h"
+#include "../../math/common.h"
 #include <climits>
 #include "full_training.h"
 #include <ATen/ATen.h>

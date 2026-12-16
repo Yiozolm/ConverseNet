@@ -1,12 +1,12 @@
 #include "half_training.h"
-#include "polyphase_train.h"
+#include "../polyphase/polyphase_train.h"
 
 #ifdef CONVERSE2D_WITH_CUDA
-#include "../../core/common.h"
-#include "../../core/config.h"
-#include "../../core/mixed_io.h"
-#include "../../core/otf_df64.h"
-#include "../../core/runtime.h"
+#include "../../math/common.h"
+#include "../../runtime/config.h"
+#include "../../runtime/mixed_io.h"
+#include "../../math/otf_df64.h"
+#include "../../runtime/runtime.h"
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>

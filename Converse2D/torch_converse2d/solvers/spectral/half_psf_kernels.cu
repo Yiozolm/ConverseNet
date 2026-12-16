@@ -1,7 +1,7 @@
 #include "half_training.h"
-#include "../../core/cache.h"
-#include "../../core/fp32_math.cuh"
-#include "../../core/otf_df64.h"
+#include "../../runtime/cache.h"
+#include "../../math/fp32_math.cuh"
+#include "../../math/otf_df64.h"
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
