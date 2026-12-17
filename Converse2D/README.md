@@ -33,47 +33,48 @@ fusion, multi-block pure-NHWC residual highway execution, autotuned strict-FP32/
 - `CONVERSE2D_CUBLASLT=1|0` (default `1`): per-shape autotuned `cuBLASLt` 1×1 pointwise GEMM backend (`CUBLAS_COMPUTE_32F`, never TF32, deterministic non-atomic reduction schemes, CUDA Graph safe; compares each zero-cast `linear`/`mm`/`wgrad` shape empirically against ATen with `NoTF32Guard` to avoid architecture regressions, and fuses `GELU_BIAS` epilogue on `sm_80+` 16-bit inference FFN while guarding `sm_75` Turing);
 - `CONVERSE2D_PERIPHERAL_RECOMPUTE=none|ffn|full` (default `none`, or per-module `block.recompute_peripheral`): selective peripheral activation recomputation;
 - `CONVERSE2D_L2_SLAB_BUDGET` (default `0.85`, `<= 0` disables): L2-resident batch-slab working-set fraction on bandwidth-bound high-L2/SM GPUs (`L2/SM >= 512 KiB/SM`, with single-sample overflow guard);
-- `CONVERSE2D_FUSED_TC_BLOCK=auto|on|off` (default `auto`): fused inference Tensor Core pointwise 1×1 chains (`Pre`, `Post`, back-to-back `FlashFFN`, `PostFfn`) with exact `erff` GELU and FP32 accumulators (`mma.sync.aligned.m16n8k16` + `ldmatrix` + `cp.async` on `sm_80+`; `nvcuda::wmma` on `sm_75`). `auto` applies an analytical Roofline gate (`C == 64` and `2C/3 < 0.60 * R_TC`) and architecture-specific `FlashFFN` tile dispatch (`Persistent32` on `sm_75`/`sm_89`, `Preload32` on `sm_80`/`sm_90` HBM, row-gated `Persistent32`/`Mma` on `sm_120`);
+- `CONVERSE2D_FUSED_TC_BLOCK=auto|on|off` (default `auto`): fused inference Tensor Core pointwise 1×1 chains (`Pre`, `Post`, back-to-back `FlashFFN`) with exact `erff` GELU and FP32 accumulators (`mma.sync.aligned.m16n8k16` + `ldmatrix` + `cp.async` on `sm_80+`; `nvcuda::wmma` on `sm_75`). `auto` applies an analytical Roofline gate (`C == 64` and `2C/3 < 0.60 * R_TC`) and architecture-specific `FlashFFN` tile dispatch (`Persistent32` on `sm_75`/`sm_89`, `Preload32` on `sm_80`/`sm_90` HBM, row-gated `Persistent32`/`Mma` on `sm_120`);
 
 ### Scaled-spectrum inference
 
 `CONVERSE2D_SCALED_SPECTRUM=1|0|force` controls `__half2` spectrum staging for
-mixed FP16/BF16 spatial I/O. The default `1` applies orthogonal hardware and
-working-set gates, `0` disables scaled storage, and `force` bypasses the L2,
-architecture, and wave-fill heuristics. Device SMEM capacity (`_column_half_smem`),
-cached `min_lambda >= 1e-5` (keyed by fixed `bias`/`alpha` identity, snapshot,
-and `eps`, so dynamic generated weights with a fixed `alpha` such as
-`ConvReverseDataNet` remain eligible), and the unpadded one-pass gain gate still
-apply. With `CONVERSE2D_AMP_MODE=off`, storage and compute stay strictly FP32.
-`torch.ops.converse2d.prewarm_min_lambda(bias, eps)` prewarms `min_lambda`
-outside CUDA Graph capture (invoked automatically by `USRNetCUDAGraph._capture`
-inside `begin_graph_cache()` before warmup/capture); an un-prewarmed cold capture
-safely falls back to the FP32 spectrum.
+mixed FP16/BF16 spatial I/O. The default `1` delegates path, chunking, and L2
+persistence selection to the unified hardware-aware semi-analytical planner
+(`planner/cost_model.cpp`, see [ARCHITECTURE.md](ARCHITECTURE.md)), `0` disables
+scaled storage, and `force` bypasses the cost comparison. Device SMEM capacity
+(`_column_half_smem`), cached `min_lambda >= 1e-5` (keyed by fixed `bias`/`alpha`
+identity, snapshot, and `eps`, so dynamic generated weights with a fixed `alpha`
+such as `ConvReverseDataNet` remain eligible), and the unpadded `s = 1` occupancy
+gate still apply. With `CONVERSE2D_AMP_MODE=off`, storage and compute stay
+strictly FP32. `torch.ops.converse2d.prewarm_min_lambda(bias, eps)` prewarms
+`min_lambda` outside CUDA Graph capture (invoked automatically by
+`USRNetCUDAGraph._capture` inside `begin_graph_cache()` before warmup/capture);
+an un-prewarmed cold capture safely falls back to the FP32 spectrum.
 
 - `LoopHalf` uses one CTA per plane for padded and unpadded `s = 1`. It scales
   each row after R2C and each column after the inverse column FFT with an odd
   shared-memory stride. The `128×256`, `256×128`, `192²`, `196²`, and `200²`
-  plans use 81.5–93.2 KiB per CTA, and `256²` uses 138.5 KiB. In auto mode (`1`),
-  high-L2/SM GDDR GPUs (`l2_per_sm >= 512 KiB/SM`: L4, RTX 5060 Ti) enable
-  `LoopHalf` whenever it fits SMEM (unpadded shapes with a multi-CTA cuFFTDx
-  column path still require `2 * loop_smem <= max_smem`), while HBM/low-L2/SM
-  GPUs (A100, H200, T4) require both `2 * loop_smem <= max_smem` (`>= 2 CTAs/SM`)
-  and `planes * 8 >= sm_count * 15` (`>= 93.75%` two-wave fill).
+  plans use 81.5–93.2 KiB per CTA, and `256²` uses 138.5 KiB. Under `force` on
+  unpadded `s = 1`, `LoopHalf` is selected when `FusedGen` is unavailable or
+  when `LoopHalf` achieves strictly higher active blocks/SM than `FusedGen`
+  (otherwise falling through to `ColumnHalf` if eligible).
 - `ColumnHalf` uses three passes for `s = 1, 2, 3`, storing row- and
   column-scaled spectra while keeping FFTs and deconvolution in FP32.
   Supported `sm_90+` paths use 3D TMA, PDL, and occupancy-gated `pipe2_postColF`
-  with automatic portable fallback if TMA SMEM configuration fails. Auto mode
-  (`1`) applies a unified four-branch hardware gate over `(has_tma = cc >= 90,
-  big_l2_per_sm = l2_per_sm >= 512 KiB/SM, is_high_sm_hbm = !big_l2_per_sm &&
-  sm_count >= 80)`:
-  - Non-TMA + high-L2/SM (e.g., L4 `sm_89`): off in `auto` (L2-tiled
-    `ColumnFloat` already achieves near-100% L2 hit rate).
-  - 3D TMA (`sm_90+`): enabled on GDDR big-L2 GPUs (RTX 5060 Ti) with a tiled
-    L2-cliff guard (`prefer_col_float` when compressed storage still tiles and
-    FP32 chunks already fit `>= 8` planes) and balanced minimum-launch L2 chunking;
-    enabled on high-SM HBM GPUs (H200) for `alias` (`s = 2, 3`) and `padded <= 256²`.
-  - Non-TMA + high-SM HBM (A100 `sm_80`): enabled for write-only `alias nearest`.
-  - Non-TMA + low-SM small-L2 GDDR (T4 `sm_75`): enabled for `alias` and `padded s = 1`.
+  with automatic portable fallback if TMA SMEM configuration fails. Under `1`,
+  `planner::plan_s1_mixed` and `planner::plan_alias_mixed` compare `ColumnHalf`
+  against `ColumnFloat` (and `LoopHalf` / `FusedGen` for `s = 1`) from queried
+  CUDA device attributes and compiled kernel resources (`runtime/kernel_catalog.h`).
+- **Polyphase & planner controls**: `CONVERSE2D_POLYPHASE=auto|0|form1_hot|form2b`,
+  `CONVERSE2D_POLYPHASE_TRAIN=auto|0|1|form1|form2b`, and
+  `CONVERSE2D_POLYPHASE_TRAIN_RECOMPUTE=auto|0|1|2` (`2 = RecomputeAll` is
+  explicit-only) control explicit-nearest `s ∈ {2, 3, 4}` polyphase routing (see
+  [ARCHITECTURE.md](ARCHITECTURE.md) for the full centralized `runtime/config.h`
+  switch list). Read-only introspection ops under `torch.ops.converse2d` expose
+  hardware queries and planner decisions: `_hardware_profile`, `_plan_s1_mixed`,
+  `_plan_alias_mixed`, `_plan_nearest_fp32`, `_nearest_fp32_breakdown`,
+  `_plan_nearest_train`, `_nearest_train_breakdown`, `_nearest_stage_occ`, and
+  `_inference_path`.
 - **Bounded cuFFT plan caches**: both the runtime cuFFT plan cache (`kMaxRuntimePlans = 256`)
   and legacy full-training NVRTC callback plan cache (`kMaxCallbackPlans = 128`,
   tracking and freeing `cudaMalloc` callback `callerInfo` buffers) use bounded
@@ -82,10 +83,10 @@ safely falls back to the FP32 spectrum.
   across live `USRNetCUDAGraph` scopes (via `end_graph_cache()`) and unmanaged
   raw CUDA Graph captures.
 
-The RTX 5060 Ti measurements below use cached taps, FP16 spatial I/O, and
-`s = 1`. Latency is the median CUDA-event time per eager solve. DRAM traffic is
-the median of three warm-cache Nsight Compute runs, summing
-`dram__bytes.sum` over one solve in each run.
+The RTX 5060 Ti reference measurements below (recorded for `v1.2.0`) use cached
+taps, FP16 spatial I/O, and `s = 1`. Latency is the median CUDA-event time per
+eager solve. DRAM traffic is the median of three warm-cache Nsight Compute runs,
+summing `dram__bytes.sum` over one solve in each run.
 
 | Unpadded shape, B=2 C=32 | Scaled off → LoopHalf (`force` / `1` on `196²`) (ms) | Scaled off → LoopHalf (MiB DRAM) |
 | --- | ---: | ---: |
