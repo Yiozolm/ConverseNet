@@ -76,16 +76,28 @@ class InferenceP0(CUDATestCase):
         data = leaves(raw, "cuda", needs=(False,) * 4)
         torch.ops.converse2d.clear_cache()
         with torch.enable_grad():
-            _, cold = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
+            cold_out, cold = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
             with torch.profiler.profile(activities=profiler_activities()) as trace:
-                torch.ops.converse2d.forward(*data, 2)
+                hot_out = torch.ops.converse2d.forward(*data, 2)
             events = {event.key: event.count for event in trace.key_averages()}
-            self.assertIn("aten::constant_pad_nd", cold)
+            self.assert_bytes_equal(hot_out, cold_out, "frozen GradMode cache hit")
+            self.assertNotIn("aten::constant_pad_nd", cold)
             self.assertNotIn("aten::constant_pad_nd", events)
             # Only input and independent prior FFTs remain on a hot call.
             self.assertEqual(events.get("aten::fft_rfft2"), 2)
             self.assertNotIn("aten::fft_fft2", events)
             self.assertTrue(torch.is_grad_enabled())
+            # Legacy path retains ATen constant_pad_nd OTF preparation and caching.
+            prev_path = torch.ops.converse2d._set_inference_path("legacy")
+            try:
+                torch.ops.converse2d.clear_cache()
+                _, leg_cold = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
+                _, leg_hot = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
+                self.assertIn("aten::constant_pad_nd", leg_cold)
+                self.assertNotIn("aten::constant_pad_nd", leg_hot)
+            finally:
+                torch.ops.converse2d._set_inference_path(prev_path)
+            torch.ops.converse2d.clear_cache()
             data[2].requires_grad_()
             output, events = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
             self.assertTrue(output.requires_grad)

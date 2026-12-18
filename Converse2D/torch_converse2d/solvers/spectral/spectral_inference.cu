@@ -743,25 +743,418 @@ bool launch_inference_alias_fused_taps(const at::Tensor &y,
     return true;
 }
 
+// --- Pure-FP32 compensated (df64) Folded spectral solve (Option M1) ---
+// Reuses math/compensated_math.cuh (zero FP64 device instructions). Computes
+// lambda = sigmoid(bias - 9) + eps, inline |FB|^2 / s^2, Q, and fx0 + conj(FB)*Q
+// in ~48-bit df64 without intermediate FP32 rounding of invw or Q.
+namespace converse2d::inference_detail {
+
+__global__ void build_lambda_df64_kernel(const float *__restrict__ bias,
+                                         float eps_hi, float eps_lo,
+                                         float2 *__restrict__ lam_df,
+                                         int64_t C) {
+    const int64_t c = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= C)
+        return;
+    const float2 sig = converse2d::math::sigmoid_m9_df64(bias[c]);
+    const converse2d::math::Df64 sum =
+        converse2d::math::df_add({sig.x, sig.y}, {eps_hi, eps_lo});
+    lam_df[c] = make_float2(sum.hi, sum.lo);
+}
+
+__device__ __forceinline__ converse2d::math::Df64
+df_squared_norm_f(c10::complex<float> z) {
+    const auto rr = converse2d::math::df_two_prod(z.real(), z.real());
+    const auto ii = converse2d::math::df_two_prod(z.imag(), z.imag());
+    if (!isfinite(rr.hi) || !isfinite(ii.hi))
+        return {__fadd_rn(rr.hi, ii.hi), 0.f};
+    return converse2d::math::df_add(rr, ii);
+}
+
+__device__ __forceinline__ converse2d::math::Df64
+df_div_safe(converse2d::math::Df64 a, converse2d::math::Df64 b) {
+    if (!isfinite(b.hi) || !isfinite(b.lo) || b.hi == 0.f)
+        return {__fdiv_rn(a.hi, b.hi), 0.f};
+    const auto q = converse2d::math::df_div(a, b);
+    return (isfinite(q.hi) && isfinite(q.lo))
+               ? q
+               : converse2d::math::Df64{__fdiv_rn(a.hi, b.hi), 0.f};
+}
+
+__device__ __forceinline__ converse2d::math::Df64Complex
+df_cmul_ff(c10::complex<float> a, c10::complex<float> b) {
+    return {
+        converse2d::math::df_sub(
+            converse2d::math::df_two_prod(a.real(), b.real()),
+            converse2d::math::df_two_prod(a.imag(), b.imag())),
+        converse2d::math::df_add(
+            converse2d::math::df_two_prod(a.real(), b.imag()),
+            converse2d::math::df_two_prod(a.imag(), b.real())),
+    };
+}
+
+__device__ __forceinline__ c10::complex<float>
+df_apply_conj_mul(c10::complex<float> prior, c10::complex<float> filter,
+                  converse2d::math::Df64Complex q) {
+    using namespace converse2d::math;
+    const Df64 fr{filter.real(), 0.f};
+    const Df64 fi{filter.imag(), 0.f};
+    const Df64 cr = df_add(df_mul(fr, q.re), df_mul(fi, q.im));
+    const Df64 ci = df_sub(df_mul(fr, q.im), df_mul(fi, q.re));
+    const Df64 out_r = df_add(Df64{prior.real(), 0.f}, cr);
+    const Df64 out_i = df_add(Df64{prior.imag(), 0.f}, ci);
+    return {df_round(out_r), df_round(out_i)};
+}
+
+template <typename I>
+__device__ __forceinline__ converse2d::math::Df64Complex
+read_frequency_df64(const float4 *data, I channel, I h, I w, I height,
+                    I width) {
+    const I stored_w = width / 2 + 1;
+    const bool mirror = w > width / 2;
+    if (mirror) {
+        h = (height - h) % height;
+        w = width - w;
+    }
+    auto value = converse2d::math::df_unpack(
+        data[(channel * height + h) * stored_w + w]);
+    if (mirror)
+        value.im = converse2d::math::df_neg(value.im);
+    return value;
+}
+
+template <bool SCALED>
+__global__ void correction_scale_one_df64(
+    const c10::complex<float> *__restrict__ fy,
+    const c10::complex<float> *__restrict__ fx0,
+    const c10::complex<float> *__restrict__ fb,
+    const float2 *__restrict__ lam_df,
+    c10::complex<float> *__restrict__ out,
+    int64_t total, int64_t pixels, int64_t channels,
+    int64_t kernel_batches, int64_t kernel_channels, float output_scale) {
+    using namespace converse2d::math;
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total)
+        return;
+    const int64_t bc = i / pixels, c = bc % channels;
+    const int64_t kc =
+        (kernel_batches == 1 ? 0 : bc / channels) * kernel_channels +
+        (kernel_channels == 1 ? 0 : c);
+    const int64_t p = kc * pixels + i % pixels;
+    const auto filter = fb[p];
+    const auto y = fy[i];
+    const auto prior = fx0[i];
+    const float2 lam2 = __ldg(&lam_df[c]);
+    const Df64 den = df_add(df_squared_norm_f(filter), Df64{lam2.x, lam2.y});
+    const Df64Complex prod = df_cmul_ff(filter, prior);
+    const Df64 nr = df_sub(Df64{y.real(), 0.f}, prod.re);
+    const Df64 ni = df_sub(Df64{y.imag(), 0.f}, prod.im);
+    const Df64Complex q{df_div_safe(nr, den), df_div_safe(ni, den)};
+    auto value = df_apply_conj_mul(prior, filter, q);
+    if constexpr (SCALED)
+        value = {scale_rn(value.real(), output_scale),
+                 scale_rn(value.imag(), output_scale)};
+    out[i] = value;
+}
+
+template <int SCALE, typename I, bool SCALED>
+__global__ void alias_solve_fused_df64(
+    const c10::complex<float> *__restrict__ fy,
+    const c10::complex<float> *__restrict__ fx0,
+    const c10::complex<float> *__restrict__ fb,
+    const float2 *__restrict__ lam_df,
+    c10::complex<float> *__restrict__ out,
+    I total, I C, I H, I W, I KB, I KC,
+    float inv_s2_hi, float inv_s2_lo, float output_scale) {
+    static_assert(SCALE == 2 || SCALE == 3, "compile-time scale required");
+    using namespace converse2d::math;
+    using z = c10::complex<float>;
+    constexpr I s = SCALE;
+    const I i = I(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total)
+        return;
+    const I stored_w = W / 2 + 1;
+    const I w = i % stored_w, h = (i / stored_w) % H;
+    const I bc = i / (H * stored_w), c = bc % C;
+    const I kc = (KB == 1 ? 0 : bc / C) * KC + (KC == 1 ? 0 : c);
+    const I Hs = H * s, Ws = W * s, hr_w = Ws / 2 + 1;
+    z x0v[s * s], fbv[s * s];
+    Df64Complex sum{{0.f, 0.f}, {0.f, 0.f}};
+    Df64 power_sum{0.f, 0.f};
+#pragma unroll
+    for (I di = 0; di < s; ++di) {
+#pragma unroll
+        for (I dj = 0; dj < s; ++dj) {
+            const I hh = h + di * H, ww = w + dj * W;
+            const z f = read_frequency<float, true>(fb, kc, hh, ww, Hs, Ws);
+            const z p0 = read_frequency<float, true>(fx0, bc, hh, ww, Hs, Ws);
+            fbv[di * s + dj] = f;
+            x0v[di * s + dj] = p0;
+            const Df64Complex prod = df_cmul_ff(f, p0);
+            sum.re = df_add(sum.re, prod.re);
+            sum.im = df_add(sum.im, prod.im);
+            power_sum = df_add(power_sum, df_squared_norm_f(f));
+        }
+    }
+    const Df64 inv_s2{inv_s2_hi, inv_s2_lo};
+    const float2 lam2 = __ldg(&lam_df[c]);
+    const Df64 den = df_add(df_mul(power_sum, inv_s2), Df64{lam2.x, lam2.y});
+    const z fyi = fy[i];
+    const Df64 nr = df_sub(Df64{fyi.real(), 0.f}, df_mul(sum.re, inv_s2));
+    const Df64 ni = df_sub(Df64{fyi.imag(), 0.f}, df_mul(sum.im, inv_s2));
+    const Df64Complex q{df_div_safe(nr, den), df_div_safe(ni, den)};
+    const Df64Complex q_conj{q.re, df_neg(q.im)};
+    const bool mirror_owner = w > 0 && 2 * w < W;
+#pragma unroll
+    for (I di = 0; di < s; ++di) {
+#pragma unroll
+        for (I dj = 0; dj < s; ++dj) {
+            const I hh = h + di * H, ww = w + dj * W;
+            z prior, filter;
+            Df64Complex correction;
+            I index;
+            if (ww <= Ws / 2) {
+                prior = x0v[di * s + dj];
+                filter = fbv[di * s + dj];
+                correction = q;
+                index = (bc * Hs + hh) * hr_w + ww;
+            } else if (mirror_owner) {
+                prior = conjugate(x0v[di * s + dj]);
+                filter = conjugate(fbv[di * s + dj]);
+                correction = q_conj;
+                index = (bc * Hs + (Hs - hh) % Hs) * hr_w + (Ws - ww);
+            } else {
+                continue;
+            }
+            z value = df_apply_conj_mul(prior, filter, correction);
+            if constexpr (SCALED)
+                value = {scale_rn(value.real(), output_scale),
+                         scale_rn(value.imag(), output_scale)};
+            out[index] = value;
+        }
+    }
+}
+
+template <int SCALE, typename I>
+__global__ void alias_correction_df64(
+    const c10::complex<float> *__restrict__ fy,
+    const c10::complex<float> *__restrict__ fx0,
+    const c10::complex<float> *__restrict__ fb,
+    const float2 *__restrict__ lam_df,
+    float4 *__restrict__ q_out,
+    I total, I C, I H, I W, I dynamic_scale, I KB, I KC,
+    float inv_s2_hi, float inv_s2_lo) {
+    using namespace converse2d::math;
+    const I s = SCALE ? SCALE : dynamic_scale;
+    const I i = I(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total)
+        return;
+    const I stored_w = W / 2 + 1;
+    const I w = i % stored_w, h = (i / stored_w) % H;
+    const I bc = i / (H * stored_w), c = bc % C;
+    const I kc = (KB == 1 ? 0 : bc / C) * KC + (KC == 1 ? 0 : c);
+    Df64Complex sum{{0.f, 0.f}, {0.f, 0.f}};
+    Df64 power_sum{0.f, 0.f};
+    for (I di = 0; di < s; ++di) {
+        for (I dj = 0; dj < s; ++dj) {
+            const I hh = h + di * H, ww = w + dj * W;
+            const auto filter =
+                read_frequency<float, true>(fb, kc, hh, ww, H * s, W * s);
+            const auto prior =
+                read_frequency<float, true>(fx0, bc, hh, ww, H * s, W * s);
+            const Df64Complex prod = df_cmul_ff(filter, prior);
+            sum.re = df_add(sum.re, prod.re);
+            sum.im = df_add(sum.im, prod.im);
+            power_sum = df_add(power_sum, df_squared_norm_f(filter));
+        }
+    }
+    const Df64 inv_s2{inv_s2_hi, inv_s2_lo};
+    const float2 lam2 = __ldg(&lam_df[c]);
+    const Df64 den = df_add(df_mul(power_sum, inv_s2), Df64{lam2.x, lam2.y});
+    const auto fyi = fy[i];
+    const Df64 nr = df_sub(Df64{fyi.real(), 0.f}, df_mul(sum.re, inv_s2));
+    const Df64 ni = df_sub(Df64{fyi.imag(), 0.f}, df_mul(sum.im, inv_s2));
+    q_out[i] = df_pack(Df64Complex{df_div_safe(nr, den), df_div_safe(ni, den)});
+}
+
+template <typename I>
+__global__ void apply_correction_df64(
+    const c10::complex<float> *__restrict__ fx0,
+    const c10::complex<float> *__restrict__ fb,
+    const float4 *__restrict__ q_df,
+    c10::complex<float> *__restrict__ out,
+    I total, I C, I H, I W, I s, I KB, I KC) {
+    const I i = I(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total)
+        return;
+    const I Hs = H * s, Ws = W * s, stored_w = Ws / 2 + 1;
+    const I w = i % stored_w, h = (i / stored_w) % Hs;
+    const I bc = i / (Hs * stored_w), c = bc % C;
+    const I kc = (KB == 1 ? 0 : bc / C) * KC + (KC == 1 ? 0 : c);
+    const auto correction =
+        read_frequency_df64<I>(q_df, bc, h % H, w % W, H, W);
+    out[i] = df_apply_conj_mul(
+        fx0[i], fb[(kc * Hs + h) * stored_w + w], correction);
+}
+
+template <int SCALE, typename I>
+void launch_alias_fused_df64_dispatch(
+    const at::Tensor &y, const at::Tensor &prior, const at::Tensor &kernel,
+    const float2 *lam_df, at::Tensor &out, int64_t h, int64_t w,
+    float inv_s2_hi, float inv_s2_lo, float output_scale, bool scaled,
+    cudaStream_t stream) {
+    using z = c10::complex<float>;
+    constexpr int threads = 256;
+    const I total = I(y.numel()), C = I(prior.size(1));
+    const I KB = I(kernel.size(0)), KC = I(kernel.size(1));
+    const auto blocks = (y.numel() + threads - 1) / threads;
+    if (scaled) {
+        alias_solve_fused_df64<SCALE, I, true><<<blocks, threads, 0, stream>>>(
+            y.data_ptr<z>(), prior.data_ptr<z>(), kernel.data_ptr<z>(),
+            lam_df, out.data_ptr<z>(), total, C, I(h), I(w), KB, KC,
+            inv_s2_hi, inv_s2_lo, output_scale);
+    } else {
+        alias_solve_fused_df64<SCALE, I, false><<<blocks, threads, 0, stream>>>(
+            y.data_ptr<z>(), prior.data_ptr<z>(), kernel.data_ptr<z>(),
+            lam_df, out.data_ptr<z>(), total, C, I(h), I(w), KB, KC,
+            inv_s2_hi, inv_s2_lo, output_scale);
+    }
+}
+
+template <int SCALE, typename I>
+void launch_scaled_df64(const at::Tensor &y, const at::Tensor &prior,
+                        const at::Tensor &kernel, const float2 *lam_df,
+                        at::Tensor &q_df, at::Tensor &out, int64_t h, int64_t w,
+                        int64_t scale, float inv_s2_hi, float inv_s2_lo,
+                        cudaStream_t stream) {
+    using z = c10::complex<float>;
+    constexpr int threads = 256;
+    const I nq = I(y.numel()), n = I(prior.numel()), C = I(prior.size(1));
+    const I H = I(h), W = I(w), s = I(scale);
+    const I KB = I(kernel.size(0)), KC = I(kernel.size(1));
+    auto *q_ptr = reinterpret_cast<float4 *>(q_df.data_ptr<float>());
+    alias_correction_df64<SCALE, I>
+        <<<(y.numel() + threads - 1) / threads, threads, 0, stream>>>(
+            y.data_ptr<z>(), prior.data_ptr<z>(), kernel.data_ptr<z>(),
+            lam_df, q_ptr, nq, C, H, W, s, KB, KC, inv_s2_hi, inv_s2_lo);
+    apply_correction_df64<I>
+        <<<(prior.numel() + threads - 1) / threads, threads, 0, stream>>>(
+            prior.data_ptr<z>(), kernel.data_ptr<z>(), q_ptr,
+            out.data_ptr<z>(), n, C, H, W, s, KB, KC);
+}
+
+void launch_compensated_spectral(const at::Tensor &y, const at::Tensor &prior,
+                                 const at::Tensor &kernel,
+                                 const at::Tensor &bias, at::Tensor &out,
+                                 int64_t H, int64_t W, int64_t s,
+                                 double output_scale, bool fused_sx,
+                                 double eps, cudaStream_t stream) {
+    using z = c10::complex<float>;
+    constexpr int threads = 256;
+    const int64_t n = prior.numel(), C = prior.size(1);
+    auto bias_c = bias.resolve_neg().contiguous();
+    auto lam_df_t = at::empty({C, 2}, bias_c.options().dtype(at::kFloat));
+    auto *lam_df = reinterpret_cast<float2 *>(lam_df_t.data_ptr<float>());
+    const float eps_hi = static_cast<float>(eps);
+    const float eps_lo = static_cast<float>(eps - static_cast<double>(eps_hi));
+    build_lambda_df64_kernel<<<(C + threads - 1) / threads, threads, 0, stream>>>(
+        bias_c.const_data_ptr<float>(), eps_hi, eps_lo, lam_df, C);
+    if (s == 1) {
+        const float factor = static_cast<float>(output_scale);
+        auto fn = output_scale != 0.0 ? correction_scale_one_df64<true>
+                                      : correction_scale_one_df64<false>;
+        fn<<<(n + threads - 1) / threads, threads, 0, stream>>>(
+            y.data_ptr<z>(), prior.data_ptr<z>(), kernel.data_ptr<z>(),
+            lam_df, out.data_ptr<z>(), n, n / (prior.size(0) * C), C,
+            kernel.size(0), kernel.size(1), factor);
+        return;
+    }
+    const double inv_s2_d = 1.0 / (static_cast<double>(s) * static_cast<double>(s));
+    const float inv_s2_hi = static_cast<float>(inv_s2_d);
+    const float inv_s2_lo =
+        static_cast<float>(inv_s2_d - static_cast<double>(inv_s2_hi));
+    const bool small =
+        n <= INT_MAX - threads && H * s <= INT_MAX && W * s <= INT_MAX;
+    if (fused_sx) {
+        const float factor = static_cast<float>(output_scale);
+        const bool scaled = output_scale != 0.0;
+        if (s == 2) {
+            if (small)
+                launch_alias_fused_df64_dispatch<2, int>(
+                    y, prior, kernel, lam_df, out, H, W, inv_s2_hi, inv_s2_lo,
+                    factor, scaled, stream);
+            else
+                launch_alias_fused_df64_dispatch<2, int64_t>(
+                    y, prior, kernel, lam_df, out, H, W, inv_s2_hi, inv_s2_lo,
+                    factor, scaled, stream);
+        } else {
+            if (small)
+                launch_alias_fused_df64_dispatch<3, int>(
+                    y, prior, kernel, lam_df, out, H, W, inv_s2_hi, inv_s2_lo,
+                    factor, scaled, stream);
+            else
+                launch_alias_fused_df64_dispatch<3, int64_t>(
+                    y, prior, kernel, lam_df, out, H, W, inv_s2_hi, inv_s2_lo,
+                    factor, scaled, stream);
+        }
+        return;
+    }
+    auto q_df = at::empty({y.size(0), y.size(1), y.size(2), y.size(3), 4},
+                          bias_c.options().dtype(at::kFloat));
+    if (s == 2) {
+        if (small)
+            launch_scaled_df64<2, int>(y, prior, kernel, lam_df, q_df, out,
+                                       H, W, s, inv_s2_hi, inv_s2_lo, stream);
+        else
+            launch_scaled_df64<2, int64_t>(y, prior, kernel, lam_df, q_df, out,
+                                           H, W, s, inv_s2_hi, inv_s2_lo, stream);
+    } else if (s == 3) {
+        if (small)
+            launch_scaled_df64<3, int>(y, prior, kernel, lam_df, q_df, out,
+                                       H, W, s, inv_s2_hi, inv_s2_lo, stream);
+        else
+            launch_scaled_df64<3, int64_t>(y, prior, kernel, lam_df, q_df, out,
+                                           H, W, s, inv_s2_hi, inv_s2_lo, stream);
+    } else {
+        if (small)
+            launch_scaled_df64<0, int>(y, prior, kernel, lam_df, q_df, out,
+                                       H, W, s, inv_s2_hi, inv_s2_lo, stream);
+        else
+            launch_scaled_df64<0, int64_t>(y, prior, kernel, lam_df, q_df, out,
+                                           H, W, s, inv_s2_hi, inv_s2_lo, stream);
+    }
+}
+
+} // namespace converse2d::inference_detail
+
 // --- Spectral dispatcher (formerly inference_dispatch.cu) ---
 at::Tensor converse_spectral_cuda(const at::Tensor &fy, const at::Tensor &fx0,
                                   const at::Tensor &fb, const at::Tensor &invw,
                                   const at::Tensor &lambda, int64_t H,
                                   int64_t W, int64_t s, bool half,
-                                  double output_scale, bool fuse_alias) {
+                                  double output_scale, bool fuse_alias,
+                                  bool compensated, double eps) {
     const bool fused_sx = fuse_alias && half && (s == 2 || s == 3);
     TORCH_CHECK(std::isfinite(output_scale) && output_scale >= 0.0,
                 "output_scale must be finite and non-negative");
     TORCH_CHECK(output_scale == 0.0 || s == 1 || fused_sx,
                 "output_scale requires s=1 or fused s in {2, 3}");
+    TORCH_CHECK(!compensated || (half && lambda.scalar_type() == at::kFloat),
+                "compensated spectral solve requires FP32 half-spectrum");
     // FFT output stride is not assumed: PyTorch may return transposed FFT
     // storage.
     auto y = fy.contiguous();
     auto prior = fy.is_same(fx0) ? y : fx0.contiguous();
     auto kernel = fb.contiguous();
-    auto denom = invw.defined() ? invw.contiguous() : at::Tensor();
     auto out = at::empty(prior.sizes(), prior.options());
     auto stream = c10::cuda::getCurrentCUDAStream(prior.get_device());
+    if (compensated) {
+        launch_compensated_spectral(y, prior, kernel, lambda, out, H, W, s,
+                                    output_scale, fused_sx, eps, stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return out;
+    }
+    auto denom = invw.defined() ? invw.contiguous() : at::Tensor();
     auto q = (s == 1 || fused_sx) ? at::Tensor() : at::empty(y.sizes(), y.options());
     if (s == 1)
         launch_inference_scale1(y, prior, kernel, denom, lambda, q, out, H, W,

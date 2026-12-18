@@ -764,21 +764,30 @@ class PolyphaseNearestCUDA(CUDATestCase):
         y48 = make_diag(1, 1, 48, 48)
         prior48 = y48.repeat_interleave(2, -2).repeat_interleave(2, -1)
         ref48 = converse2d_reference(y48.double(), prior48.double(), kd7.double(), b_m40.double(), 2, 1e-8)
+        ref48_s1 = converse2d_reference(y48.double(), y48.double(), kd7.double(), b_m40.double(), 1, 1e-8)
         with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": ""}):
             ops.clear_cache()
             fwd_def = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
             s1_def = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+        self.assertLess(rel_l2(fwd_def, ref48), 2e-6, f"default s=2 rel_l2={rel_l2(fwd_def, ref48):.3e}")
+        self.assertLess(rel_l2(s1_def, ref48_s1), 2e-6, f"default s=1 rel_l2={rel_l2(s1_def, ref48_s1):.3e}")
+        with path_scope("legacy"), patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": ""}):
+            ops.clear_cache()
+            fwd_leg = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
+            s1_leg = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
         with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": "fp32"}):
             ops.clear_cache()
             fwd_32 = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
             s1_32 = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
-        self.assertTrue(torch.equal(fwd_def, fwd_32))
-        self.assertTrue(torch.equal(s1_def, s1_32))
+        self.assertTrue(torch.equal(fwd_leg, fwd_32))
+        self.assertTrue(torch.equal(s1_leg, s1_32))
         for mode in ("df64", "fp64"):
             with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": mode}):
                 ops.clear_cache()
                 fwd_p = ops.forward(y48, prior48, kd7, b_m40, 2, 1e-8, "v7")
                 self.assertLess(rel_l2(fwd_p, ref48), 2e-6, (mode, rel_l2(fwd_p, ref48)))
+                if mode == "df64":
+                    self.assertTrue(torch.equal(fwd_def, fwd_p))
 
     def test_frozen_gradmode_nearest_matches_safe_inference(self):
         """Frozen GradMode explicit nearest (op, Converse2D, ConvReverseDataNet) uses safe inference."""
@@ -873,20 +882,45 @@ class PolyphaseNearestCUDA(CUDATestCase):
                             out_ng = fn()
                         self.assertTrue(torch.equal(out_fg, out_ng))
 
-            # Ordinary forward(x, x0) under frozen GradMode retains legacy FP32 OTF contract.
+            # Ordinary forward(x, x0) under frozen GradMode unifies with safe df64 inference
+            # on non-Legacy CUDA paths, while Path::Legacy retains the FP32 OTF contract.
             y48 = make_diag(48, 48)
             p48 = y48.repeat_interleave(2, -2).repeat_interleave(2, -1)
+            ref48_s2 = converse2d_reference(y48.double(), p48.double(), kd7.double(), b_m40.double(), 2, 1e-8)
+            ref48_s1 = converse2d_reference(y48.double(), y48.double(), kd7.double(), b_m40.double(), 1, 1e-8)
             ops.clear_cache()
             with torch.enable_grad():
                 f_def = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
                 s1_def = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+            with torch.no_grad():
+                f_ng = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
+                s1_ng = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+            self.assertTrue(torch.equal(f_def, f_ng))
+            self.assertTrue(torch.equal(s1_def, s1_ng))
+            self.assertLess(rel_l2(f_def, ref48_s2), 2e-6)
+            self.assertLess(rel_l2(s1_def, ref48_s1), 2e-6)
+            with path_scope("legacy"):
+                ops.clear_cache()
+                with torch.enable_grad():
+                    f_leg = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
+                    s1_leg = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+                with torch.no_grad():
+                    f_leg_ng = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
+                    s1_leg_ng = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
+                with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": "fp32"}):
+                    ops.clear_cache()
+                    with torch.enable_grad():
+                        f_leg_32 = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
+                        s1_leg_32 = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
             with patch.dict(os.environ, {"CONVERSE2D_OTF_PRECISION": "fp32"}):
                 ops.clear_cache()
                 with torch.enable_grad():
                     f_32 = ops.forward(y48, p48, kd7, b_m40, 2, 1e-8, "v7")
                     s1_32 = ops.forward(y48, y48, kd7, b_m40, 1, 1e-8, "v7")
-            self.assertTrue(torch.equal(f_def, f_32))
-            self.assertTrue(torch.equal(s1_def, s1_32))
+            self.assertTrue(torch.equal(f_leg, f_leg_32))
+            self.assertTrue(torch.equal(s1_leg, s1_leg_32))
+            self.assertTrue(torch.equal(f_32, f_leg_ng))
+            self.assertTrue(torch.equal(s1_32, s1_leg_ng))
 
     def test_cross_dtype_cache_safety_mode_switch_and_graph_cache(self):
         """Unverified mixed-precision tap caches must never bypass strict FP32 safety gating."""

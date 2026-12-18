@@ -90,9 +90,9 @@ class FoldedInferenceCUDA(CUDATestCase):
         torch.ops.converse2d.clear_cache()
 
     def test_folded_path_matches_legacy_bytes(self):
-        # The correction forms |FB|^2 with the cached spectrum's rounding; the
-        # own C2R plan is admitted only if it reproduces ATen's irfft2; 1/N is
-        # folded only where it is 2^-k. Every plane keeps the original bytes.
+        # With CONVERSE2D_OTF_PRECISION=0, folded keeps exact legacy bytes across
+        # every plane; under default Route B + M1 (df64 OTF + compensated solve),
+        # folded meets the independent FP64 budget and cache hits are bit-exact.
         planes = ((8, 16), (16, 16), (32, 64), (64, 32), (5, 7), (9, 7), (33, 35),
                   (50, 50), (100, 37), (1, 6))
         for h, w in planes:
@@ -105,15 +105,31 @@ class FoldedInferenceCUDA(CUDATestCase):
                                 raw, eps = problem(2, 3, h, w, kb=kb, kc=kc, k=min(3, h, w),
                                                    kind='uniform', weak=weak)
                                 data = [v.cuda() for v in raw]
-                                prior = None if shared else torch.randn_like(data[0])
-                                with path_scope('legacy'):
-                                    expected = forward(data, eps, prior=prior, mode=mode)
+                                prior = None
+                                if not shared:
+                                    g_p = torch.Generator(device='cuda').manual_seed(
+                                        1000 + h * 31 + w * 7 + kb * 3 + kc)
+                                    prior = torch.randn(data[0].shape, device='cuda', generator=g_p)
+                                with patch.dict(os.environ, {'CONVERSE2D_OTF_PRECISION': '0'}):
+                                    with path_scope('legacy'):
+                                        expected = forward(data, eps, prior=prior, mode=mode)
+                                    torch.ops.converse2d.clear_cache()
+                                    with path_scope('folded'):
+                                        actual_fp32 = forward(data, eps, prior=prior, mode=mode)
+                                        again_fp32 = forward(data, eps, prior=prior, mode=mode)
+                                self.assert_bytes_equal(actual_fp32, expected, 'folded s=1 OTF=0 path')
+                                self.assert_bytes_equal(again_fp32, expected, 'folded s=1 OTF=0 cache hit')
                                 torch.ops.converse2d.clear_cache()
                                 with path_scope('folded'):
                                     actual = forward(data, eps, prior=prior, mode=mode)
                                     again = forward(data, eps, prior=prior, mode=mode)
-                                self.assert_bytes_equal(actual, expected, 'folded s=1 path')
-                                self.assert_bytes_equal(again, expected, 'folded s=1 cache hit')
+                                self.assert_bytes_equal(again, actual, 'folded s=1 df64 cache hit')
+                                x, weight, bias = data
+                                p = x if prior is None else prior
+                                base = converse2d_fp32(x, p, weight, bias, 1, eps)
+                                high = converse2d_reference(x.double(), p.double(), weight.double(), bias.double(), 1, eps)
+                                assert_budget(self, (actual,), (base,), (high,),
+                                              regime='weak' if eps < 1e-5 else 'normal')
 
     def test_folded_inverse_is_routed_through_the_own_plan_or_aten(self):
         raw, eps = problem(2, 3, 32, 32, kind='uniform')
@@ -201,14 +217,28 @@ class FixedFilterCUDA(CUDATestCase):
                     budgeted(self, output, data, eps)
 
     def test_frozen_grad_mode_keeps_the_original_arithmetic(self):
+        # Under Route B + M1, frozen GradMode unifies with no_grad on non-Legacy
+        # CUDA paths (meeting the FP64 budget), while Path::Legacy / OTF=0 retains
+        # byte-identical legacy arithmetic.
         raw, eps = problem(2, 3, 100, 100)
         data = parameters(raw, trainable=False)
         with path_scope('legacy'):
-            expected = forward(data, eps, mode=torch.enable_grad)
+            expected_legacy_eg = forward(data, eps, mode=torch.enable_grad)
+            expected_legacy_ng = forward(data, eps, mode=torch.no_grad)
+            with patch.dict(os.environ, {'CONVERSE2D_OTF_PRECISION': '0'}):
+                torch.ops.converse2d.clear_cache()
+                actual_legacy_otf0 = forward(data, eps, mode=torch.enable_grad)
+        self.assert_bytes_equal(actual_legacy_otf0, expected_legacy_eg, 'legacy frozen GradMode OTF=0')
+        with patch.dict(os.environ, {'CONVERSE2D_OTF_PRECISION': '0'}):
+            torch.ops.converse2d.clear_cache()
+            actual_otf0 = forward(data, eps, mode=torch.enable_grad)
+        self.assert_bytes_equal(actual_otf0, expected_legacy_ng, 'unified frozen GradMode OTF=0')
         torch.ops.converse2d.clear_cache()
         actual, events = profiled(lambda: forward(data, eps, mode=torch.enable_grad))
         self.assertIn('aten::fft_rfft2', events)
-        self.assert_bytes_equal(actual, expected, 'frozen GradMode')
+        expected_ng = forward(data, eps, mode=torch.no_grad)
+        self.assert_bytes_equal(actual, expected_ng, 'frozen GradMode matches no_grad')
+        budgeted(self, actual, data, eps)
 
     def test_transfer_cache_reuse_and_invalidation(self):
         for h, w in ((64, 64), (128, 75)):
@@ -593,14 +623,21 @@ class FoldedAliasInferenceCUDA(CUDATestCase):
                             raw, eps = problem_sx(2, 3, h, w, scale, kb=kb, kc=kc,
                                                   kind='uniform', weak=weak)
                             data = [v.cuda() for v in raw]
-                            with path_scope('legacy'), mode():
-                                expected = torch.ops.converse2d.forward(*data, scale, eps)
+                            with patch.dict(os.environ, {'CONVERSE2D_OTF_PRECISION': '0'}):
+                                with path_scope('legacy'), mode():
+                                    expected = torch.ops.converse2d.forward(*data, scale, eps)
+                                torch.ops.converse2d.clear_cache()
+                                with path_scope('folded'), mode():
+                                    actual_fp32 = torch.ops.converse2d.forward(*data, scale, eps)
+                                    again_fp32 = torch.ops.converse2d.forward(*data, scale, eps)
+                            self.assert_bytes_equal(actual_fp32, expected, 'folded s>1 OTF=0 path')
+                            self.assert_bytes_equal(again_fp32, expected, 'folded s>1 OTF=0 cache hit')
                             torch.ops.converse2d.clear_cache()
                             with path_scope('folded'), mode():
                                 actual = torch.ops.converse2d.forward(*data, scale, eps)
                                 again = torch.ops.converse2d.forward(*data, scale, eps)
-                            self.assert_bytes_equal(actual, expected, 'folded s>1 path')
-                            self.assert_bytes_equal(again, expected, 'folded s>1 cache hit')
+                            self.assert_bytes_equal(again, actual, 'folded s>1 df64 cache hit')
+                            budgeted_sx(self, actual, data, scale, eps)
 
 
 @unittest.skipUnless(CUDATestCase is not None, 'CUDA required')

@@ -108,7 +108,8 @@ class DefaultFullSpectrumCUDA(CUDATestCase):
             output, events = profiled(lambda: torch.ops.converse2d.forward(*data, 2))
         self.assertFalse(output.requires_grad)
         self.assertIn("aten::fft_rfft2", events)
-        self.assertIn("aten::fft_irfft2", events)
+        self.assertTrue("aten::fft_irfft2" in events or
+                        "converse2d::irfft2_unnormalized" in events)
         self.assertNotIn("aten::fft_fft2", events)
 
     def test_non_fp32_and_legacy_variants_are_rejected(self):

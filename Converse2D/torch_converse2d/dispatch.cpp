@@ -1,4 +1,5 @@
 #include "dispatch.h"
+#include "runtime/config.h"
 #include "runtime/mixed_io.h"
 #include "runtime/runtime.h"
 #include "solvers/spectral/cufftdx_inference.h"
@@ -155,8 +156,15 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
     const bool pipeline = pipeline_s1 || pipeline_sx;
     const int64_t plane = Hs * Ws;
     const bool fold = pipeline && (plane & (plane - 1)) == 0;
+    const bool compensated =
+        x.is_cuda() && !at::GradMode::is_enabled() && real_fft &&
+        path != rt::Path::Legacy &&
+        converse2d::config::internal_diagnostic::otf_precision_override() != 0 &&
+        eps >= std::numeric_limits<float>::min() &&
+        eps <= std::numeric_limits<float>::max();
 #else
     const bool pipeline_s1 = false, pipeline_sx = false, pipeline = false, fold = false;
+    const bool compensated = false;
     if (x.scalar_type() != at::kFloat) {
         auto x32 = x.to(at::kFloat);
         auto x032 = same_prior ? x32 : x0.to(at::kFloat);
@@ -164,8 +172,10 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
             .to(x.scalar_type());
     }
 #endif
-    auto lambda = at::sigmoid(bias - 9.0) + eps;
-    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1);
+    auto lambda = compensated ? bias.resolve_neg().contiguous()
+                              : (at::sigmoid(bias - 9.0) + eps);
+    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft,
+                            !pipeline_s1 && !compensated);
     auto fb = spectra.first, invw = spectra.second;
     auto fy = real_fft ? at::fft_rfft2(x) : at::fft_fft2(x);
     auto fx0 =
@@ -176,7 +186,8 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
         const double output_scale =
             fold ? 1.0 / (static_cast<double>(Hs) * static_cast<double>(Ws)) : 0.0;
         fx = converse_spectral_cuda(fy, fx0, fb, invw, lambda, H, W, scale,
-                                    real_fft, output_scale, pipeline_sx);
+                                    real_fft, output_scale, pipeline_sx,
+                                    compensated, eps);
         if (pipeline) { // fx is this call's own spectrum; the inverse consumes it
             auto out = rt::irfft2_unnormalized(fx, Hs, Ws);
             return fold ? out
