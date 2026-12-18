@@ -325,7 +325,7 @@ class ZSplitS1Train : public torch::autograd::Function<ZSplitS1Train> {
             tensor_mixed_dtype(x.scalar_type()), batch_kernels, stream, dev, otf));
 
         ctx->save_for_backward(
-            {x, weight, bias, tp.prep.tab, tp.prep.twid, tp.prep.lam, tp.saved_flag});
+            {x, weight, bias, tp.prep.tab, tp.prep.twid, tp.prep.lam, tp.saved_flag, tp.fb_exact});
         ctx->saved_data["pad"] = pad;
         ctx->saved_data["pad_mode"] = pad_mode;
         ctx->saved_data["eps"] = eps;
@@ -339,6 +339,7 @@ class ZSplitS1Train : public torch::autograd::Function<ZSplitS1Train> {
         const Tensor &x = a[0], &weight = a[1], &bias = a[2];
         const Tensor &tab = a[3], &twid = a[4], &lam = a[5];
         const Tensor saved_flag = a.size() > 6 ? a[6] : Tensor();
+        const Tensor saved_fb = a.size() > 7 ? a[7] : Tensor();
         const int64_t pad = ctx->saved_data["pad"].toInt();
         const int64_t pad_mode = ctx->saved_data["pad_mode"].toInt();
         const double eps = ctx->saved_data["eps"].toDouble();
@@ -384,7 +385,9 @@ class ZSplitS1Train : public torch::autograd::Function<ZSplitS1Train> {
             need_b ? at::empty({B, C}, x.options().dtype(at::kDouble))
                    : Tensor();
 
-        auto [fb_exact, flag_t] = rebuild_train_bwd_otf(weight, H, W, saved_flag, /*transpose_uv=*/true);
+        auto [fb_exact, flag_t] = saved_fb.defined()
+            ? std::make_pair(saved_fb, saved_flag)
+            : rebuild_train_bwd_otf(weight, H, W, saved_flag, /*transpose_uv=*/true);
         const DxS1TrainOtf otf{
             fb_exact.defined() ? fb_exact.const_data_ptr() : nullptr,
             flag_t.defined() ? flag_t.const_data_ptr<int>() : nullptr,
@@ -464,7 +467,8 @@ class ColumnS1Train : public torch::autograd::Function<ColumnS1Train> {
         if (!converse2d::runtime::run_s1_row_column_forward(x, out, pad, groups, pad_cb, crop_cb, col_cb))
             return {};
 
-        ctx->save_for_backward({x, weight, bias, tp.prep.tab, tp.prep.twid, tp.prep.lam, tp.saved_flag});
+        ctx->save_for_backward(
+            {x, weight, bias, tp.prep.tab, tp.prep.twid, tp.prep.lam, tp.saved_flag, tp.fb_exact});
         ctx->saved_data["pad"] = pad;
         ctx->saved_data["pad_mode"] = pad_mode;
         ctx->saved_data["eps"] = eps;
@@ -477,6 +481,7 @@ class ColumnS1Train : public torch::autograd::Function<ColumnS1Train> {
         const auto &x = a[0], &weight = a[1], &bias = a[2];
         const auto &tab = a[3], &twid = a[4], &lam = a[5];
         const Tensor saved_flag = a.size() > 6 ? a[6] : Tensor();
+        const Tensor saved_fb = a.size() > 7 ? a[7] : Tensor();
         const int64_t pad = ctx->saved_data["pad"].toInt();
         const int64_t pad_mode = ctx->saved_data["pad_mode"].toInt();
         const double eps = ctx->saved_data["eps"].toDouble();
@@ -532,7 +537,12 @@ class ColumnS1Train : public torch::autograd::Function<ColumnS1Train> {
         bool built_otf = false;
         const auto col_cb = [&](void *u, void *y, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
             if (!built_otf) {
-                std::tie(fb_exact, flag_t) = rebuild_train_bwd_otf(weight, H, W, saved_flag, /*transpose_uv=*/true);
+                if (saved_fb.defined()) {
+                    fb_exact = saved_fb;
+                    flag_t = saved_flag;
+                } else {
+                    std::tie(fb_exact, flag_t) = rebuild_train_bwd_otf(weight, H, W, saved_flag, /*transpose_uv=*/true);
+                }
                 built_otf = true;
             }
             C10_CUDA_CHECK(launch_dx_col_s1_train_backward(
@@ -579,7 +589,7 @@ class TapsS1SharedTrain : public torch::autograd::Function<TapsS1SharedTrain> {
             out.mul_(1.0 / static_cast<double>(n_hw));
 
         ctx->save_for_backward(
-            {x, weight, bias, tp.prep.tab, tp.prep.twid, tp.prep.lam, tp.saved_flag});
+            {x, weight, bias, tp.prep.tab, tp.prep.twid, tp.prep.lam, tp.saved_flag, tp.fb_exact});
         ctx->saved_data["eps"] = eps;
         return out;
     }
@@ -591,6 +601,7 @@ class TapsS1SharedTrain : public torch::autograd::Function<TapsS1SharedTrain> {
         const Tensor &x = a[0], &weight = a[1], &bias = a[2];
         const Tensor &tab = a[3], &twid = a[4], &lam = a[5];
         const Tensor saved_flag = a.size() > 6 ? a[6] : Tensor();
+        const Tensor saved_fb = a.size() > 7 ? a[7] : Tensor();
         const double eps = ctx->saved_data["eps"].toDouble();
         c10::cuda::CUDAGuard guard(x.device());
         torch::autograd::variable_list result(4);
@@ -626,7 +637,9 @@ class TapsS1SharedTrain : public torch::autograd::Function<TapsS1SharedTrain> {
         const int64_t KB = weight.size(0), KC = weight.size(1);
         const int64_t kh = weight.size(2), kw = weight.size(3);
 
-        auto [fb_exact, flag_t] = rebuild_train_bwd_otf(weight, H, W, saved_flag);
+        auto [fb_exact, flag_t] = saved_fb.defined()
+            ? std::make_pair(saved_fb, saved_flag)
+            : rebuild_train_bwd_otf(weight, H, W, saved_flag);
         auto u_spec = converse2d::runtime::own_rfft2(incoming[0]);
         auto y_spec = (need_k || need_b)
             ? converse2d::runtime::own_rfft2(x)

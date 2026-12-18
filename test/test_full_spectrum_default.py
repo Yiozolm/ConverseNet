@@ -469,6 +469,97 @@ class DefaultHalfSpectrumCUDA(CUDATestCase):
                     verdict = seeded_comparison(tensor_rows)
                     self.assertTrue(verdict["passed"], f"padded({mode}) output/VJP {idx}: {verdict}")
 
+    def test_s1_training_otf_intrastep_reuse_no_cross_step_cache_or_sync(self):
+        # Verify s=1 training reuses fb_exact only within one fwd->bwd step (1 OTF build
+        # per step, 0 persistent VRAM across steps, 0 blocking syncs) and reflects in-place
+        # weight updates both eagerly and inside CUDA Graph training replay.
+        ops = torch.ops.converse2d
+        device = torch.device("cuda")
+        c = torch.arange(7, device=device, dtype=torch.float32) - 3.0
+        yy, xx = torch.meshgrid(c, c, indexing="ij")
+        g7 = torch.exp(-(yy * yy + xx * xx) / 4.5)
+        g7 = (g7 / g7.sum()).view(1, 1, 7, 7)
+
+        for H in (128, 256):
+            with self.subTest(H=H):
+                torch.manual_seed(91100 + H)
+                x = torch.randn((2, 16, H, H), device=device, requires_grad=True)
+                w = g7.expand(1, 16, 7, 7).contiguous().clone().detach().requires_grad_(True)
+                b = torch.zeros((1, 16, 1, 1), device=device, requires_grad=True)
+                ug = torch.randn_like(x)
+
+                # Warmup once
+                y0 = ops.forward(x, x, w, b, 1, 1e-5, "v7")
+                _ = torch.autograd.grad(y0, (x, w, b), ug)
+                del y0
+                torch.cuda.synchronize()
+
+                # 1. Zero blocking syncs, 1 OTF build per fwd+bwd step, 0 persistent VRAM delta
+                base_mem = torch.cuda.memory_allocated(device)
+                prev_sync = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode(2)
+                try:
+                    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                        y1 = ops.forward(x, x, w, b, 1, 1e-5, "v7")
+                        g1 = torch.autograd.grad(y1, (x, w, b), ug)
+                finally:
+                    torch.cuda.set_sync_debug_mode(prev_sync)
+                del y1, g1
+                torch.cuda.synchronize()
+                end_mem = torch.cuda.memory_allocated(device)
+                self.assertEqual(end_mem, base_mem, "training must not retain persistent OTF across steps")
+                otf_calls = sum(
+                    ev.count for ev in prof.key_averages()
+                    if ev.device_type.name == "CUDA" and "otf_from_pair" in ev.key.lower()
+                )
+                self.assertEqual(otf_calls, 1, f"expected 1 intra-step OTF build, got {otf_calls}")
+
+                # 2. In-place weight mutation must immediately reflect in next step vs FP64 ref
+                with torch.no_grad():
+                    w.mul_(0.8).add_(0.02 * torch.randn_like(w))
+                    b.add_(0.7)
+                y2 = ops.forward(x, x, w, b, 1, 1e-5, "v7")
+                g2 = torch.autograd.grad(y2, (x, w, b), ug)
+                x64 = x.detach().double().requires_grad_(True)
+                w64 = w.detach().double().requires_grad_(True)
+                b64 = b.detach().double().requires_grad_(True)
+                y64 = converse2d_reference(x64, x64, w64, b64, 1, 1e-5)
+                g64 = torch.autograd.grad(y64, (x64, w64, b64), ug.double())
+                for idx, (cand, ref) in enumerate(zip((y2, *g2), (y64, *g64))):
+                    rel = (cand.double() - ref).norm().item() / max(ref.norm().item(), 1e-30)
+                    self.assertLess(rel, 2e-6, f"H={H} tensor {idx} rel_l2={rel:.3e}")
+
+                # 3. CUDA Graph training replay after in-place weight update
+                del y2, g2
+                xg = x.detach().clone().requires_grad_(True)
+                wg = w.detach().clone().requires_grad_(True)
+                bg = b.detach().clone().requires_grad_(True)
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        yw = ops.forward(xg, xg, wg, bg, 1, 1e-5, "v7")
+                        _ = torch.autograd.grad(yw, (xg, wg, bg), ug)
+                        del yw
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    yg = ops.forward(xg, xg, wg, bg, 1, 1e-5, "v7")
+                    gg = torch.autograd.grad(yg, (xg, wg, bg), ug)
+                with torch.no_grad():
+                    wg.mul_(1.15)
+                    bg.sub_(0.4)
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    graph.replay()
+                torch.cuda.current_stream().wait_stream(stream)
+                torch.cuda.synchronize()
+                ye = ops.forward(xg, xg, wg, bg, 1, 1e-5, "v7")
+                ge = torch.autograd.grad(ye, (xg, wg, bg), ug)
+                for idx, (cg, ce) in enumerate(zip((yg, *gg), (ye, *ge))):
+                    torch.testing.assert_close(cg, ce, atol=1e-5, rtol=1e-5)
+                graph.reset()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
