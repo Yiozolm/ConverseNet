@@ -328,6 +328,54 @@ class FixedFilterCUDA(CUDATestCase):
             folded_out = forward(data, eps)
         budgeted(self, folded_out, data, eps)
 
+    def test_decoupled_safety_metadata_survives_payload_budget_zero_sync(self):
+        # Exceed Tier-2 dense payload budget with distinct unsafe fixed parameters
+        # (total fb_exact > 2 GiB cap) and verify Tier-1 safety certification stays
+        # cached with zero repeat check_alias_taps_safe / blocking D2H syncs.
+        ops = torch.ops.converse2d
+        prev_mixed = ops._set_mixed_io(True)
+        try:
+            ops.clear_cache()
+            # 17 x (128 * 512 * 257 * 8 B ~= 134.74 MB) ~= 2.29 GB > 2 GiB ceiling
+            n_layers = 17
+            x = torch.randn((1, 128, 508, 508), device='cuda', dtype=torch.float16)
+            # 3x3 spectral-zero kernel (box-like difference) reliably triggers C3 unsafe
+            k0 = torch.tensor([[0.25, 0.5, 0.25], [0.5, 1.0, 0.5], [0.25, 0.5, 0.25]],
+                              device='cuda', dtype=torch.float32) / 4.0
+            layers = []
+            for idx in range(n_layers):
+                w = torch.nn.Parameter((k0 * (1.0 + 0.01 * idx)).view(1, 1, 3, 3).expand(1, 128, 3, 3).contiguous().clone())
+                b = torch.nn.Parameter(torch.full((1, 128, 1, 1), -20.0, device='cuda', dtype=torch.float32))
+                layers.append((w, b))
+            with torch.no_grad():
+                # Pass 1: cold certification for all 17 layers
+                pass1 = [ops._inference_padded_s1(x, w, b, 2, 'circular', 1e-5) for w, b in layers]
+                torch.cuda.synchronize()
+                # Pass 2: Tier-1 safety metadata must remain cached for all 17 layers -> 0 syncs!
+                prev_sync = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode(2)
+                try:
+                    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                        pass2 = [ops._inference_padded_s1(x, w, b, 2, 'circular', 1e-5) for w, b in layers]
+                finally:
+                    torch.cuda.set_sync_debug_mode(prev_sync)
+                torch.cuda.synchronize()
+                chk = sum(ev.count for ev in prof.key_averages()
+                          if ev.device_type.name == 'CUDA' and 'check_alias_taps_safe' in ev.key.lower())
+                self.assertEqual(chk, 0, f'expected 0 repeat safety checks, got {chk}')
+                for idx, (o1, o2) in enumerate(zip(pass1, pass2)):
+                    self.assertTrue(torch.equal(o1, o2), f'layer {idx} pass2 drifted from pass1')
+                # In-place weight mutation on an evicted-payload layer must invalidate cleanly
+                layers[-1][0].mul_(0.9)
+                mut_cached = ops._inference_padded_s1(x, layers[-1][0], layers[-1][1], 2, 'circular', 1e-5)
+                ops.clear_cache()
+                mut_fresh = ops._inference_padded_s1(x, layers[-1][0], layers[-1][1], 2, 'circular', 1e-5)
+                self.assertFalse(torch.equal(mut_fresh, pass1[-1]))
+                self.assertTrue(torch.equal(mut_cached, mut_fresh))
+        finally:
+            ops.clear_cache()
+            ops._set_mixed_io(None if not prev_mixed else True)
+
     def test_capture_without_scope_keeps_the_folded_path(self):
         # An eager transfer function could be evicted before replay: a capture
         # without a graph cache scope keeps the folded path, which prepares its

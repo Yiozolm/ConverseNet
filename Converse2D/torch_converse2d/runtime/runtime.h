@@ -73,6 +73,7 @@ struct HardwareProfile {
     int win_max = 0;
     int persist_max = 0;
     int64_t l2_per_sm = 0;
+    size_t total_global_mem = 0;
 };
 
 struct L2TilePlan {

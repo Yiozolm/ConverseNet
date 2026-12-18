@@ -70,8 +70,10 @@ struct TransferEntry {
     bool inference, is_taps, has_uz;
     int8_t fp32_safety; // kTapSafety{Unverified,Safe,Unsafe}; rejected sentinel may omit tab
     int8_t fb_mode;     // 0 = none, 1 = df64, 2 = fp64
-    size_t bytes;
-    uint64_t last_used; // transfer_clock of the latest lookup that used it
+    size_t table_bytes;    // Tier-1 lightweight metadata + separable tables
+    size_t payload_bytes;  // Tier-2 heavy dense payload (fb_exact or transfer)
+    uint64_t last_used;         // transfer_clock of the latest Tier-1 lookup
+    uint64_t payload_last_used; // transfer_clock of the latest Tier-2 payload hit
 };
 
 extern std::list<CacheEntry> cache;
@@ -88,6 +90,12 @@ constexpr size_t CACHE_BYTES_LIMIT = 256 * 1024 * 1024;
 constexpr size_t CACHE_ENTRIES_LIMIT = 64;
 constexpr size_t TRANSFER_BYTES_LIMIT = 256 * 1024 * 1024;
 constexpr size_t TRANSFER_ENTRIES_LIMIT = 64;
-// An eager transfer entry used within this many lookups is never evicted.
+// Upper ceiling for hardware-proportional Tier-2 dense OTF/transfer payloads
+// (1/16 of device total global memory, floored at TRANSFER_BYTES_LIMIT).
+constexpr size_t TRANSFER_PAYLOAD_MAX_BYTES = size_t{2} * 1024 * 1024 * 1024;
+// An eager Tier-1 entry used within this many lookups is never evicted.
 constexpr uint64_t TRANSFER_IDLE_LOOKUPS = 256;
+// Anti-thrash window for Tier-2 heavy payloads: protects active multi-block
+// working sets while allowing smooth turnover across resolution switches.
+constexpr uint64_t TRANSFER_PAYLOAD_IDLE_LOOKUPS = 64;
 } // namespace converse2d::cache

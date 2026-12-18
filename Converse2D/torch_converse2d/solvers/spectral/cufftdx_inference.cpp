@@ -62,14 +62,40 @@ bool matches_key(const TransferEntry &e, const TransferKey &k) {
            e.inference == k.inference && e.device == k.device;
 }
 
-size_t compute_transfer_entry_bytes(const TransferEntry &e) {
+size_t compute_table_bytes(const TransferEntry &e) {
     size_t b = 0;
-    for (const Tensor *t : {&e.weight, &e.bias, &e.transfer, &e.tab,
-                            &e.twid, &e.lambda, &e.uz, &e.fb_exact}) {
+    for (const Tensor *t : {&e.weight, &e.bias, &e.tab, &e.twid, &e.lambda, &e.uz}) {
         if (t->defined())
             b += t->nbytes();
     }
     return b;
+}
+
+size_t compute_payload_bytes(const TransferEntry &e) {
+    size_t b = 0;
+    for (const Tensor *t : {&e.transfer, &e.fb_exact}) {
+        if (t->defined())
+            b += t->nbytes();
+    }
+    return b;
+}
+
+// General VRAM-proportional budget for Tier-2 dense payloads (fb_exact / G^T):
+// 1/16 (6.25%) of device total global memory, bounded to [256 MiB, 2 GiB].
+size_t payload_bytes_limit(int dev) {
+    const size_t total = query_hardware(dev).total_global_mem;
+    const size_t proportional = total / 16;
+    return std::clamp(proportional, TRANSFER_BYTES_LIMIT, TRANSFER_PAYLOAD_MAX_BYTES);
+}
+
+// Caller must hold cache_mutex.
+size_t device_payload_bytes(int dev) {
+    size_t sum = 0;
+    for (const auto &e : transfers) {
+        if (e.device == dev)
+            sum += e.payload_bytes;
+    }
+    return sum;
 }
 
 // Caller must hold cache_mutex. Prunes stale snapshots for (weight, bias) and
@@ -81,7 +107,7 @@ std::list<TransferEntry>::iterator find_transfer_entry(
         if (it->weight.is_same(weight) && it->bias.is_same(bias)) {
             if (!it->weight_state.matches(weight) || !it->bias_state.matches(bias)) {
                 if (!graph_cache_active)
-                    transfer_bytes -= it->bytes;
+                    transfer_bytes -= it->table_bytes;
                 it = entries.erase(it);
                 continue;
             }
@@ -93,25 +119,62 @@ std::list<TransferEntry>::iterator find_transfer_entry(
     return entries.end();
 }
 
-// Caller must hold cache_mutex (eager cache only). Keeps the front `min_keep`
-// entries pinned so an in-place upgrade never evicts itself.
-bool evict_transfer_budget(uint64_t now, size_t added_bytes, size_t added_entries,
-                           size_t min_keep = 0) {
-    if (added_bytes > TRANSFER_BYTES_LIMIT)
+// Caller must hold cache_mutex (eager cache only). Manages Tier-1 lightweight
+// metadata + separable table budget. Keeps the front `min_keep` entries pinned.
+bool evict_table_budget(uint64_t now, size_t added_table_bytes, size_t added_entries,
+                        size_t min_keep = 0) {
+    if (added_table_bytes > TRANSFER_BYTES_LIMIT)
         return false;
     while (transfers.size() > min_keep &&
-           (transfer_bytes + added_bytes > TRANSFER_BYTES_LIMIT ||
+           (transfer_bytes + added_table_bytes > TRANSFER_BYTES_LIMIT ||
             transfers.size() + added_entries > TRANSFER_ENTRIES_LIMIT)) {
         const uint64_t age = now >= transfers.back().last_used
                                  ? now - transfers.back().last_used
                                  : 0;
         if (age <= TRANSFER_IDLE_LOOKUPS)
             return false;
-        transfer_bytes -= transfers.back().bytes;
+        transfer_bytes -= transfers.back().table_bytes;
         transfers.pop_back();
     }
-    return transfer_bytes + added_bytes <= TRANSFER_BYTES_LIMIT &&
+    return transfer_bytes + added_table_bytes <= TRANSFER_BYTES_LIMIT &&
            transfers.size() + added_entries <= TRANSFER_ENTRIES_LIMIT;
+}
+
+// Caller must hold cache_mutex (eager cache only). Manages Tier-2 heavy dense
+// payload budget (fb_exact / transfer) independently of Tier-1 metadata: evicting
+// a taps entry releases ONLY its dense fb_exact while preserving its certified
+// fp32_safety and separable tap tables (preventing repeat D2H syncs).
+bool evict_payload_budget(int dev, uint64_t now, size_t added_payload_bytes,
+                          const TransferEntry *keep_entry = nullptr) {
+    if (added_payload_bytes == 0)
+        return true;
+    const size_t limit = payload_bytes_limit(dev);
+    if (added_payload_bytes > limit)
+        return false;
+    size_t cur_payload = device_payload_bytes(dev);
+    if (cur_payload + added_payload_bytes <= limit)
+        return true;
+    for (auto it = transfers.end(); it != transfers.begin() && cur_payload + added_payload_bytes > limit;) {
+        --it;
+        if (&(*it) == keep_entry || it->device != dev || it->payload_bytes == 0)
+            continue;
+        const uint64_t age = now >= it->payload_last_used
+                                 ? now - it->payload_last_used
+                                 : 0;
+        if (age <= TRANSFER_PAYLOAD_IDLE_LOOKUPS)
+            continue;
+        if (it->is_taps) {
+            cur_payload -= it->payload_bytes;
+            it->fb_exact.reset();
+            it->fb_mode = 0;
+            it->payload_bytes = 0;
+        } else {
+            cur_payload -= it->payload_bytes;
+            transfer_bytes -= it->table_bytes;
+            it = transfers.erase(it);
+        }
+    }
+    return cur_payload + added_payload_bytes <= limit;
 }
 
 // Lookup/admit a cached G^T entry (for kernels whose kh is not in {3, 5, 7}).
@@ -123,9 +186,10 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
     const TransferKey key{
         eps, H, W, c10::cuda::getCurrentCUDAStream(dev).id(), 1, dev,
         c10::InferenceMode::is_enabled(), /*is_taps=*/false, /*has_uz=*/false};
-    const size_t bytes = static_cast<size_t>(weight.size(0) * channels * (W / 2 + 1) * H) *
-                             sizeof(c10::complex<float>) +
-                         weight.nbytes() + bias.nbytes();
+    const size_t meta_bytes = weight.nbytes() + bias.nbytes();
+    const size_t gt_bytes =
+        static_cast<size_t>(weight.size(0) * channels * (W / 2 + 1) * H) *
+        sizeof(c10::complex<float>);
     auto &entries = graph_cache_active ? graph_transfers : transfers;
 
     uint64_t now = 0;
@@ -135,10 +199,13 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
             now = ++transfer_clock;
         if (auto it = find_transfer_entry(entries, weight, bias, key); it != entries.end()) {
             it->last_used = now;
+            it->payload_last_used = now;
             entries.splice(entries.begin(), entries, it);
             return entries.begin()->transfer;
         }
-        if (!graph_cache_active && !evict_transfer_budget(now, bytes, 1))
+        if (!graph_cache_active &&
+            (!evict_table_budget(now, meta_bytes, 1) ||
+             !evict_payload_budget(dev, now, gt_bytes)))
             return Tensor();
     }
 
@@ -156,19 +223,21 @@ Tensor transfer_function(const Tensor &weight, const Tensor &bias, double eps,
         return gt;
     if (auto it = find_transfer_entry(entries, weight, bias, key); it != entries.end()) {
         it->last_used = now;
+        it->payload_last_used = now;
         entries.splice(entries.begin(), entries, it);
         return entries.begin()->transfer;
     }
     if (!graph_cache_active) {
         now = transfer_clock;
-        if (!evict_transfer_budget(now, bytes, 1))
+        if (!evict_table_budget(now, meta_bytes, 1) ||
+            !evict_payload_budget(dev, now, gt_bytes))
             return gt;
-        transfer_bytes += bytes;
+        transfer_bytes += meta_bytes;
     }
     entries.push_front(TransferEntry{weight, bias, gt, Tensor(), Tensor(), Tensor(), Tensor(),
                                      Tensor(), ws, bs, eps, H, W, key.stream, 1, dev,
                                      key.inference, false, false, kTapSafetyUnverified, 0,
-                                     bytes, now});
+                                     meta_bytes, gt_bytes, now, now});
     return entries.begin()->transfer;
 }
 
@@ -297,7 +366,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
         if (auto it = find_transfer_entry(entries, weight, bias, key); it != entries.end()) {
             it->last_used = now;
             entries.splice(entries.begin(), entries, it);
-            const auto &e = *entries.begin();
+            auto &e = *entries.begin();
             if (do_reject && e.fp32_safety == kTapSafetyUnsafe)
                 return {};
             if (do_verify && e.fp32_safety == kTapSafetyUnverified) {
@@ -315,6 +384,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
                 }
             } else if (e.fp32_safety == kTapSafetyUnsafe) {
                 if (e.tab.defined() && e.fb_exact.defined()) {
+                    e.payload_last_used = now;
                     return {e.tab, e.twid, e.lambda, e.uz, e.fb_exact, Tensor(),
                             static_cast<int>(kh), static_cast<int>(kc), min_lambda};
                 }
@@ -335,7 +405,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
         } else {
             if (capturing_now && do_reject)
                 return {};
-            if (!capturing_now && !graph_cache_active && !evict_transfer_budget(now, full_bytes, 1))
+            if (!capturing_now && !graph_cache_active && !evict_table_budget(now, full_bytes, 1))
                 return {};
         }
     }
@@ -392,42 +462,43 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
             return {};
         const bool need_tab_up = !e.tab.defined();
         const bool need_fb_up = (e.fp32_safety == kTapSafetyUnsafe) && !e.fb_exact.defined() && fb_exact.defined();
-        if (need_tab_up || need_fb_up) {
-            const size_t target_bytes = full_bytes + ((e.fp32_safety == kTapSafetyUnsafe && (e.fb_exact.defined() || fb_exact.defined())) ? fb_bytes : 0);
-            const size_t add_bytes = target_bytes > e.bytes ? target_bytes - e.bytes : 0;
-            bool can_upgrade = graph_cache_active;
+        if (need_tab_up) {
+            const size_t add_table = full_bytes > e.table_bytes ? full_bytes - e.table_bytes : 0;
+            bool can_table = graph_cache_active;
             if (!graph_cache_active) {
                 now = transfer_clock;
-                can_upgrade = evict_transfer_budget(now, add_bytes, 0, /*min_keep=*/1);
+                can_table = evict_table_budget(now, add_table, 0, /*min_keep=*/1);
             }
-            if (can_upgrade) {
-                if (need_tab_up) {
-                    e.tab = tab;
-                    e.twid = twid;
-                    e.lambda = lambda;
-                    e.uz = uz;
-                }
-                if (need_fb_up) {
-                    e.fb_exact = fb_exact;
-                    e.fb_mode = 1;
-                }
-                const size_t new_bytes = compute_transfer_entry_bytes(e);
-                if (!graph_cache_active) {
-                    transfer_bytes = transfer_bytes - e.bytes + new_bytes;
-                }
-                e.bytes = new_bytes;
+            if (can_table) {
+                e.tab = tab;
+                e.twid = twid;
+                e.lambda = lambda;
+                e.uz = uz;
+                const size_t new_table = compute_table_bytes(e);
+                if (!graph_cache_active)
+                    transfer_bytes = transfer_bytes - e.table_bytes + new_table;
+                e.table_bytes = new_table;
                 e.last_used = now;
-            } else {
-                return {need_tab_up ? tab : e.tab,
-                        need_tab_up ? twid : e.twid,
-                        need_tab_up ? lambda : e.lambda,
-                        need_tab_up ? uz : e.uz,
-                        (e.fp32_safety == kTapSafetyUnsafe) ? (e.fb_exact.defined() ? e.fb_exact : fb_exact) : Tensor(),
-                        Tensor(), static_cast<int>(kh), static_cast<int>(kc), min_lambda};
             }
         }
-        return {e.tab, e.twid, e.lambda, e.uz,
-                (e.fp32_safety == kTapSafetyUnsafe) ? e.fb_exact : Tensor(),
+        if (need_fb_up) {
+            bool can_payload = graph_cache_active;
+            if (!graph_cache_active) {
+                now = transfer_clock;
+                can_payload = evict_payload_budget(dev, now, fb_bytes, &e);
+            }
+            if (can_payload) {
+                e.fb_exact = fb_exact;
+                e.fb_mode = 1;
+                e.payload_bytes = compute_payload_bytes(e);
+                e.payload_last_used = now;
+            }
+        }
+        return {e.tab.defined() ? e.tab : tab,
+                e.twid.defined() ? e.twid : twid,
+                e.lambda.defined() ? e.lambda : lambda,
+                e.uz.defined() ? e.uz : uz,
+                (e.fp32_safety == kTapSafetyUnsafe) ? (e.fb_exact.defined() ? e.fb_exact : fb_exact) : Tensor(),
                 Tensor(), static_cast<int>(kh), static_cast<int>(kc), min_lambda};
     }
 
@@ -436,7 +507,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
         bool can_admit = graph_cache_active;
         if (!graph_cache_active) {
             now = transfer_clock;
-            can_admit = evict_transfer_budget(now, meta_bytes, 1);
+            can_admit = evict_table_budget(now, meta_bytes, 1);
             if (can_admit)
                 transfer_bytes += meta_bytes;
         }
@@ -444,30 +515,51 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
             entries.push_front(TransferEntry{weight, bias, Tensor(), Tensor(), Tensor(), Tensor(),
                                              Tensor(), Tensor(), *ws, *bs, eps, H, W, key.stream,
                                              alias_scale, dev, key.inference, true, want_uz,
-                                             kTapSafetyUnsafe, 0, meta_bytes, now});
+                                             kTapSafetyUnsafe, 0, meta_bytes, 0, now, 0});
         }
         return {};
     }
 
+    // Two-tier decoupled admission:
+    //   Tier 1: lightweight safety certification + separable tables (always admitted
+    //           independently of heavy fb_exact so safety verification never repeats).
+    //   Tier 2: heavy dense fb_exact payload admitted independently under VRAM-proportional
+    //           payload budget; eviction releases only fb_exact, preserving Tier 1.
     const int8_t safety = !fp32_safe ? kTapSafetyUnsafe
                                      : (do_verify ? kTapSafetySafe : kTapSafetyUnverified);
-    const Tensor store_fb = !fp32_safe ? fb_exact : Tensor();
-    const int8_t store_fb_mode = store_fb.defined() ? 1 : 0;
-    TransferEntry entry{weight, bias, Tensor(), tab, twid, lambda, uz, store_fb,
+    const Tensor want_fb = !fp32_safe ? fb_exact : Tensor();
+    TransferEntry entry{weight, bias, Tensor(), tab, twid, lambda, uz, Tensor(),
                         *ws, *bs, eps, H, W, key.stream, alias_scale, dev,
-                        key.inference, true, want_uz, safety, store_fb_mode, 0, now};
-    entry.bytes = compute_transfer_entry_bytes(entry);
+                        key.inference, true, want_uz, safety, 0, 0, 0, now, 0};
+    entry.table_bytes = compute_table_bytes(entry);
+    bool admitted_table = graph_cache_active;
     if (!graph_cache_active) {
         now = transfer_clock;
-        if (!evict_transfer_budget(now, entry.bytes, 1)) {
-            return {tab, twid, lambda, uz, store_fb, Tensor(),
-                    static_cast<int>(kh), static_cast<int>(kc), min_lambda};
-        }
-        transfer_bytes += entry.bytes;
+        admitted_table = evict_table_budget(now, entry.table_bytes, 1);
+        if (admitted_table)
+            transfer_bytes += entry.table_bytes;
+    }
+    if (!admitted_table) {
+        return {tab, twid, lambda, uz, want_fb, Tensor(),
+                static_cast<int>(kh), static_cast<int>(kc), min_lambda};
     }
     entries.push_front(std::move(entry));
-    const auto &front = *entries.begin();
-    return {front.tab, front.twid, front.lambda, front.uz, front.fb_exact, Tensor(),
+    auto &front = *entries.begin();
+    if (want_fb.defined()) {
+        bool admit_payload = graph_cache_active;
+        if (!graph_cache_active) {
+            now = transfer_clock;
+            admit_payload = evict_payload_budget(dev, now, fb_bytes, &front);
+        }
+        if (admit_payload) {
+            front.fb_exact = want_fb;
+            front.fb_mode = 1;
+            front.payload_bytes = compute_payload_bytes(front);
+            front.payload_last_used = now;
+        }
+    }
+    return {front.tab, front.twid, front.lambda, front.uz,
+            front.fb_exact.defined() ? front.fb_exact : want_fb, Tensor(),
             static_cast<int>(kh), static_cast<int>(kc), min_lambda};
 }
 

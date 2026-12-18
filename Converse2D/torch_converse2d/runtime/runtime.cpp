@@ -375,6 +375,11 @@ HardwareProfile query_hardware(int dev) {
     cudaDeviceGetAttribute(&hw.win_max, cudaDevAttrMaxAccessPolicyWindowSize, dev);
     cudaDeviceGetAttribute(&hw.persist_max, cudaDevAttrMaxPersistingL2CacheSize, dev);
     hw.l2_per_sm = hw.sm_count > 0 ? static_cast<int64_t>(hw.l2_bytes) / hw.sm_count : 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+        hw.total_global_mem = prop.totalGlobalMem;
+    else
+        cudaGetLastError();
     if (cacheable) {
         g_hw_cache[dev] = hw;
         g_hw_ready[dev].store(true, std::memory_order_release);
