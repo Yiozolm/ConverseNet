@@ -62,20 +62,31 @@ __global__ void column_sums_kernel(const float *__restrict__ weight,
 
 constexpr int kBlockThreads = 256;
 
-// Coalesced half-spectrum OTF[kbc, u, v] = round_f32(sum_a R[a, u] S[kbc, a, v]).
+// Coalesced half-spectrum OTF[kbc, u, v] (or [kbc, v, u] when transpose_uv is true).
 __global__ void otf_from_pair_kernel(const float4 *__restrict__ r,
                                      const float4 *__restrict__ s,
                                      float2 *__restrict__ fb_out,
                                      long long total, long long kh,
                                      long long H, long long half,
-                                     const int *__restrict__ pred = nullptr) {
+                                     const int *__restrict__ pred = nullptr,
+                                     bool transpose_uv = false) {
     if (pred && __ldg(pred) == 0)
         return;
     const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
     for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < total; i += stride) {
-        const long long v = i % half, rest = i / half;
-        const long long u = rest % H, kbc = rest / H;
+        long long u, v, kbc;
+        if (transpose_uv) {
+            u = i % H;
+            const long long rest = i / H;
+            v = rest % half;
+            kbc = rest / half;
+        } else {
+            v = i % half;
+            const long long rest = i / half;
+            u = rest % H;
+            kbc = rest / H;
+        }
         const float4 *column = s + kbc * kh * half + v;
         Complex fb{{0.f, 0.f}, {0.f, 0.f}};
         for (long long a = 0; a < kh; ++a)
@@ -157,7 +168,7 @@ std::pair<at::Tensor, at::Tensor> build_pair_tables_df64(
 
 at::Tensor build_otf_df64_if(
     const at::Tensor &weight, int64_t H, int64_t W,
-    const at::Tensor &pred_if_nonzero) {
+    const at::Tensor &pred_if_nonzero, bool transpose_uv) {
     auto source = weight.resolve_conj().resolve_neg().contiguous();
     const int64_t kb = source.size(0), kc = source.size(1);
     const int64_t kh = source.size(2), kw = source.size(3), half = W / 2 + 1;
@@ -167,14 +178,16 @@ at::Tensor build_otf_df64_if(
     auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
     const int *pred = pred_if_nonzero.defined() ? pred_if_nonzero.const_data_ptr<int>() : nullptr;
     auto [r, s] = build_pair_tables_df64(source, H, W, kc, at::Tensor(), 0, 0.0, nullptr, pred);
-    auto fb = at::empty({kb, kc, H, half}, source.options().dtype(at::kComplexFloat));
+    auto fb = transpose_uv
+        ? at::empty({kb, kc, half, H}, source.options().dtype(at::kComplexFloat))
+        : at::empty({kb, kc, H, half}, source.options().dtype(at::kComplexFloat));
     if (fb.numel() > 0) {
         const unsigned grid = pred ? predicated_otf_grid(source.get_device(), fb.numel())
                                    : grid_256(fb.numel());
         otf_from_pair_kernel<<<grid, kBlockThreads, 0, stream>>>(
             reinterpret_cast<const float4 *>(r.const_data_ptr<float>()),
             reinterpret_cast<const float4 *>(s.const_data_ptr<float>()),
-            reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half, pred);
+            reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half, pred, transpose_uv);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return fb;
@@ -182,7 +195,7 @@ at::Tensor build_otf_df64_if(
 
 std::pair<at::Tensor, at::Tensor> build_otf_and_lam(
     const at::Tensor &weight, const at::Tensor &bias,
-    int64_t H, int64_t W, int64_t C, double eps, bool force_fp64) {
+    int64_t H, int64_t W, int64_t C, double eps, bool force_fp64, bool transpose_uv) {
     auto source = weight.resolve_conj().resolve_neg().contiguous();
     const int64_t kb = source.size(0), kc = source.size(1);
     const int64_t kh = source.size(2), kw = source.size(3), half = W / 2 + 1;
@@ -192,17 +205,21 @@ std::pair<at::Tensor, at::Tensor> build_otf_and_lam(
         c10::cuda::CUDAGuard guard(source.device());
         auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
         auto [r, s] = build_pair_tables_df64(source, H, W, kc, bias, C, eps, has_bias ? &lam : nullptr);
-        auto fb = at::empty({kb, kc, H, half}, source.options().dtype(at::kComplexFloat));
+        auto fb = transpose_uv
+            ? at::empty({kb, kc, half, H}, source.options().dtype(at::kComplexFloat))
+            : at::empty({kb, kc, H, half}, source.options().dtype(at::kComplexFloat));
         otf_from_pair_kernel<<<grid_256(fb.numel()), 256, 0, stream>>>(
             reinterpret_cast<const float4 *>(r.const_data_ptr<float>()),
             reinterpret_cast<const float4 *>(s.const_data_ptr<float>()),
-            reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half);
+            reinterpret_cast<float2 *>(fb.data_ptr()), fb.numel(), kh, H, half, nullptr, transpose_uv);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return {fb, lam};
     }
     auto otf64 = at::constant_pad_nd(source.to(at::kDouble), {0, W - kw, 0, H - kh}, 0);
     otf64 = at::roll(otf64, {-(kh / 2), -(kw / 2)}, {-2, -1});
     auto fb = at::fft_rfft2(otf64).to(at::kComplexFloat);
+    if (transpose_uv)
+        fb = fb.transpose(-2, -1).contiguous();
     if (has_bias) {
         auto b = bias.resolve_conj().resolve_neg().contiguous();
         lam = (at::sigmoid(b.to(at::kDouble) - 9.0) + eps).to(at::kFloat).view({1, C, 1, 1});

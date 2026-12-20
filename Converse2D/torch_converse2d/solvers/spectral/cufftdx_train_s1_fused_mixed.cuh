@@ -190,7 +190,7 @@ __device__ __forceinline__ void
 #pragma unroll
         for (unsigned i = 0; i < ColF::elements_per_thread; ++i) {
             const float2 fb = __builtin_expect(fb_col != nullptr, 0)
-                ? __ldg(&fb_col[static_cast<size_t>(t + i * TX) * WH])
+                ? __ldg(&fb_col[t + i * TX])
                 : eval_taps<KH>(ctab_local, sym_twid_mixed<P>(stwid, t, i));
             const float r = inv_hw / fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, lam));
             reg[i] = dx::cmul(reg[i], C{(lam + fb.x) * r, -fb.y * r});
@@ -462,7 +462,7 @@ __device__ __forceinline__ void
                         if (q_idx == 1u) t1 = make_float2(-tw0.x, -tw0.y);
                     }
                     const float2 kv = __builtin_expect(fb_col != nullptr, 0)
-                        ? __ldg(&fb_col[static_cast<size_t>(u) * WH])
+                        ? __ldg(&fb_col[u])
                         : eval_taps<KH>(ctab_smem, t1);
                     const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                     const float inv_d = 1.0f / d;

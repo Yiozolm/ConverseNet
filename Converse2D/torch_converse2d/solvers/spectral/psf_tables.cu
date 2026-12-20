@@ -153,8 +153,8 @@ void launch_check_alias_taps_safe_cuda(const at::Tensor &tab, const at::Tensor &
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-at::Tensor launch_fixed_filter_otf_df64(const at::Tensor &weight, int64_t H, int64_t W) {
-    return converse2d::otf::build_otf_and_lam(weight, at::Tensor(), H, W, 0, 0.0, false).first;
+at::Tensor launch_fixed_filter_otf_df64(const at::Tensor &weight, int64_t H, int64_t W, bool transpose_uv) {
+    return converse2d::otf::build_otf_and_lam(weight, at::Tensor(), H, W, 0, 0.0, false, transpose_uv).first;
 }
 
 void launch_fixed_filter_transfer(const at::Tensor &weight, const at::Tensor &lambda,

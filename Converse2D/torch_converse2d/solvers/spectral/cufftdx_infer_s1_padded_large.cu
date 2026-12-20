@@ -109,7 +109,7 @@ __device__ __forceinline__ unsigned table_plane(ScaledTables taps, unsigned plan
 template <unsigned H, class FFT, class C>
 __device__ __forceinline__ void solve_column(
     C* reg, const float2* tab, ScaledTables tp, float lambda,
-    unsigned plane, unsigned wh, unsigned v) {
+    unsigned plane, unsigned wh, unsigned v, unsigned tx = threadIdx.x) {
     constexpr unsigned Ept = FFT::elements_per_thread, Stride = FFT::stride;
     const float2* fb_col = dx::resolve_s1_fb_col(
         tp.fb_exact, tp.needs_df64, plane, static_cast<unsigned>(tp.channels),
@@ -121,7 +121,7 @@ __device__ __forceinline__ void solve_column(
             ctab[i] = i < tp.kh ? tab[i] : make_float2(0.f, 0.f);
     }
     dx::apply_taps_column<H, Ept, Stride, 7>(
-        reg, ctab, tp.twiddle, lambda, tp.inv_area, threadIdx.x, fb_col, wh);
+        reg, ctab, tp.twiddle, lambda, tp.inv_area, tx, fb_col, 1u);
 }
 
 template <class P>
@@ -238,6 +238,7 @@ fused_loop_half_spectrum(const void* x, void* out, PaddedImage im, ScaledTables 
 
 template <unsigned W, unsigned EPT, unsigned Rows>
 struct PaddedRowPlan {
+    static constexpr bool is_half_c2c = false;
     using Base = decltype(cufftdx::Block() + cufftdx::Precision<float>() + cufftdx::SM<ARCH>() +
         cufftdx::Size<W>() + cufftdx::FFTsPerBlock<Rows>() + cufftdx::ElementsPerThread<EPT>() +
         cufftdx::RealFFTOptions<cufftdx::complex_layout::natural, cufftdx::real_mode::normal>());
@@ -248,9 +249,184 @@ struct PaddedRowPlan {
     static constexpr unsigned threads = Forward::stride * Rows;
 };
 
+template <unsigned W>
+__device__ __forceinline__ float2 half_row_twiddle_neg(unsigned v) {
+    constexpr int width = static_cast<int>(W);
+    const int phase = 4 * static_cast<int>(v);
+    const int quadrant = (phase + width / 2) / width;
+    const int reduced = phase - quadrant * width;
+    float sn, cs;
+    sincospif(static_cast<float>(reduced) / static_cast<float>(2 * width), &sn, &cs);
+    if (quadrant & 1) {
+        const float real = cs;
+        cs = -sn;
+        sn = real;
+    }
+    if (quadrant & 2) {
+        cs = -cs;
+        sn = -sn;
+    }
+    return make_float2(cs, -sn);
+}
+
+// General even-length R2C / C2R row plan via half-size C2C (M = W / 2), covering
+// composite widths whose native 1-pass cuFFTDx r2c/c2r layout is absent.
+template <unsigned W, unsigned EPT_M, unsigned Rows>
+struct HalfC2CRowPlan {
+    static_assert(W % 2u == 0u, "HalfC2CRowPlan requires even W");
+    static constexpr bool is_half_c2c = true;
+    static constexpr unsigned M = W / 2u;
+    using Forward = typename dx::ColumnFFT<M, EPT_M, Rows, ARCH, cufftdx::fft_direction::forward>::type;
+    using Inverse = typename dx::ColumnFFT<M, EPT_M, Rows, ARCH, cufftdx::fft_direction::inverse>::type;
+    static constexpr unsigned width = W, half = M + 1u, rows = Rows;
+    static constexpr unsigned pitch = (half + 7u) & ~7u;
+    static constexpr unsigned stride = M / EPT_M;
+    static constexpr unsigned threads = stride * Rows;
+    static constexpr unsigned z_stride = half + 1u;
+    static constexpr unsigned fft_work_bytes =
+        dx::round16(dx::umax(Forward::shared_memory_size, Inverse::shared_memory_size));
+    static constexpr unsigned z_buf_bytes = dx::round16(Rows * z_stride * sizeof(float2));
+    static constexpr unsigned base_bytes = dx::umax(fft_work_bytes, z_buf_bytes);
+    template <bool Scaled>
+    static constexpr unsigned smem_bytes() {
+        return base_bytes + (Scaled
+            ? dx::round16(dx::umax(half, dx::spectrum_peak_count<stride, Rows>) * sizeof(float))
+            : 0u);
+    }
+};
+
 using dx::SpectrumStorageTraits;
 using dx::spectrum_inv_scale;
 using dx::transfer_column_tile;
+
+template <class P, bool Inverse, class SpecT>
+__global__ void __launch_bounds__(P::threads, 1)
+half_c2c_padded_rows(const void* x, void* out, SpecT* spectrum, float* scales,
+                     PaddedImage im, unsigned h, unsigned offset, MixedDtype io) {
+    using Storage = SpectrumStorageTraits<SpecT>;
+    using FFT = std::conditional_t<Inverse, typename P::Inverse, typename P::Forward>;
+    using C = typename FFT::value_type;
+    constexpr unsigned W = P::width, M = P::M, HALF = P::half, STRIDE = P::stride;
+    constexpr unsigned EPT_M = M / STRIDE;
+    constexpr unsigned EPT_OUT = EPT_M + 1u;
+    extern __shared__ __align__(16) unsigned char smem[];
+    auto* z_buf = reinterpret_cast<float2*>(smem);
+    auto* aux = reinterpret_cast<float*>(smem + P::base_bytes);
+
+    const unsigned tid = threadIdx.x + threadIdx.y * blockDim.x;
+    const unsigned tx = tid % STRIDE, f_lane = tid / STRIDE;
+    const unsigned r = blockIdx.x * P::rows + f_lane;
+    const size_t base = (size_t(offset) + blockIdx.y) * im.h * im.w;
+    const size_t row = size_t(blockIdx.y) * h + r;
+    auto* z_global = spectrum + row * P::pitch;
+    float2* z_row = z_buf + f_lane * P::z_stride;
+    C reg[FFT::storage_size];
+
+    if constexpr (Inverse) {
+        if constexpr (Storage::scaled) {
+            for (unsigned v = tid; v < HALF; v += P::threads)
+                aux[v] = scales[size_t(blockIdx.y) * HALF + v];
+            __syncthreads();
+        }
+        for (unsigned j = 0; j < EPT_OUT; ++j) {
+            const unsigned v = tx + j * STRIDE;
+            if (v < HALF) {
+                const float sc = Storage::scaled ? aux[v] : 1.f;
+                C val = (r < h) ? Storage::template unpack<C>(z_global[v], sc) : C{0.f, 0.f};
+                if (v == 0u || v == M)
+                    val.y = 0.f;
+                z_row[v] = make_float2(val.x, val.y);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned i = 0; i < EPT_M; ++i) {
+            const unsigned m = tx + i * STRIDE;
+            if (m == 0u) {
+                const float x0 = z_row[0].x;
+                const float xm = z_row[M].x;
+                reg[i] = C{x0 + xm, x0 - xm};
+            } else {
+                const float2 xm = z_row[m];
+                const float2 xk = z_row[M - m];
+                const float two_er = xm.x + xk.x;
+                const float two_ei = xm.y - xk.y;
+                const float dr = xm.x - xk.x;
+                const float di = xm.y + xk.y;
+                const float2 wn = half_row_twiddle_neg<W>(m); // (cos, -sin) -> conj is (wn.x, -wn.y)
+                const float cs = wn.x, sn = -wn.y;
+                const float two_or = fmaf(cs, dr, -sn * di);
+                const float two_oi = fmaf(cs, di, sn * dr);
+                reg[i] = C{two_er - two_oi, two_ei + two_or};
+            }
+        }
+        __syncthreads();
+        FFT().execute(reg, smem);
+        if (r < h) {
+#pragma unroll
+            for (unsigned i = 0; i < EPT_M; ++i) {
+                const unsigned m = tx + i * STRIDE;
+                cropped_store(out, base, im, r, 2u * m, reg[i].x, io);
+                cropped_store(out, base, im, r, 2u * m + 1u, reg[i].y, io);
+            }
+        }
+    } else {
+#pragma unroll
+        for (unsigned i = 0; i < EPT_M; ++i) {
+            const unsigned m = tx + i * STRIDE;
+            const float re = (r < h) ? padded_load(x, base, im, r, 2u * m, io) : 0.f;
+            const float im_v = (r < h) ? padded_load(x, base, im, r, 2u * m + 1u, io) : 0.f;
+            reg[i] = C{re, im_v};
+        }
+        FFT().execute(reg, smem);
+        __syncthreads();
+#pragma unroll
+        for (unsigned i = 0; i < EPT_M; ++i) {
+            const unsigned m = tx + i * STRIDE;
+            z_row[m] = make_float2(reg[i].x, reg[i].y);
+        }
+        __syncthreads();
+
+        float2 out_bins[EPT_OUT];
+#pragma unroll
+        for (unsigned j = 0; j < EPT_OUT; ++j) {
+            const unsigned v = tx + j * STRIDE;
+            if (v == 0u) {
+                const float2 z0 = z_row[0];
+                out_bins[j] = make_float2(z0.x + z0.y, 0.f);
+            } else if (v == M) {
+                const float2 z0 = z_row[0];
+                out_bins[j] = make_float2(z0.x - z0.y, 0.f);
+            } else if (v < M) {
+                const float2 zv = z_row[v];
+                const float2 zm = z_row[M - v];
+                const float er = 0.5f * (zv.x + zm.x);
+                const float ei = 0.5f * (zv.y - zm.y);
+                const float or_v = 0.5f * (zv.y + zm.y);
+                const float oi_v = -0.5f * (zv.x - zm.x);
+                const float2 wn = half_row_twiddle_neg<W>(v);
+                out_bins[j] = make_float2(
+                    er + fmaf(wn.x, or_v, -wn.y * oi_v),
+                    ei + fmaf(wn.x, oi_v, wn.y * or_v));
+            } else {
+                out_bins[j] = make_float2(0.f, 0.f);
+            }
+        }
+        float inv_scale = 1.f;
+        if constexpr (Storage::scaled) {
+            inv_scale = spectrum_inv_scale<STRIDE, P::rows, EPT_OUT>(
+                out_bins, HALF, tx, f_lane, aux, (r < h) ? (scales + row) : nullptr);
+        }
+        if (r < h) {
+#pragma unroll
+            for (unsigned j = 0; j < EPT_OUT; ++j) {
+                const unsigned v = tx + j * STRIDE;
+                if (v < HALF)
+                    z_global[v] = Storage::pack(out_bins[j], inv_scale);
+            }
+        }
+    }
+}
 
 template <class P, bool Inverse, class SpecT>
 __global__ void __launch_bounds__(P::threads, 1)
@@ -327,7 +503,7 @@ template <class P, unsigned F, class SpecT>
 struct PaddedColumnMemory {
     static constexpr unsigned tile_bytes = dx::round16(P::height * (F + 1) * sizeof(SpecT));
     static constexpr unsigned scale_bytes = SpectrumStorageTraits<SpecT>::scaled
-        ? dx::round16(P::height * sizeof(float)) : 0;
+        ? dx::round16(dx::umax(P::height, dx::spectrum_peak_count<P::TX, F>) * sizeof(float)) : 0;
     static constexpr unsigned bytes = dx::umax(P::work_bytes, tile_bytes + scale_bytes);
 };
 
@@ -340,13 +516,14 @@ padded_columns(SpecT* spectrum, const float* scale_row, float* scale_col,
     using Inverse = typename P::ColI;
     using C = typename P::complex_type;
     constexpr unsigned H = P::height;
-    static_assert(P::block_dim.x == P::TX && P::block_dim.y == F);
+    static_assert(P::block_dim.x * P::block_dim.y == P::TX * F);
     extern __shared__ __align__(16) unsigned char smem[];
     auto* tile = reinterpret_cast<SpecT*>(smem);
     auto* row_scales = reinterpret_cast<float*>(smem + PaddedColumnMemory<P, F, SpecT>::tile_bytes);
     const unsigned tid = dx::column_tid<Forward>();
+    const unsigned tx = tid % P::TX, f_lane = tid / P::TX;
     const unsigned v0 = blockIdx.x * F;
-    const unsigned v = v0 + threadIdx.y;
+    const unsigned v = v0 + f_lane;
     const unsigned plane = blockIdx.y + offset;
     auto* z = spectrum + size_t(blockIdx.y) * H * pitch;
     transfer_column_tile<false, H, F, P::threads>(tile, z, tid, pitch, half, v0);
@@ -358,11 +535,11 @@ padded_columns(SpecT* spectrum, const float* scale_row, float* scale_col,
     C reg[P::storage];
 #pragma unroll
     for (unsigned i = 0; i < Forward::elements_per_thread; ++i) {
-        const unsigned row = threadIdx.x + i * P::TX;
+        const unsigned row = tx + i * P::TX;
         float scale = 1.f;
         if constexpr (Storage::scaled)
             scale = row_scales[row];
-        reg[i] = v < half ? Storage::template unpack<C>(tile[row * (F + 1) + threadIdx.y], scale)
+        reg[i] = v < half ? Storage::template unpack<C>(tile[row * (F + 1) + f_lane], scale)
                           : C{0.f, 0.f};
     }
     __syncthreads();
@@ -370,22 +547,21 @@ padded_columns(SpecT* spectrum, const float* scale_row, float* scale_col,
     if (v < half) {
         const auto* tap = tp.taps + (size_t(table_plane(tp, plane)) * half + v) * tp.kh;
         solve_column<H, Forward>(reg, tap, tp, __ldg(tp.lambda + plane % tp.channels),
-                                 plane, half, v);
+                                 plane, half, v, tx);
     }
     Inverse().execute(reg, smem);
     __syncthreads();
     float inv_scale = 1.f;
     if constexpr (Storage::scaled) {
-        // The row scales are consumed before either FFT. Reuse their storage
-        // for warp peaks while keeping the output tile disjoint.
-        static_assert(H >= F * 2);
+        static_assert(PaddedColumnMemory<P, F, SpecT>::scale_bytes >=
+                      dx::spectrum_peak_count<P::TX, F> * sizeof(float));
         inv_scale = spectrum_inv_scale<P::TX, F, Inverse::elements_per_thread>(
-            reg, H, threadIdx.x, threadIdx.y, row_scales, v < half ? scale_col + size_t(blockIdx.y) * half + v : nullptr);
+            reg, H, tx, f_lane, row_scales, v < half ? scale_col + size_t(blockIdx.y) * half + v : nullptr);
     }
     if (v < half)
 #pragma unroll
         for (unsigned i = 0; i < Inverse::elements_per_thread; ++i)
-            tile[(threadIdx.x + i * P::TX) * (F + 1) + threadIdx.y] = Storage::pack(reg[i], inv_scale);
+            tile[(tx + i * P::TX) * (F + 1) + f_lane] = Storage::pack(reg[i], inv_scale);
     __syncthreads();
     transfer_column_tile<true, H, F, P::threads>(tile, z, tid, pitch, half, v0);
 }
@@ -409,7 +585,7 @@ cudaError_t launch_loop_half_impl(const void* x, void* out, int64_t planes,
     return cudaGetLastError();
 }
 
-template <class Row, class Col, unsigned F, class SpecT>
+template <class Row, class Col, unsigned F, class SpecT, bool HalfRow = Row::is_half_c2c>
 struct PaddedPassMemory {
     using RowF = typename Row::Forward;
     using RowI = typename Row::Inverse;
@@ -423,12 +599,33 @@ struct PaddedPassMemory {
     static constexpr unsigned col_bytes = PaddedColumnMemory<Col, F, SpecT>::bytes;
 };
 
+template <class Row, class Col, unsigned F, class SpecT>
+struct PaddedPassMemory<Row, Col, F, SpecT, true> {
+    static constexpr bool scaled = SpectrumStorageTraits<SpecT>::scaled;
+    static constexpr unsigned fwd_bytes = Row::template smem_bytes<scaled>();
+    static constexpr unsigned inv_bytes = Row::template smem_bytes<scaled>();
+    static constexpr unsigned col_bytes = PaddedColumnMemory<Col, F, SpecT>::bytes;
+};
+
 template <class R, class Visitor>
 R visit_padded_column(int64_t h, R fallback, Visitor visit) {
     switch (h) {
-    case 256:  return visit(PaddedRowPlan<256, 8, 8>{}, dx::Column<256, 8, 8, ARCH>{});
-    case 384:  return visit(PaddedRowPlan<384, 12, 8>{}, dx::Column<384, 12, 8, ARCH>{});
-    case 512:  return visit(PaddedRowPlan<512, 8, 4>{}, dx::Column<512, 8, 8, ARCH>{});
+    case 132:  return visit(HalfC2CRowPlan<132, 6, 8>{},  dx::Column<132, 12, 8, ARCH>{});
+    case 144:  return visit(HalfC2CRowPlan<144, 9, 8>{},  dx::Column<144, 12, 8, ARCH>{});
+    case 192:  return visit(PaddedRowPlan<192, 12, 8>{},  dx::Column<192, 12, 8, ARCH>{});
+    case 196:  return visit(PaddedRowPlan<196, 14, 8>{},  dx::Column<196, 14, 8, ARCH>{});
+    case 200:  return visit(PaddedRowPlan<200, 10, 8>{},  dx::Column<200, 10, 8, ARCH>{});
+    case 256:  return visit(PaddedRowPlan<256, 8, 8>{},   dx::Column<256, 8, 8, ARCH>{});
+    case 260:  return visit(HalfC2CRowPlan<260, 10, 8>{}, dx::Column<260, 20, 8, ARCH>{});
+    case 264:  return visit(HalfC2CRowPlan<264, 12, 8>{}, dx::Column<264, 12, 8, ARCH>{});
+    case 288:  return visit(HalfC2CRowPlan<288, 12, 8>{}, dx::Column<288, 12, 8, ARCH>{});
+    case 300:  return visit(HalfC2CRowPlan<300, 6, 8>{},  dx::Column<300, 12, 8, ARCH>{});
+    case 384:  return visit(PaddedRowPlan<384, 12, 8>{},  dx::Column<384, 12, 8, ARCH>{});
+    case 512:  return visit(PaddedRowPlan<512, 8, 4>{},   dx::Column<512, 8, 8, ARCH>{});
+    case 516:  return visit(HalfC2CRowPlan<516, 6, 4>{},  dx::Column<516, 12, 4, ARCH>{});
+    case 520:  return visit(HalfC2CRowPlan<520, 20, 4>{}, dx::Column<520, 20, 4, ARCH>{});
+    case 576:  return visit(HalfC2CRowPlan<576, 12, 4>{}, dx::Column<576, 24, 4, ARCH>{});
+    case 768:  return visit(HalfC2CRowPlan<768, 12, 4>{}, dx::Column<768, 24, 4, ARCH>{});
     case 1024: return visit(PaddedRowPlan<1024, 16, 4>{}, dx::Column<1024, 16, 4, ARCH>{});
     default:   return fallback;
     }
@@ -447,18 +644,34 @@ cudaError_t launch_padded_col_impl(const void* x, void* out, SpecT* z,
     constexpr unsigned fwd_bytes = Memory::fwd_bytes;
     constexpr unsigned inv_bytes = Memory::inv_bytes;
     constexpr unsigned col_bytes = Memory::col_bytes;
+    if constexpr (Row::is_half_c2c) {
+        if (auto err = dx::configure_smem<half_c2c_padded_rows<Row, false, SpecT>>(fwd_bytes, stream, dev))
+            return err;
+        if (auto err = dx::configure_smem<half_c2c_padded_rows<Row, true, SpecT>>(inv_bytes, stream, dev))
+            return err;
+    }
     if (auto err = dx::configure_smem<padded_columns<Col, F, SpecT>>(col_bytes, stream, dev))
         return err;
     for (int64_t start = 0; start < planes; start += chunk_size) {
         const unsigned chunk = static_cast<unsigned>(std::min<int64_t>(chunk_size, planes - start));
         const dim3 rows((H + Row::rows - 1u) / Row::rows, chunk);
         const dim3 cols((Row::half + F - 1u) / F, chunk);
-        padded_rows<Row, false, SpecT><<<rows, RowF::block_dim, fwd_bytes, stream>>>(
-            x, nullptr, z, scale_row, im, H, static_cast<unsigned>(start), io);
+        if constexpr (Row::is_half_c2c) {
+            half_c2c_padded_rows<Row, false, SpecT><<<rows, RowF::block_dim, fwd_bytes, stream>>>(
+                x, nullptr, z, scale_row, im, H, static_cast<unsigned>(start), io);
+        } else {
+            padded_rows<Row, false, SpecT><<<rows, RowF::block_dim, fwd_bytes, stream>>>(
+                x, nullptr, z, scale_row, im, H, static_cast<unsigned>(start), io);
+        }
         padded_columns<Col, F, SpecT><<<cols, Col::block_dim, col_bytes, stream>>>(
             z, scale_row, scale_col, tp, Row::pitch, Row::half, static_cast<unsigned>(start));
-        padded_rows<Row, true, SpecT><<<rows, RowI::block_dim, inv_bytes, stream>>>(
-            nullptr, out, z, scale_col, im, H, static_cast<unsigned>(start), io);
+        if constexpr (Row::is_half_c2c) {
+            half_c2c_padded_rows<Row, true, SpecT><<<rows, RowI::block_dim, inv_bytes, stream>>>(
+                nullptr, out, z, scale_col, im, H, static_cast<unsigned>(start), io);
+        } else {
+            padded_rows<Row, true, SpecT><<<rows, RowI::block_dim, inv_bytes, stream>>>(
+                nullptr, out, z, scale_col, im, H, static_cast<unsigned>(start), io);
+        }
         if (const auto err = cudaGetLastError())
             return err;
     }
@@ -518,9 +731,14 @@ PaddedColStageAttrs padded_column_stage_attrs(int64_t h, int64_t w, bool scaled)
             const int r_i_thr = static_cast<int>(Row::Inverse::block_dim.x * Row::Inverse::block_dim.y * Row::Inverse::block_dim.z);
             const int c_thr = static_cast<int>(Col::block_dim.x * Col::block_dim.y * Col::block_dim.z);
             PaddedColStageAttrs out{};
-            out.row_r2c = dx::query_stage_attrs<padded_rows<Row, false, SpecT>>(r_f_thr, Memory::fwd_bytes, static_cast<int>(Row::rows));
+            if constexpr (Row::is_half_c2c) {
+                out.row_r2c = dx::query_stage_attrs<half_c2c_padded_rows<Row, false, SpecT>>(r_f_thr, Memory::fwd_bytes, static_cast<int>(Row::rows));
+                out.row_c2r = dx::query_stage_attrs<half_c2c_padded_rows<Row, true, SpecT>>(r_i_thr, Memory::inv_bytes, static_cast<int>(Row::rows));
+            } else {
+                out.row_r2c = dx::query_stage_attrs<padded_rows<Row, false, SpecT>>(r_f_thr, Memory::fwd_bytes, static_cast<int>(Row::rows));
+                out.row_c2r = dx::query_stage_attrs<padded_rows<Row, true, SpecT>>(r_i_thr, Memory::inv_bytes, static_cast<int>(Row::rows));
+            }
             out.col = dx::query_stage_attrs<padded_columns<Col, F, SpecT>>(c_thr, Memory::col_bytes, static_cast<int>(F));
-            out.row_c2r = dx::query_stage_attrs<padded_rows<Row, true, SpecT>>(r_i_thr, Memory::inv_bytes, static_cast<int>(Row::rows));
             out.col_groups = static_cast<int64_t>((Row::half + F - 1u) / F);
             return out;
         };
@@ -556,7 +774,9 @@ cudaError_t launch_padded_loop_half(const void* x, void* out, int64_t planes,
 }
 
 bool padded_column_float_supported(int64_t h, int64_t w) {
-    return h == w && (h == 256 || h == 384 || h == 512 || h == 1024);
+    if (h != w)
+        return false;
+    return visit_padded_column(h, false, [](auto, auto) { return true; });
 }
 
 bool padded_column_half_supported(int64_t h, int64_t w) {

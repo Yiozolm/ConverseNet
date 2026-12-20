@@ -222,7 +222,7 @@ col_s1_train_fwd_kernel(ColumnArgs a) {
 #pragma unroll
         for (unsigned i = 0; i < P::EPT; ++i) {
             const float2 fb = __builtin_expect(fb_col != nullptr, 0)
-                ? __ldg(&fb_col[static_cast<size_t>(tx + i * P::TX) * a.half])
+                ? __ldg(&fb_col[tx + i * P::TX])
                 : dx::eval_taps<KH>(ctab, twiddle<P>(stwid, tx, i));
             const float r = a.inv_hw / fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, lam));
             // Transform only the correction G - 1. The identity term already
@@ -338,7 +338,7 @@ col_s1_train_bwd_kernel(ColumnArgs a) {
                 const unsigned u = tx + i * P::TX;
                 const float2 t = twiddle<P>(stwid, tx, i);
                 const float2 kv = __builtin_expect(fb_col != nullptr, 0)
-                    ? __ldg(&fb_col[static_cast<size_t>(u) * a.half])
+                    ? __ldg(&fb_col[u])
                     : dx::eval_taps<KH>(ctab, t);
                 const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                 const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};
@@ -459,7 +459,7 @@ __global__ void __launch_bounds__(P::threads, 1)
 #pragma unroll
         for (unsigned i = 0; i < EPT; ++i) {
             const float2 fb = __builtin_expect(fb_col != nullptr, 0)
-                ? __ldg(&fb_col[static_cast<size_t>(tx + i * P::TX) * a.half])
+                ? __ldg(&fb_col[tx + i * P::TX])
                 : dx::eval_taps<KH>(ctab, dx::sym_twid<P::EPT_, P::turns, P::TX>(stwid, tx, i));
             const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
             const float inv_d = __fdiv_rn(1.0f, power + lam);
@@ -593,7 +593,7 @@ __global__ void __launch_bounds__(P::threads, 1)
                 const unsigned u_row = tx + i * P::TX;
                 const float2 tw = dx::sym_twid<P::EPT_, P::turns, P::TX>(stwid, tx, i);
                 const float2 kv = __builtin_expect(fb_col != nullptr, 0)
-                    ? __ldg(&fb_col[static_cast<size_t>(u_row) * a.half])
+                    ? __ldg(&fb_col[u_row])
                     : dx::eval_taps<KH>(ctab, tw);
                 const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                 const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};

@@ -65,6 +65,7 @@ void launch_check_alias_taps_safe_cuda(const at::Tensor &tab, const at::Tensor &
                                        int64_t H_lr, int64_t W_lr,
                                        int64_t scale, int64_t kh);
 at::Tensor launch_fixed_filter_otf_df64(const at::Tensor &weight,
-                                        int64_t H, int64_t W);
+                                        int64_t H, int64_t W,
+                                        bool transpose_uv = false);
 #endif
 } // namespace converse2d::inference

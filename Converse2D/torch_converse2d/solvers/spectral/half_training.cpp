@@ -259,7 +259,7 @@ struct TrainOtfPrep {
 TrainOtfPrep prepare_train_taps_and_otf(
     const Tensor &weight, const Tensor &bias, int64_t H, int64_t W,
     int64_t C, double eps, int64_t nearest_scale, bool pre_verified,
-    int64_t alias_scale) {
+    int64_t alias_scale, bool transpose_uv = false) {
     const int8_t ov = converse2d::config::internal_diagnostic::otf_precision_override();
     const bool check = (ov < 0) && !pre_verified &&
                        weight.size(2) * weight.size(3) <= converse2d::otf::kMaxDf64Taps &&
@@ -268,10 +268,10 @@ TrainOtfPrep prepare_train_taps_and_otf(
     out.prep = dx_train_prepare_taps(weight, bias, H, W, C, eps, nearest_scale, check, alias_scale);
     if (ov == 1 || ov == 2) {
         out.fb_exact = converse2d::otf::build_otf_and_lam(
-            weight, Tensor(), H, W, 0, 0.0, /*force_fp64=*/ov == 2).first;
+            weight, Tensor(), H, W, 0, 0.0, /*force_fp64=*/ov == 2, transpose_uv).first;
         out.flag_ptr = nullptr;
     } else if (out.prep.needs_df64.defined()) {
-        out.fb_exact = converse2d::otf::build_otf_df64_if(weight, H, W, out.prep.needs_df64);
+        out.fb_exact = converse2d::otf::build_otf_df64_if(weight, H, W, out.prep.needs_df64, transpose_uv);
         out.saved_flag = out.prep.needs_df64;
         out.flag_ptr = out.saved_flag.const_data_ptr<int>();
     }
@@ -279,17 +279,18 @@ TrainOtfPrep prepare_train_taps_and_otf(
 }
 
 std::pair<Tensor, Tensor> rebuild_train_bwd_otf(
-    const Tensor &weight, int64_t H, int64_t W, const Tensor &saved_flag) {
+    const Tensor &weight, int64_t H, int64_t W, const Tensor &saved_flag,
+    bool transpose_uv = false) {
     const int8_t ov = converse2d::config::internal_diagnostic::otf_precision_override();
     if (ov == 0)
         return {Tensor(), Tensor()};
     if (ov == 1 || ov == 2) {
         auto fb = converse2d::otf::build_otf_and_lam(
-            weight, Tensor(), H, W, 0, 0.0, /*force_fp64=*/ov == 2).first;
+            weight, Tensor(), H, W, 0, 0.0, /*force_fp64=*/ov == 2, transpose_uv).first;
         return {fb, Tensor()};
     }
     if (saved_flag.defined()) {
-        auto fb = converse2d::otf::build_otf_df64_if(weight, H, W, saved_flag);
+        auto fb = converse2d::otf::build_otf_df64_if(weight, H, W, saved_flag, transpose_uv);
         return {fb, saved_flag};
     }
     return {Tensor(), Tensor()};
@@ -310,7 +311,7 @@ class ZSplitS1Train : public torch::autograd::Function<ZSplitS1Train> {
         const int dev = x.get_device();
         auto stream = c10::cuda::getCurrentCUDAStream(dev).stream();
 
-        auto tp = prepare_train_taps_and_otf(weight, bias, H, W, C, eps, 1, false, 1);
+        auto tp = prepare_train_taps_and_otf(weight, bias, H, W, C, eps, 1, false, 1, /*transpose_uv=*/true);
         auto out = at::empty_like(x);
         const DxS1TrainOtf otf{
             tp.fb_exact.defined() ? tp.fb_exact.const_data_ptr() : nullptr,
@@ -383,7 +384,7 @@ class ZSplitS1Train : public torch::autograd::Function<ZSplitS1Train> {
             need_b ? at::empty({B, C}, x.options().dtype(at::kDouble))
                    : Tensor();
 
-        auto [fb_exact, flag_t] = rebuild_train_bwd_otf(weight, H, W, saved_flag);
+        auto [fb_exact, flag_t] = rebuild_train_bwd_otf(weight, H, W, saved_flag, /*transpose_uv=*/true);
         const DxS1TrainOtf otf{
             fb_exact.defined() ? fb_exact.const_data_ptr() : nullptr,
             flag_t.defined() ? flag_t.const_data_ptr<int>() : nullptr,
@@ -450,7 +451,7 @@ class ColumnS1Train : public torch::autograd::Function<ColumnS1Train> {
         TrainOtfPrep tp;
         const auto col_cb = [&](void *z, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
             if (first == 0)
-                tp = prepare_train_taps_and_otf(weight, bias, H, W, C, eps, 1, false, 1);
+                tp = prepare_train_taps_and_otf(weight, bias, H, W, C, eps, 1, false, 1, /*transpose_uv=*/true);
             C10_CUDA_CHECK(launch_dx_col_s1_train_forward(
                 {z, nullptr, tp.prep.tab.const_data_ptr(), tp.prep.twid.const_data_ptr(),
                  tp.prep.lam.const_data_ptr<float>(), nullptr, nullptr,
@@ -531,7 +532,7 @@ class ColumnS1Train : public torch::autograd::Function<ColumnS1Train> {
         bool built_otf = false;
         const auto col_cb = [&](void *u, void *y, int64_t count, int64_t first, bool use_pdl, cudaStream_t s) {
             if (!built_otf) {
-                std::tie(fb_exact, flag_t) = rebuild_train_bwd_otf(weight, H, W, saved_flag);
+                std::tie(fb_exact, flag_t) = rebuild_train_bwd_otf(weight, H, W, saved_flag, /*transpose_uv=*/true);
                 built_otf = true;
             }
             C10_CUDA_CHECK(launch_dx_col_s1_train_backward(

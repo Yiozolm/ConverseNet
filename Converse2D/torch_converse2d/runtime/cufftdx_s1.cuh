@@ -155,7 +155,12 @@ __host__ __device__ constexpr unsigned column_fft_factor(unsigned height) {
     switch (height) {
     case 30: return 5;
     case 48: return 6;
+    case 66: return 6;
+    case 72: return 9;
+    case 130: return 10;
     case 132: return 11;
+    case 150: return 6;
+    case 258: return 6;
     case 260: return 13;
     case 264: return 11;
     case 300: return 12;
@@ -367,7 +372,7 @@ __device__ __forceinline__ const float2 *resolve_s1_fb_col(
     const size_t kb_idx = batch_kernels ? static_cast<size_t>(plane / channels) : size_t{0};
     const size_t kc_idx = (kc <= 1u) ? size_t{0} : static_cast<size_t>(plane % channels);
     const size_t fb_plane = kb_idx * (kc ? kc : 1u) + kc_idx;
-    return fb_exact + (fb_plane * H * WH) + v;
+    return fb_exact + (fb_plane * WH + v) * H;
 }
 
 // 90-degree quadrant and 180-degree half-turn symmetry of twid[u] = exp(-2pi i u / H).
@@ -375,12 +380,12 @@ template <unsigned H, unsigned EPT, unsigned STRIDE, int KH, class C>
 __device__ __forceinline__ void apply_taps_column(
     C *reg, const float2 *ctab, const float2 *__restrict__ twid,
     float lam, float inv_hw, unsigned tx = threadIdx.x,
-    const float2 *__restrict__ fb_col = nullptr, unsigned fb_stride = 0) {
+    const float2 *__restrict__ fb_col = nullptr, [[maybe_unused]] unsigned fb_stride = 1) {
     static_assert(EPT * STRIDE == H, "twiddle symmetry requires EPT * STRIDE == H");
     if (__builtin_expect(fb_col != nullptr, 0)) {
 #pragma unroll
         for (unsigned i = 0; i < EPT; ++i) {
-            const float2 fb = __ldg(&fb_col[static_cast<size_t>(tx + i * STRIDE) * fb_stride]);
+            const float2 fb = __ldg(&fb_col[tx + i * STRIDE]);
             const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
             const float inv_den = __fdiv_rn(1.0f, power + lam);
             const float gr = fmaf(fb.x - power, inv_den, 1.0f) * inv_hw;

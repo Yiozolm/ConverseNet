@@ -26,13 +26,15 @@ std::pair<at::Tensor, at::Tensor> build_pair_tables_df64(
 // holds 0 on-device, all three kernels exit immediately (0 D2H sync, Graph safe).
 at::Tensor build_otf_df64_if(
     const at::Tensor &weight, int64_t H, int64_t W,
-    const at::Tensor &pred_if_nonzero);
+    const at::Tensor &pred_if_nonzero, bool transpose_uv = false);
 
-// Builds half-spectrum OTF FB[kb, kc, H, W/2 + 1] (complex64) rounded once from
-// ~48-bit df64 (kh * kw <= 64 and H, W <= 2^22, unless force_fp64) or FP64 rfft2,
+// Builds half-spectrum OTF FB[kb, kc, H, W/2 + 1] (or [kb, kc, W/2 + 1, H] when
+// transpose_uv is true for coalesced s=1 column reads) rounded once from ~48-bit
+// df64 (kh * kw <= 64 and H, W <= 2^22, unless force_fp64) or FP64 rfft2,
 // plus optional regularizer lam[1, C, 1, 1] when bias is defined.
 std::pair<at::Tensor, at::Tensor> build_otf_and_lam(
     const at::Tensor &weight, const at::Tensor &bias,
-    int64_t H, int64_t W, int64_t C, double eps, bool force_fp64 = false);
+    int64_t H, int64_t W, int64_t C, double eps, bool force_fp64 = false,
+    bool transpose_uv = false);
 #endif
 } // namespace converse2d::otf

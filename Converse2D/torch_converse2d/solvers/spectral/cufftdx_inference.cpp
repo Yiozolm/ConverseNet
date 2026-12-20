@@ -223,10 +223,11 @@ CachedTaps ephemeral_tap_tables(const Tensor &weight, const Tensor &bias, double
     launch_fixed_filter_tap_tables(source, tab, twid, uz, H, W, channels,
                                    want_uz ? alias_scale : 1);
     Tensor fb_exact, needs_df64;
+    const bool s1_transpose_uv = (alias_scale == 1);
     const int8_t otf_ov = converse2d::config::internal_diagnostic::otf_precision_override();
     if (otf_ov == 1 || otf_ov == 2) {
         fb_exact = converse2d::otf::build_otf_and_lam(
-            source, Tensor(), H, W, 0, 0.0, /*force_fp64=*/otf_ov == 2).first;
+            source, Tensor(), H, W, 0, 0.0, /*force_fp64=*/otf_ov == 2, s1_transpose_uv).first;
     } else if (otf_ov < 0 && !pre_verified &&
                (alias_scale >= 1 && alias_scale <= 3) &&
                H % alias_scale == 0 && W % alias_scale == 0 &&
@@ -236,7 +237,7 @@ CachedTaps ephemeral_tap_tables(const Tensor &weight, const Tensor &bias, double
         launch_check_alias_taps_safe_cuda(
             tab, twid, lambda, needs_df64, kb, channels,
             H / alias_scale, W / alias_scale, alias_scale, kh);
-        fb_exact = converse2d::otf::build_otf_df64_if(source, H, W, needs_df64);
+        fb_exact = converse2d::otf::build_otf_df64_if(source, H, W, needs_df64, s1_transpose_uv);
     }
     if (graph_cache_active) {
         retain_graph_resource(tab);
@@ -365,7 +366,7 @@ CachedTaps cached_tap_tables(const Tensor &weight, const Tensor &bias, double ep
     if (!fp32_safe && !do_reject && !fb_exact.defined()) {
         if (!source.defined())
             source = weight.resolve_conj().resolve_neg().contiguous();
-        fb_exact = launch_fixed_filter_otf_df64(source, H, W);
+        fb_exact = launch_fixed_filter_otf_df64(source, H, W, /*transpose_uv=*/alias_scale == 1);
     }
 
     std::lock_guard<std::mutex> lock(cache_mutex);
@@ -683,29 +684,31 @@ Tensor fixed_filter_padded_s1(const Tensor &x, const Tensor &weight,
     const bool batch_kernels = weight.size(0) == B && B > 1;
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    // FP32 padded s=1 supports only single-pass ZSplit SMEM fusion.
+    // Fast path for FP32 padded s=1 when single-pass ZSplit SMEM fusion fits;
+    // otherwise fall through to the unified analytical padded planner so general
+    // composite / large padded sizes (e.g. PadColFloat) avoid at::pad + cuFFT + slice.
     if (io_dt == MixedDtype::Float32) {
         const int64_t need_smem = ff::fused_mixed_smem(H, W, true);
-        if (need_smem <= 0 || (hw.max_smem > 0 && need_smem > static_cast<int64_t>(hw.max_smem)))
-            return Tensor();
-        auto ctaps = use_cache
-            ? cached_tap_tables(weight, bias, eps, H, W, C, false, 1, false, true, false)
-            : ephemeral_tap_tables(weight, bias, eps, H, W, C, 1, false);
-        if (!ctaps.defined())
-            return Tensor();
-        ff::TapTables taps = make_tap_tables(ctaps, false);
-        auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
-        reset_l2_persistence_dev(dev);
-        C10_CUDA_CHECK(ff::launch_fused_mixed(
-            x.const_data_ptr(), nullptr, out.data_ptr(), planes, C, H0, W0,
-            pad, pad_mode, io_dt, batch_kernels, stream, &taps, dev));
-        return out;
+        if (need_smem > 0 && (hw.max_smem <= 0 || need_smem <= static_cast<int64_t>(hw.max_smem))) {
+            auto ctaps = use_cache
+                ? cached_tap_tables(weight, bias, eps, H, W, C, false, 1, false, true, false)
+                : ephemeral_tap_tables(weight, bias, eps, H, W, C, 1, false);
+            if (!ctaps.defined())
+                return Tensor();
+            ff::TapTables taps = make_tap_tables(ctaps, false);
+            auto out = at::empty_like(x, at::MemoryFormat::Contiguous);
+            reset_l2_persistence_dev(dev);
+            C10_CUDA_CHECK(ff::launch_fused_mixed(
+                x.const_data_ptr(), nullptr, out.data_ptr(), planes, C, H0, W0,
+                pad, pad_mode, io_dt, batch_kernels, stream, &taps, dev));
+            return out;
+        }
     }
 
-    // Mixed-precision (FP16/BF16) padded s=1: unified analytical cost model
-    // selects among PadZSplit, PadLoopHalf, PadColFloat, PadColHalf, and
-    // explicit pad + unpadded fallback (returning empty Tensor() to dispatch.cpp).
-    const bool has_scaled_shape = ff::loop_half_smem(H, W) > 0 || ff::padded_column_half_smem(H, W) > 0;
+    // Unified analytical cost model selects among PadZSplit, PadLoopHalf,
+    // PadColFloat, PadColHalf, and explicit pad + unpadded fallback.
+    const bool has_scaled_shape = (io_dt != MixedDtype::Float32) &&
+        (ff::loop_half_smem(H, W) > 0 || ff::padded_column_half_smem(H, W) > 0);
     const auto scaled_mode = (has_scaled_shape && fixed_parameter(bias))
         ? scaled_spectrum_mode() : ScaledSpectrumMode::Off;
     const bool safe_lambda = scaled_mode != ScaledSpectrumMode::Off &&
