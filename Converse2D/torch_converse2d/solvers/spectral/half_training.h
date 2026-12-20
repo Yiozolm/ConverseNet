@@ -111,13 +111,17 @@ spatial_spectral_backward_cuda(
 void s1_shared_taps_forward_inplace_cuda(
     at::Tensor &z, const at::Tensor &tab, const at::Tensor &twid,
     const at::Tensor &lam, int64_t B, int64_t C, int64_t KB,
-    int64_t H, int64_t W, int kh);
+    int64_t H, int64_t W, int kh, int64_t KC = 0,
+    const at::Tensor &fb_exact = at::Tensor(),
+    const at::Tensor &needs_df64 = at::Tensor());
 
 std::pair<at::Tensor, at::Tensor> s1_shared_taps_backward_inplace_cuda(
     at::Tensor &u_spec, const at::Tensor &y_spec, const at::Tensor &tab,
     const at::Tensor &twid, const at::Tensor &lam, int64_t B, int64_t C,
     int64_t KB, int64_t H, int64_t W, int kh,
-    bool need_x, bool need_k, bool need_b);
+    bool need_x, bool need_k, bool need_b, int64_t KC = 0,
+    const at::Tensor &fb_exact = at::Tensor(),
+    const at::Tensor &needs_df64 = at::Tensor());
 
 // Tier H2: On-chip Chebyshev tap preparation & direct tap-space VJP helpers.
 struct DxTrainTapPrep {
@@ -132,7 +136,8 @@ DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
                                      const at::Tensor &bias,
                                      int64_t H, int64_t W, int64_t C,
                                      double eps, int64_t nearest_scale = 1,
-                                     bool check_safety = false);
+                                     bool check_safety = false,
+                                     int64_t alias_scale = 0);
 
 std::pair<at::Tensor, at::Tensor> dx_train_finalize_taps_and_bias(
     const at::Tensor &grad_tab_partials, const at::Tensor &grad_lam_partials,

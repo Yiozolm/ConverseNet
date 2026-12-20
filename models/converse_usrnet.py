@@ -77,7 +77,7 @@ class ConvReverseDataNet(nn.Module):
                     and hasattr(torch.ops.converse2d, "_nearest_forward")
                     and ((not differentiable
                           and sf in (2, 3, 4)
-                          and (x.dtype == torch.float32 or (allow_mixed and sf in (2, 3))))
+                          and (x.dtype == torch.float32 or allow_mixed))
                          or (differentiable and sf in (2, 3, 4)
                              and hasattr(torch.ops.converse2d, "_training_path")
                              and torch.ops.converse2d._training_path() != "full")

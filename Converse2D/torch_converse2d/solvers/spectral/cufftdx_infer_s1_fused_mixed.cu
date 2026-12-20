@@ -132,8 +132,10 @@ __device__ __forceinline__ void
         if constexpr (TAPS) {
             const float2 *stab = reinterpret_cast<const float2 *>(smem + P::buf_bytes);
             const float lam = __ldg(tp.lamv + (gplane % channels));
+            const float2 *fb_col = dx::resolve_s1_fb_col(
+                tp.fb_exact, tp.needs_df64, plane, channels, tp.kc, BATCH_KERNELS, H, WH, j);
             dx::apply_taps_column<H, ColF::elements_per_thread, TX, KH>(
-                reg, stab + j * KH, tp.twid, lam, tp.inv_hw);
+                reg, stab + j * KH, tp.twid, lam, tp.inv_hw, t, fb_col, WH);
         } else {
             const C *g = reinterpret_cast<const C *>(gt) +
                          (static_cast<size_t>(gplane) * WH + j) * H;
@@ -248,14 +250,18 @@ __device__ __forceinline__ void
         }
         ColF().execute(reg, work);
         if (active) {
-            const size_t col = static_cast<size_t>(gplane) * WH + v;
+            const float2 *fb_col = dx::resolve_s1_fb_col(
+                tp.fb_exact, tp.needs_df64, plane, channels, tp.kc, BATCH_KERNELS, H, WH, v);
             float2 ctab[KH];
+            if (!fb_col) {
+                const size_t col = static_cast<size_t>(gplane) * WH + v;
 #pragma unroll
-            for (int k = 0; k < KH; ++k)
-                ctab[k] = tp.tab[col * KH + k];
+                for (int k = 0; k < KH; ++k)
+                    ctab[k] = tp.tab[col * KH + k];
+            }
             const float lam = tp.lamv[gplane % channels];
             dx::apply_taps_column<H, ColF::elements_per_thread, ColF::stride, KH>(
-                reg, ctab, tp.twid, lam, tp.inv_hw);
+                reg, ctab, tp.twid, lam, tp.inv_hw, threadIdx.x, fb_col, WH);
         }
         ColI().execute(reg, work);
         if (active)
@@ -341,6 +347,9 @@ cudaError_t launch_zsplit_mixed_kh(const IoT *x, const void *gt, IoT *out,
         tp.tab = static_cast<const float2 *>(taps->tab);
         tp.twid = static_cast<const float2 *>(taps->twid);
         tp.lamv = taps->lamv;
+        tp.fb_exact = static_cast<const float2 *>(taps->fb_exact);
+        tp.needs_df64 = taps->needs_df64;
+        tp.kc = static_cast<unsigned>(taps->kc > 0 ? taps->kc : 0);
         tp.inv_hw = static_cast<float>(1.0 / (static_cast<double>(H) * static_cast<double>(W)));
     }
     const unsigned smem = taps ? P::total_bytes : P::buf_bytes;
@@ -399,6 +408,9 @@ cudaError_t launch_gen_mixed_kh(const IoT *x, IoT *out, int64_t planes,
     tp.tab = static_cast<const float2 *>(taps->tab);
     tp.twid = static_cast<const float2 *>(taps->twid);
     tp.lamv = taps->lamv;
+    tp.fb_exact = static_cast<const float2 *>(taps->fb_exact);
+    tp.needs_df64 = taps->needs_df64;
+    tp.kc = static_cast<unsigned>(taps->kc > 0 ? taps->kc : 0);
     tp.inv_hw = static_cast<float>(1.0 / (static_cast<double>(h) * static_cast<double>(w)));
     cudaError_t error;
     auto kernel = batch_kernels

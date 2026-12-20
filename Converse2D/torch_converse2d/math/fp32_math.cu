@@ -73,7 +73,11 @@ void launch_check_alias_taps_safe(
     const int64_t total = kb * out_channels * H * (W / 2 + 1);
     if (total <= 0) return;
     const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
-    if (scale == 2) {
+    if (scale == 1) {
+        if (kh == 3) check_alias_taps_safe_kernel<1, 3><<<blocks, 256, 0, stream>>>(tab, twid, lam, needs_df64, total, out_channels, C, H, W);
+        else if (kh == 5) check_alias_taps_safe_kernel<1, 5><<<blocks, 256, 0, stream>>>(tab, twid, lam, needs_df64, total, out_channels, C, H, W);
+        else if (kh == 7) check_alias_taps_safe_kernel<1, 7><<<blocks, 256, 0, stream>>>(tab, twid, lam, needs_df64, total, out_channels, C, H, W);
+    } else if (scale == 2) {
         if (kh == 3) check_alias_taps_safe_kernel<2, 3><<<blocks, 256, 0, stream>>>(tab, twid, lam, needs_df64, total, out_channels, C, H, W);
         else if (kh == 5) check_alias_taps_safe_kernel<2, 5><<<blocks, 256, 0, stream>>>(tab, twid, lam, needs_df64, total, out_channels, C, H, W);
         else if (kh == 7) check_alias_taps_safe_kernel<2, 7><<<blocks, 256, 0, stream>>>(tab, twid, lam, needs_df64, total, out_channels, C, H, W);

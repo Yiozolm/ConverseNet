@@ -28,6 +28,9 @@ dx::FusedTaps make_taps(const TapTables *taps, int64_t h, int64_t w) {
         tp.tab = static_cast<const float2 *>(taps->tab);
         tp.twid = static_cast<const float2 *>(taps->twid);
         tp.lamv = taps->lamv;
+        tp.fb_exact = static_cast<const float2 *>(taps->fb_exact);
+        tp.needs_df64 = taps->needs_df64;
+        tp.kc = static_cast<unsigned>(taps->kc > 0 ? taps->kc : 0);
         tp.inv_hw = static_cast<float>(1.0 / (static_cast<double>(h) * static_cast<double>(w)));
     }
     return tp;

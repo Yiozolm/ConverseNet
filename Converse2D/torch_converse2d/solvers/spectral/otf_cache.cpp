@@ -1,6 +1,7 @@
 #include "../../runtime/cache.h"
 #include "../../math/common.h"
 #include "../../runtime/config.h"
+#include "../../runtime/runtime.h"
 #include "spectral_inference.h"
 #include <ATen/core/grad_mode.h>
 #include <c10/core/InferenceMode.h>
@@ -20,14 +21,18 @@ using namespace converse2d::detail;
 using namespace converse2d::cache;
 namespace {
 // 0 = legacy FP32 rfft2, 1 = pure-FP32 df64 separable direct DFT (FP64 rfft2 if >64 taps),
-// 2 = FP64 rfft2 (ablation). Optional CONVERSE2D_OTF_PRECISION overrides caller default
-// without changing s=1 or ordinary forward(x, x0) defaults when unset.
-int8_t resolve_otf_mode(bool precise_otf, bool is_cuda, bool real_fft) {
+// 2 = FP64 rfft2 (ablation). Route B unifies CUDA non-Legacy half-spectrum default to 1 (C4a),
+// keeping Path::Legacy at 0 and honoring CONVERSE2D_OTF_PRECISION=0|1|2 overrides.
+int8_t resolve_otf_mode(bool is_cuda, bool real_fft) {
     if (!is_cuda || !real_fft)
         return 0;
     if (const int8_t ov = converse2d::config::internal_diagnostic::otf_precision_override(); ov >= 0)
         return ov;
-    return precise_otf ? 1 : 0;
+#ifdef CONVERSE2D_WITH_CUDA
+    return converse2d::runtime::path() != converse2d::runtime::Path::Legacy ? 1 : 0;
+#else
+    return 0;
+#endif
 }
 
 // ATen keeps both derivative paths during training.
@@ -42,7 +47,7 @@ Tensor power_spectrum(const Tensor &fb, int64_t w, int64_t s, bool real_fft) {
 
 std::pair<Tensor, Tensor> spectrum(const Tensor &source, const Tensor &weight,
                                    int64_t h, int64_t w, int64_t s,
-                                   bool real_fft, bool power, bool precise_otf) {
+                                   bool real_fft, bool power) {
     // The dispatcher selects real_fft only for inference, including frozen
     // inputs under GradMode. Keep that case's existing ATen arithmetic while
     // reusing its immutable preparation; full-spectrum training never caches.
@@ -65,7 +70,7 @@ std::pair<Tensor, Tensor> spectrum(const Tensor &source, const Tensor &weight,
         cacheable = false;
 #endif
     const bool inference = c10::InferenceMode::is_enabled();
-    const int8_t otf_mode = resolve_otf_mode(precise_otf, weight.is_cuda(), real_fft);
+    const int8_t otf_mode = resolve_otf_mode(weight.is_cuda(), real_fft);
     auto &entries = graph_cache_active ? graph_cache : cache;
     if (cacheable) {
         std::lock_guard<std::mutex> lock(cache_mutex);

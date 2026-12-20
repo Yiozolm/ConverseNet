@@ -40,7 +40,9 @@ struct ScaledTables {
     const float2* taps;
     const float2* twiddle;
     const float* lambda;
-    int kh, channels;
+    const float2* fb_exact;
+    const int* needs_df64;
+    int kh, channels, kc;
     bool batched;
     float inv_area;
 };
@@ -105,13 +107,21 @@ __device__ __forceinline__ unsigned table_plane(ScaledTables taps, unsigned plan
 }
 
 template <unsigned H, class FFT, class C>
-__device__ __forceinline__ void solve_column(C* reg, const float2* tab, ScaledTables tp, float lambda) {
+__device__ __forceinline__ void solve_column(
+    C* reg, const float2* tab, ScaledTables tp, float lambda,
+    unsigned plane, unsigned wh, unsigned v) {
     constexpr unsigned Ept = FFT::elements_per_thread, Stride = FFT::stride;
+    const float2* fb_col = dx::resolve_s1_fb_col(
+        tp.fb_exact, tp.needs_df64, plane, static_cast<unsigned>(tp.channels),
+        static_cast<unsigned>(tp.kc > 0 ? tp.kc : 0), tp.batched, H, wh, v);
     float2 ctab[7];
+    if (!fb_col) {
 #pragma unroll
-    for (int i = 0; i < 7; ++i)
-        ctab[i] = i < tp.kh ? tab[i] : make_float2(0.f, 0.f);
-    dx::apply_taps_column<H, Ept, Stride, 7>(reg, ctab, tp.twiddle, lambda, tp.inv_area);
+        for (int i = 0; i < 7; ++i)
+            ctab[i] = i < tp.kh ? tab[i] : make_float2(0.f, 0.f);
+    }
+    dx::apply_taps_column<H, Ept, Stride, 7>(
+        reg, ctab, tp.twiddle, lambda, tp.inv_area, threadIdx.x, fb_col, wh);
 }
 
 template <class P>
@@ -187,7 +197,7 @@ fused_loop_half_spectrum(const void* x, void* out, PaddedImage im, ScaledTables 
         }
         ColF().execute(reg, work);
         if (v < WH)
-            solve_column<H, ColF>(reg, tap_plane + v * tp.kh, tp, lambda);
+            solve_column<H, ColF>(reg, tap_plane + v * tp.kh, tp, lambda, plane, WH, v);
         ColI().execute(reg, work);
         const float inv_scale = dx::spectrum_inv_scale<P::TX, FPB, ColI::elements_per_thread>(
             reg, H, tx, fft_lane, peaks, v < WH ? scale_col + v : nullptr);
@@ -359,7 +369,8 @@ padded_columns(SpecT* spectrum, const float* scale_row, float* scale_col,
     Forward().execute(reg, smem);
     if (v < half) {
         const auto* tap = tp.taps + (size_t(table_plane(tp, plane)) * half + v) * tp.kh;
-        solve_column<H, Forward>(reg, tap, tp, __ldg(tp.lambda + plane % tp.channels));
+        solve_column<H, Forward>(reg, tap, tp, __ldg(tp.lambda + plane % tp.channels),
+                                 plane, half, v);
     }
     Inverse().execute(reg, smem);
     __syncthreads();
@@ -466,7 +477,8 @@ cudaError_t launch_padded_column(const void* x, void* out, SpecT* z,
     const PaddedImage im{static_cast<int>(h0), static_cast<int>(w0), static_cast<int>(pad), pad_mode};
     const ScaledTables tp{
         static_cast<const float2*>(taps.tab), static_cast<const float2*>(taps.twid),
-        taps.lamv, taps.kh, static_cast<int>(channels), batch_kernels,
+        taps.lamv, static_cast<const float2*>(taps.fb_exact), taps.needs_df64,
+        taps.kh, static_cast<int>(channels), taps.kc, batch_kernels,
         1.f / (static_cast<float>(h) * static_cast<float>(h)),
     };
     return visit_padded_column(h, cudaErrorInvalidValue, [&](auto row, auto col) {
@@ -530,8 +542,11 @@ cudaError_t launch_padded_loop_half(const void* x, void* out, int64_t planes,
         static_cast<const float2*>(taps.tab),
         static_cast<const float2*>(taps.twid),
         taps.lamv,
+        static_cast<const float2*>(taps.fb_exact),
+        taps.needs_df64,
         taps.kh,
         static_cast<int>(channels),
+        taps.kc,
         batch_kernels,
         1.f / (static_cast<float>(h) * static_cast<float>(w)),
     };

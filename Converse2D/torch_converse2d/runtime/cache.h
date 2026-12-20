@@ -62,13 +62,14 @@ inline constexpr int8_t kTapSafetyUnsafe = -1;
 
 struct TransferEntry {
     // Holding the sources prevents TensorImpl address reuse.
-    Tensor weight, bias, transfer, tab, twid, lambda, uz;
+    Tensor weight, bias, transfer, tab, twid, lambda, uz, fb_exact;
     Snapshot weight_state, bias_state;
     double eps;
-    int64_t h, w, stream, nearest_scale;
+    int64_t h, w, stream, alias_scale;
     int device;
-    bool inference, is_taps;
+    bool inference, is_taps, has_uz;
     int8_t fp32_safety; // kTapSafety{Unverified,Safe,Unsafe}; rejected sentinel may omit tab
+    int8_t fb_mode;     // 0 = none, 1 = df64, 2 = fp64
     size_t bytes;
     uint64_t last_used; // transfer_clock of the latest lookup that used it
 };

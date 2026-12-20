@@ -78,6 +78,12 @@ struct ZSplitTrainMixed : FusedBase {
     }
 };
 
+struct ZSplitOtf {
+    const float2 *fb_exact = nullptr;
+    const int *needs_df64 = nullptr;
+    unsigned kc = 0;
+};
+
 template <class P>
 __device__ __forceinline__ float2 sym_twid_mixed(const float2 *stwid, unsigned t, unsigned i) {
     return dx::sym_twid<P::EPT_C, P::TURNS, P::TX>(stwid, t, i);
@@ -92,7 +98,8 @@ __device__ __forceinline__ void
                                    IoT *__restrict__ out,
                                    unsigned batches, unsigned channels,
                                    unsigned H0, unsigned W0, unsigned pad,
-                                   int pad_mode, float inv_hw) {
+                                   int pad_mode, float inv_hw,
+                                   const ZSplitOtf otf) {
     using RowF = typename P::RowF;
     using RowI = typename P::RowI;
     using ColF = typename P::ColF;
@@ -171,14 +178,20 @@ __device__ __forceinline__ void
     __syncthreads();
     ColF().execute(reg, work);
     if (column) {
+        const float2 *fb_col = dx::resolve_s1_fb_col(
+            otf.fb_exact, otf.needs_df64, plane, channels, otf.kc, BATCH_KERNELS, H, WH, j);
         float2 ctab_local[KH];
+        if (!fb_col) {
 #pragma unroll
-        for (int m = 0; m < KH; ++m)
-            ctab_local[m] = stab[j * KH + m];
+            for (int m = 0; m < KH; ++m)
+                ctab_local[m] = stab[j * KH + m];
+        }
         const float lam = __ldg(lamv + chan);
 #pragma unroll
         for (unsigned i = 0; i < ColF::elements_per_thread; ++i) {
-            const float2 fb = eval_taps<KH>(ctab_local, sym_twid_mixed<P>(stwid, t, i));
+            const float2 fb = __builtin_expect(fb_col != nullptr, 0)
+                ? __ldg(&fb_col[static_cast<size_t>(t + i * TX) * WH])
+                : eval_taps<KH>(ctab_local, sym_twid_mixed<P>(stwid, t, i));
             const float r = inv_hw / fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, lam));
             reg[i] = dx::cmul(reg[i], C{(lam + fb.x) * r, -fb.y * r});
         }
@@ -239,13 +252,14 @@ __global__ void __launch_bounds__(P::threads, P::fwd_min_blocks(CONVERSE2D_DX_AR
                                      IoT *__restrict__ out,
                                      unsigned batches, unsigned channels,
                                      unsigned H0, unsigned W0, unsigned pad,
-                                     int pad_mode, float inv_hw) {
+                                     int pad_mode, float inv_hw,
+                                     const ZSplitOtf otf) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
     if constexpr (std::is_same_v<IoT, __nv_bfloat16>) return;
     else
 #endif
     zsplit_s1_train_fwd_mixed_impl<P, IoT, BATCH_KERNELS, KH>(
-        x, tab, twid, lamv, out, batches, channels, H0, W0, pad, pad_mode, inv_hw);
+        x, tab, twid, lamv, out, batches, channels, H0, W0, pad, pad_mode, inv_hw, otf);
 }
 
 template <class P, typename IoT, bool BATCH_KERNELS, bool DUAL_SMEM, int KH>
@@ -262,7 +276,8 @@ __device__ __forceinline__ void
                                    unsigned batches, unsigned channels,
                                    unsigned H0, unsigned W0, unsigned pad,
                                    int pad_mode, float inv_hw, bool need_x,
-                                   bool need_k, bool need_b) {
+                                   bool need_k, bool need_b,
+                                   const ZSplitOtf otf) {
     using RowF = typename P::RowF;
     using RowI = typename P::RowI;
     using ColF = typename P::ColF;
@@ -422,6 +437,8 @@ __device__ __forceinline__ void
 
         if (column) {
             const float2 *ctab_smem = stab + j * KH;
+            const float2 *fb_col = dx::resolve_s1_fb_col(
+                otf.fb_exact, otf.needs_df64, plane, channels, otf.kc, BATCH_KERNELS, H, WH, j);
             const float lam = __ldg(lamv + chan);
             const float mult = (j == 0u || 2u * j == W) ? 1.0f : 2.0f;
             const C *y_col = DUAL_SMEM
@@ -444,7 +461,9 @@ __device__ __forceinline__ void
                     } else if constexpr (P::TURNS == 2u) {
                         if (q_idx == 1u) t1 = make_float2(-tw0.x, -tw0.y);
                     }
-                    const float2 kv = eval_taps<KH>(ctab_smem, t1);
+                    const float2 kv = __builtin_expect(fb_col != nullptr, 0)
+                        ? __ldg(&fb_col[static_cast<size_t>(u) * WH])
+                        : eval_taps<KH>(ctab_smem, t1);
                     const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                     const float inv_d = 1.0f / d;
                     const C u_val = reg[i];
@@ -599,14 +618,15 @@ __global__ void __launch_bounds__(P::threads, P::bwd_min_blocks(CONVERSE2D_DX_AR
                                      unsigned batches, unsigned channels,
                                      unsigned H0, unsigned W0, unsigned pad,
                                      int pad_mode, float inv_hw,
-                                     bool need_x, bool need_k, bool need_b) {
+                                     bool need_x, bool need_k, bool need_b,
+                                     const ZSplitOtf otf) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
     if constexpr (std::is_same_v<IoT, __nv_bfloat16>) return;
     else
 #endif
     zsplit_s1_train_bwd_mixed_impl<P, IoT, BATCH_KERNELS, DUAL_SMEM, KH>(
         x, grad_out, tab, twid, lamv, y_scratch_raw, grad_x, grad_tab_partials, grad_lam_partials,
-        batches, channels, H0, W0, pad, pad_mode, inv_hw, need_x, need_k, need_b);
+        batches, channels, H0, W0, pad, pad_mode, inv_hw, need_x, need_k, need_b, otf);
 }
 
 using Train32x40 = ZSplitTrainMixed<dx::FusedPairs<32, 40, 8, 10, 21, ARCH>, 23>;
@@ -643,10 +663,13 @@ template <typename IoT, class P, int KH>
 cudaError_t launch_fwd_kh(const IoT *x, const void *tab, const void *twid,
                           const float *lamv, IoT *out, int64_t B, int64_t C,
                           int64_t H0, int64_t W0, int64_t pad, int pad_mode,
-                          bool batch_kernels, cudaStream_t stream, int dev) {
+                          bool batch_kernels, cudaStream_t stream, int dev,
+                          DxS1TrainOtf otf) {
     const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
     const float inv_hw =
         static_cast<float>(1.0 / (static_cast<double>(H) * static_cast<double>(W)));
+    const ZSplitOtf zotf{static_cast<const float2 *>(otf.fb_exact), otf.needs_df64,
+                         static_cast<unsigned>(otf.kc > 0 ? otf.kc : 0)};
     cudaError_t error;
     auto kernel = batch_kernels
         ? dx::configure_kernel<zsplit_s1_train_fwd_mixed_kernel<P, IoT, true, KH>>(
@@ -660,7 +683,7 @@ cudaError_t launch_fwd_kh(const IoT *x, const void *tab, const void *twid,
         x, static_cast<const float2 *>(tab), static_cast<const float2 *>(twid),
         lamv, out, static_cast<unsigned>(B), static_cast<unsigned>(C),
         static_cast<unsigned>(H0), static_cast<unsigned>(W0),
-        static_cast<unsigned>(pad), pad_mode, inv_hw);
+        static_cast<unsigned>(pad), pad_mode, inv_hw, zotf);
     return cudaGetLastError();
 }
 
@@ -672,10 +695,12 @@ cudaError_t launch_bwd_kh(const IoT *x, const IoT *grad_out,
                           int64_t B, int64_t C, int64_t H0, int64_t W0,
                           int64_t pad, int pad_mode, bool batch_kernels,
                           bool need_x, bool need_k, bool need_b,
-                          cudaStream_t stream, int dev) {
+                          cudaStream_t stream, int dev, DxS1TrainOtf otf) {
     const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
     const float inv_hw =
         static_cast<float>(1.0 / (static_cast<double>(H) * static_cast<double>(W)));
+    const ZSplitOtf zotf{static_cast<const float2 *>(otf.fb_exact), otf.needs_df64,
+                         static_cast<unsigned>(otf.kc > 0 ? otf.kc : 0)};
     constexpr unsigned smem = DUAL_SMEM ? P::bwd_dual_smem : P::bwd_single_smem;
     cudaError_t error;
     auto kernel = batch_kernels
@@ -692,7 +717,7 @@ cudaError_t launch_bwd_kh(const IoT *x, const IoT *grad_out,
         static_cast<float2 *>(grad_tab_partials), grad_lam_partials,
         static_cast<unsigned>(B), static_cast<unsigned>(C),
         static_cast<unsigned>(H0), static_cast<unsigned>(W0),
-        static_cast<unsigned>(pad), pad_mode, inv_hw, need_x, need_k, need_b);
+        static_cast<unsigned>(pad), pad_mode, inv_hw, need_x, need_k, need_b, zotf);
     return cudaGetLastError();
 }
 
@@ -700,14 +725,15 @@ template <typename IoT>
 cudaError_t launch_fwd_all(const IoT *x, const void *tab, const void *twid,
                            const float *lamv, IoT *out, int64_t B, int64_t C,
                            int64_t H0, int64_t W0, int64_t pad, int pad_mode,
-                           int kh, bool batch_kernels, cudaStream_t stream, int dev) {
+                           int kh, bool batch_kernels, cudaStream_t stream, int dev,
+                           DxS1TrainOtf otf = {}) {
     const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
     return visit_train_shape(H, W, cudaErrorInvalidValue, [&](auto shape) {
         using P = decltype(shape);
         switch (kh) {
-        case 3: return launch_fwd_kh<IoT, P, 3>(x, tab, twid, lamv, out, B, C, H0, W0, pad, pad_mode, batch_kernels, stream, dev);
-        case 5: return launch_fwd_kh<IoT, P, 5>(x, tab, twid, lamv, out, B, C, H0, W0, pad, pad_mode, batch_kernels, stream, dev);
-        case 7: return launch_fwd_kh<IoT, P, 7>(x, tab, twid, lamv, out, B, C, H0, W0, pad, pad_mode, batch_kernels, stream, dev);
+        case 3: return launch_fwd_kh<IoT, P, 3>(x, tab, twid, lamv, out, B, C, H0, W0, pad, pad_mode, batch_kernels, stream, dev, otf);
+        case 5: return launch_fwd_kh<IoT, P, 5>(x, tab, twid, lamv, out, B, C, H0, W0, pad, pad_mode, batch_kernels, stream, dev, otf);
+        case 7: return launch_fwd_kh<IoT, P, 7>(x, tab, twid, lamv, out, B, C, H0, W0, pad, pad_mode, batch_kernels, stream, dev, otf);
         default: return cudaErrorInvalidValue;
         }
     });
@@ -721,22 +747,22 @@ cudaError_t launch_bwd_all(const IoT *x, const IoT *grad_out,
                            int64_t H0, int64_t W0, int64_t pad, int pad_mode,
                            int kh, bool batch_kernels, bool dual_smem,
                            bool need_x, bool need_k, bool need_b,
-                           cudaStream_t stream, int dev) {
+                           cudaStream_t stream, int dev, DxS1TrainOtf otf = {}) {
     const int64_t H = H0 + 2 * pad, W = W0 + 2 * pad;
     return visit_train_shape(H, W, cudaErrorInvalidValue, [&](auto shape) {
         using P = decltype(shape);
         if (dual_smem) {
             switch (kh) {
-            case 3: return launch_bwd_kh<IoT, P, true, 3>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev);
-            case 5: return launch_bwd_kh<IoT, P, true, 5>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev);
-            case 7: return launch_bwd_kh<IoT, P, true, 7>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev);
+            case 3: return launch_bwd_kh<IoT, P, true, 3>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev, otf);
+            case 5: return launch_bwd_kh<IoT, P, true, 5>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev, otf);
+            case 7: return launch_bwd_kh<IoT, P, true, 7>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev, otf);
             default: return cudaErrorInvalidValue;
             }
         }
         switch (kh) {
-        case 3: return launch_bwd_kh<IoT, P, false, 3>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev);
-        case 5: return launch_bwd_kh<IoT, P, false, 5>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev);
-        case 7: return launch_bwd_kh<IoT, P, false, 7>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev);
+        case 3: return launch_bwd_kh<IoT, P, false, 3>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev, otf);
+        case 5: return launch_bwd_kh<IoT, P, false, 5>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev, otf);
+        case 7: return launch_bwd_kh<IoT, P, false, 7>(x, grad_out, tab, twid, lamv, y_scratch, grad_x, grad_tab_partials, grad_lam_partials, B, C, H0, W0, pad, pad_mode, batch_kernels, need_x, need_k, need_b, stream, dev, otf);
         default: return cudaErrorInvalidValue;
         }
     });

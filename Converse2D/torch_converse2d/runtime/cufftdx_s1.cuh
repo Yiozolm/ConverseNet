@@ -352,15 +352,43 @@ Result visit_fused_gen(int64_t h, int64_t w, Result fallback, Visitor visit) {
 struct FusedTaps {
     const float2 *tab = nullptr, *twid = nullptr;
     const float *lamv = nullptr;
+    const float2 *fb_exact = nullptr;
+    const int *needs_df64 = nullptr;
+    unsigned kc = 0;
     float inv_hw = 0.f;
 };
 
+__device__ __forceinline__ const float2 *resolve_s1_fb_col(
+    const float2 *fb_exact, const int *needs_df64, unsigned plane,
+    unsigned channels, unsigned kc, bool batch_kernels,
+    unsigned H, unsigned WH, unsigned v) {
+    if (!fb_exact || (needs_df64 && __ldg(needs_df64) == 0))
+        return nullptr;
+    const size_t kb_idx = batch_kernels ? static_cast<size_t>(plane / channels) : size_t{0};
+    const size_t kc_idx = (kc <= 1u) ? size_t{0} : static_cast<size_t>(plane % channels);
+    const size_t fb_plane = kb_idx * (kc ? kc : 1u) + kc_idx;
+    return fb_exact + (fb_plane * H * WH) + v;
+}
+
 // 90-degree quadrant and 180-degree half-turn symmetry of twid[u] = exp(-2pi i u / H).
 template <unsigned H, unsigned EPT, unsigned STRIDE, int KH, class C>
-__device__ __forceinline__ void apply_taps_column(C *reg, const float2 *ctab,
-                                                  const float2 *__restrict__ twid,
-                                                  float lam, float inv_hw, unsigned tx = threadIdx.x) {
+__device__ __forceinline__ void apply_taps_column(
+    C *reg, const float2 *ctab, const float2 *__restrict__ twid,
+    float lam, float inv_hw, unsigned tx = threadIdx.x,
+    const float2 *__restrict__ fb_col = nullptr, unsigned fb_stride = 0) {
     static_assert(EPT * STRIDE == H, "twiddle symmetry requires EPT * STRIDE == H");
+    if (__builtin_expect(fb_col != nullptr, 0)) {
+#pragma unroll
+        for (unsigned i = 0; i < EPT; ++i) {
+            const float2 fb = __ldg(&fb_col[static_cast<size_t>(tx + i * STRIDE) * fb_stride]);
+            const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
+            const float inv_den = __fdiv_rn(1.0f, power + lam);
+            const float gr = fmaf(fb.x - power, inv_den, 1.0f) * inv_hw;
+            const float gi = (-fb.y * inv_den) * inv_hw;
+            reg[i] = cmul(reg[i], C{gr, gi});
+        }
+        return;
+    }
     float2 ctab_local[KH];
 #pragma unroll
     for (int k = 0; k < KH; ++k)
@@ -455,8 +483,11 @@ __global__ void __launch_bounds__(P::threads, 1)
         if (active) {
             if constexpr (TAPS) {
                 const size_t col = static_cast<size_t>(gplane) * WH + v;
+                const float2 *fb_col = resolve_s1_fb_col(
+                    tp.fb_exact, tp.needs_df64, plane, channels, tp.kc, BATCH_KERNELS, H, WH, v);
                 apply_taps_column<H, ColF::elements_per_thread, ColF::stride, KH>(
-                    reg, tp.tab + col * KH, tp.twid, __ldg(tp.lamv + chan), tp.inv_hw);
+                    reg, tp.tab + col * KH, tp.twid, __ldg(tp.lamv + chan), tp.inv_hw,
+                    threadIdx.x, fb_col, WH);
             } else {
                 const C *g = reinterpret_cast<const C *>(gt) +
                              (static_cast<size_t>(gplane) * WH + v) * H;
@@ -661,6 +692,9 @@ struct PipeArgs {
     const float2 *tab;
     const float2 *twid;
     const float *lamv;
+    const float2 *fb_exact = nullptr;
+    const int *needs_df64 = nullptr;
+    unsigned kc = 0;
     unsigned pitch, half, batches, channels, groups, items;
     unsigned plane_offset = 0;
     float lam, inv_hw;
@@ -727,9 +761,13 @@ __global__ void __launch_bounds__(P::threads, P::MINB)
     __syncthreads();
     ColF().execute(reg, smem);
     if (active) {
-        const float lam = a.lamv ? __ldg(a.lamv + (gplane % a.channels)) : a.lam;
+        const unsigned global_plane = plane + a.plane_offset;
+        const float lam = a.lamv ? __ldg(a.lamv + (global_plane % a.channels)) : a.lam;
+        const float2 *fb_col = resolve_s1_fb_col(
+            a.fb_exact, a.needs_df64, global_plane, a.channels, a.kc,
+            a.batch_kernels, H, a.half, v);
         apply_taps_column<H, EPT, ColF::stride, KH>(
-            reg, stab + f_lane * KH, a.twid, lam, a.inv_hw, tx);
+            reg, stab + f_lane * KH, a.twid, lam, a.inv_hw, tx, fb_col, a.half);
     }
     ColI().execute(reg, smem);
     __syncthreads();

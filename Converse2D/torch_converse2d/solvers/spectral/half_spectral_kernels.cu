@@ -859,7 +859,9 @@ template <int KH>
 __global__ void s1_shared_taps_fwd_inplace_kernel(
     float2 *__restrict__ z, const float2 *__restrict__ tab,
     const float2 *__restrict__ twid, const float *__restrict__ lamv,
-    int64_t B, int64_t C, int64_t KB, int64_t H, int64_t wh, float inv_hw) {
+    int64_t B, int64_t C, int64_t KB, int64_t KC, int64_t H, int64_t wh,
+    float inv_hw, const float2 *__restrict__ fb_exact,
+    const int *__restrict__ needs_df64) {
     const int64_t v = int64_t(blockIdx.x) * 32 + threadIdx.x;
     if (v >= wh)
         return;
@@ -868,15 +870,23 @@ __global__ void s1_shared_taps_fwd_inplace_kernel(
     const int64_t first_b = (KB == 1) ? 0 : kb;
     const int64_t last_b = (KB == 1) ? B : (kb + 1);
     const float lam = __ldg(lamv + c);
+    const bool use_fb = (fb_exact != nullptr) &&
+                        (needs_df64 == nullptr || __ldg(needs_df64) != 0);
+    const int64_t eff_kc = KC > 0 ? KC : C;
+    const int64_t fb_plane = kb * eff_kc + (eff_kc == 1 ? 0 : c);
 
     float2 ctab[KH];
+    if (!use_fb) {
 #pragma unroll
-    for (int m = 0; m < KH; ++m)
-        ctab[m] = __ldg(tab + (row * wh + v) * KH + m);
+        for (int m = 0; m < KH; ++m)
+            ctab[m] = __ldg(tab + (row * wh + v) * KH + m);
+    }
 
     const int64_t plane_stride = H * wh;
     for (int64_t u = threadIdx.y; u < H; u += 8) {
-        const float2 kv = converse2d::taps_detail::eval_taps<KH>(ctab, __ldg(twid + u));
+        const float2 kv = __builtin_expect(use_fb, 0)
+            ? __ldg(&fb_exact[(fb_plane * H + u) * wh + v])
+            : converse2d::taps_detail::eval_taps<KH>(ctab, __ldg(twid + u));
         const float denom = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
         const float r = inv_hw / denom;
         const float2 g_filt = make_float2((lam + kv.x) * r, -kv.y * r);
@@ -893,8 +903,9 @@ __global__ void s1_shared_taps_bwd_inplace_kernel(
     const float2 *__restrict__ tab, const float2 *__restrict__ twid,
     const float *__restrict__ lamv, float2 *__restrict__ grad_tab_partials,
     double *__restrict__ grad_lam_partials, int64_t B, int64_t C, int64_t KB,
-    int64_t H, int64_t W, int64_t wh, int64_t col_tiles, float inv_hw,
-    bool need_x, bool need_k, bool need_b) {
+    int64_t KC, int64_t H, int64_t W, int64_t wh, int64_t col_tiles,
+    float inv_hw, bool need_x, bool need_k, bool need_b,
+    const float2 *__restrict__ fb_exact, const int *__restrict__ needs_df64) {
     __shared__ float2 s_gt[8][32][KH];
     __shared__ double s_gd[256];
 
@@ -907,12 +918,16 @@ __global__ void s1_shared_taps_bwd_inplace_kernel(
     const int64_t last_b = (KB == 1) ? B : (kb + 1);
     const float lam = __ldg(lamv + c);
     const float mult = (v == 0 || 2 * v == W) ? 1.0f : 2.0f;
+    const bool use_fb = (fb_exact != nullptr) &&
+                        (needs_df64 == nullptr || __ldg(needs_df64) != 0);
+    const int64_t eff_kc = KC > 0 ? KC : C;
+    const int64_t fb_plane = kb * eff_kc + (eff_kc == 1 ? 0 : c);
 
     float2 ctab[KH];
     float2 gt_acc[KH];
 #pragma unroll
     for (int m = 0; m < KH; ++m) {
-        ctab[m] = valid_v ? __ldg(tab + (row * wh + v) * KH + m) : make_float2(0.f, 0.f);
+        ctab[m] = (valid_v && !use_fb) ? __ldg(tab + (row * wh + v) * KH + m) : make_float2(0.f, 0.f);
         gt_acc[m] = make_float2(0.f, 0.f);
     }
     double gd_sum = 0.0;
@@ -921,7 +936,9 @@ __global__ void s1_shared_taps_bwd_inplace_kernel(
         const int64_t plane_stride = H * wh;
         for (int64_t u = ty; u < H; u += 8) {
             const float2 t1 = __ldg(twid + u);
-            const float2 kv = converse2d::taps_detail::eval_taps<KH>(ctab, t1);
+            const float2 kv = __builtin_expect(use_fb, 0)
+                ? __ldg(&fb_exact[(fb_plane * H + u) * wh + v])
+                : converse2d::taps_detail::eval_taps<KH>(ctab, t1);
             const float denom = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
             float gkr_sum = 0.f, gki_sum = 0.f;
 
@@ -1351,7 +1368,8 @@ __global__ void spatial_alias_bwd_planes_kernel(
 void s1_shared_taps_forward_inplace_cuda(
     at::Tensor &z, const at::Tensor &tab, const at::Tensor &twid,
     const at::Tensor &lam, int64_t B, int64_t C, int64_t KB,
-    int64_t H, int64_t W, int kh) {
+    int64_t H, int64_t W, int kh, int64_t KC,
+    const at::Tensor &fb_exact, const at::Tensor &needs_df64) {
     c10::cuda::CUDAGuard guard(z.device());
     auto stream = c10::cuda::getCurrentCUDAStream(z.get_device());
     const int64_t wh = W / 2 + 1;
@@ -1366,12 +1384,14 @@ void s1_shared_taps_forward_inplace_cuda(
     const auto *tab_p = reinterpret_cast<const float2 *>(tab.data_ptr());
     const auto *tw_p = reinterpret_cast<const float2 *>(twid.data_ptr());
     const auto *lam_p = lam.data_ptr<float>();
+    const auto *fb_p = fb_exact.defined() ? reinterpret_cast<const float2 *>(fb_exact.const_data_ptr()) : nullptr;
+    const int *flag_p = needs_df64.defined() ? needs_df64.const_data_ptr<int>() : nullptr;
     if (kh == 3)
-        s1_shared_taps_fwd_inplace_kernel<3><<<grid, block, 0, stream>>>(z_p, tab_p, tw_p, lam_p, B, C, KB, H, wh, inv_hw);
+        s1_shared_taps_fwd_inplace_kernel<3><<<grid, block, 0, stream>>>(z_p, tab_p, tw_p, lam_p, B, C, KB, KC, H, wh, inv_hw, fb_p, flag_p);
     else if (kh == 5)
-        s1_shared_taps_fwd_inplace_kernel<5><<<grid, block, 0, stream>>>(z_p, tab_p, tw_p, lam_p, B, C, KB, H, wh, inv_hw);
+        s1_shared_taps_fwd_inplace_kernel<5><<<grid, block, 0, stream>>>(z_p, tab_p, tw_p, lam_p, B, C, KB, KC, H, wh, inv_hw, fb_p, flag_p);
     else
-        s1_shared_taps_fwd_inplace_kernel<7><<<grid, block, 0, stream>>>(z_p, tab_p, tw_p, lam_p, B, C, KB, H, wh, inv_hw);
+        s1_shared_taps_fwd_inplace_kernel<7><<<grid, block, 0, stream>>>(z_p, tab_p, tw_p, lam_p, B, C, KB, KC, H, wh, inv_hw, fb_p, flag_p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1379,7 +1399,8 @@ std::pair<at::Tensor, at::Tensor> s1_shared_taps_backward_inplace_cuda(
     at::Tensor &u_spec, const at::Tensor &y_spec, const at::Tensor &tab,
     const at::Tensor &twid, const at::Tensor &lam, int64_t B, int64_t C,
     int64_t KB, int64_t H, int64_t W, int kh,
-    bool need_x, bool need_k, bool need_b) {
+    bool need_x, bool need_k, bool need_b, int64_t KC,
+    const at::Tensor &fb_exact, const at::Tensor &needs_df64) {
     c10::cuda::CUDAGuard guard(u_spec.device());
     auto stream = c10::cuda::getCurrentCUDAStream(u_spec.get_device());
     const int64_t wh = W / 2 + 1;
@@ -1399,18 +1420,20 @@ std::pair<at::Tensor, at::Tensor> s1_shared_taps_backward_inplace_cuda(
     const auto *tab_p = reinterpret_cast<const float2 *>(tab.data_ptr());
     const auto *tw_p = reinterpret_cast<const float2 *>(twid.data_ptr());
     const auto *lam_p = lam.data_ptr<float>();
+    const auto *fb_p = fb_exact.defined() ? reinterpret_cast<const float2 *>(fb_exact.const_data_ptr()) : nullptr;
+    const int *flag_p = needs_df64.defined() ? needs_df64.const_data_ptr<int>() : nullptr;
     auto *gt_p = need_k ? reinterpret_cast<float2 *>(grad_tab.data_ptr()) : nullptr;
     auto *gl_p = need_b ? grad_lam.data_ptr<double>() : nullptr;
 
     if (kh == 3)
         s1_shared_taps_bwd_inplace_kernel<3><<<grid, block, 0, stream>>>(
-            u_p, y_p, tab_p, tw_p, lam_p, gt_p, gl_p, B, C, KB, H, W, wh, col_tiles, inv_hw, need_x, need_k, need_b);
+            u_p, y_p, tab_p, tw_p, lam_p, gt_p, gl_p, B, C, KB, KC, H, W, wh, col_tiles, inv_hw, need_x, need_k, need_b, fb_p, flag_p);
     else if (kh == 5)
         s1_shared_taps_bwd_inplace_kernel<5><<<grid, block, 0, stream>>>(
-            u_p, y_p, tab_p, tw_p, lam_p, gt_p, gl_p, B, C, KB, H, W, wh, col_tiles, inv_hw, need_x, need_k, need_b);
+            u_p, y_p, tab_p, tw_p, lam_p, gt_p, gl_p, B, C, KB, KC, H, W, wh, col_tiles, inv_hw, need_x, need_k, need_b, fb_p, flag_p);
     else
         s1_shared_taps_bwd_inplace_kernel<7><<<grid, block, 0, stream>>>(
-            u_p, y_p, tab_p, tw_p, lam_p, gt_p, gl_p, B, C, KB, H, W, wh, col_tiles, inv_hw, need_x, need_k, need_b);
+            u_p, y_p, tab_p, tw_p, lam_p, gt_p, gl_p, B, C, KB, KC, H, W, wh, col_tiles, inv_hw, need_x, need_k, need_b, fb_p, flag_p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {grad_tab, grad_lam};
 }

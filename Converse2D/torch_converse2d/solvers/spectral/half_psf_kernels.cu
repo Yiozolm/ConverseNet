@@ -558,15 +558,16 @@ DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
                                      const at::Tensor &bias,
                                      int64_t H, int64_t W, int64_t C,
                                      double eps, int64_t nearest_scale,
-                                     bool check_safety) {
+                                     bool check_safety, int64_t alias_scale) {
     auto w = weight.resolve_conj().resolve_neg().contiguous();
     auto b = bias.resolve_conj().resolve_neg().contiguous();
     const int dev = w.get_device();
     c10::cuda::CUDAGuard guard(dev);
     auto stream = c10::cuda::getCurrentCUDAStream(dev);
     const int64_t kb = w.size(0), kc = w.size(1), kh = w.size(2), kw = w.size(3);
-    const bool do_check = check_safety && (nearest_scale == 2 || nearest_scale == 3) &&
-                          H % nearest_scale == 0 && W % nearest_scale == 0;
+    const int64_t eff_scale = alias_scale > 0 ? alias_scale : (nearest_scale > 0 ? nearest_scale : 1);
+    const bool do_check = check_safety && (eff_scale >= 1 && eff_scale <= 3) &&
+                          H % eff_scale == 0 && W % eff_scale == 0;
     const int64_t wh = W / 2 + 1;
     const int64_t total_tab = kb * C * wh;
     const int64_t launch_n = std::max(total_tab, C);
@@ -589,8 +590,8 @@ DxTrainTapPrep dx_train_prepare_taps(const at::Tensor &weight,
             reinterpret_cast<const float2 *>(prep.tab.const_data_ptr()),
             reinterpret_cast<const float2 *>(prep.twid.const_data_ptr()),
             prep.lam.const_data_ptr<float>(), prep.needs_df64.data_ptr<int>(),
-            kb, C, C, H / nearest_scale, W / nearest_scale,
-            nearest_scale, kh, stream.stream());
+            kb, C, C, H / eff_scale, W / eff_scale,
+            eff_scale, kh, stream.stream());
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return prep;

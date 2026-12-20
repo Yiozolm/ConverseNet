@@ -186,7 +186,8 @@ __global__ void __launch_bounds__(P::threads, 1)
     load_fy();
 
     alias_spectral_solve<P, KH, false>(reg, stab, stwid, nullptr, fy_smem, part_smem,
-                                       a, tx, f_lane, g_lane, c, active);
+                                       a, tx, f_lane, g_lane, c, active,
+                                       plane + a.plane_offset, w0);
 
     ColI().execute(reg, tile);
     __syncthreads();
@@ -365,7 +366,8 @@ __global__ void __launch_bounds__(P::threads, 1)
                         __ldg(fyp + static_cast<size_t>(h) * a.lr_half + w0_cur + g);
             }
             alias_spectral_solve<P, KH, false>(reg, stab, stwid, nullptr, fy_smem, part_smem,
-                                              a, tx, f_lane, g_lane, c, active);
+                                              a, tx, f_lane, g_lane, c, active,
+                                              plane_cur + a.plane_offset, w0_cur);
 
             ColI().execute(reg, b_cur);
             __syncthreads();
@@ -553,7 +555,8 @@ __device__ __forceinline__ void alias_half_solve(typename P::complex_type (&reg)
     const unsigned lane = tid / P::TX;
     alias_spectral_solve<P, KH, NEAREST>(reg, stab, stwid, suz, fy_smem,
         reinterpret_cast<dx::Part3 *>(work), a.filter, tid % P::TX, lane, lane % G,
-        (plane + a.filter.plane_offset) % a.filter.channels, active);
+        (plane + a.filter.plane_offset) % a.filter.channels, active,
+        plane + a.filter.plane_offset, w0);
     typename P::ColI().execute(reg, work);
     __syncthreads();
 }
@@ -768,6 +771,9 @@ cudaError_t launch_alias_half_kh(void *z, const float *scale_row, float *scale_c
     a.filter.twid = static_cast<const float2 *>(taps.twid);
     a.filter.uz = static_cast<const float2 *>(taps.uz);
     a.filter.lamv = taps.lamv;
+    a.filter.fb_exact = static_cast<const float2 *>(taps.fb_exact);
+    a.filter.needs_df64 = taps.needs_df64;
+    a.filter.kc = static_cast<unsigned>(taps.kc > 0 ? taps.kc : 0);
     a.filter.pitch = static_cast<unsigned>(pitch(ws));
     a.filter.H = static_cast<unsigned>(h);
     a.filter.W = static_cast<unsigned>(w);
@@ -890,6 +896,9 @@ cudaError_t launch_alias_col_kh(void *z, const void *fy, int64_t planes,
     a.twid = static_cast<const float2 *>(taps.twid);
     a.uz = static_cast<const float2 *>(taps.uz);
     a.lamv = taps.lamv;
+    a.fb_exact = static_cast<const float2 *>(taps.fb_exact);
+    a.needs_df64 = taps.needs_df64;
+    a.kc = static_cast<unsigned>(taps.kc > 0 ? taps.kc : 0);
     a.pitch = static_cast<unsigned>(p);
     a.H = static_cast<unsigned>(h);
     a.W = static_cast<unsigned>(w);

@@ -5,8 +5,7 @@
 // miss prepares only FB; a later hit that needs the power spectrum adds it.
 std::pair<at::Tensor, at::Tensor> spectrum(const at::Tensor &,
                                            const at::Tensor &, int64_t, int64_t,
-                                           int64_t, bool, bool power = true,
-                                           bool precise_otf = false);
+                                           int64_t, bool, bool power = true);
 #if defined(CONVERSE2D_WITH_CUDA) || defined(__CUDACC__)
 #include <cuda_runtime.h>
 // output_scale (0 = none) multiplies the corrected spectrum (s=1, or fused
@@ -26,5 +25,8 @@ bool launch_inference_alias_fused_taps(const at::Tensor &y,
                                        at::Tensor &out, int64_t H, int64_t W,
                                        int64_t s, bool batch_kernels,
                                        int64_t kh, double output_scale,
-                                       cudaStream_t stream);
+                                       cudaStream_t stream,
+                                       const at::Tensor &fb_exact = at::Tensor(),
+                                       const at::Tensor &needs_df64 = at::Tensor(),
+                                       int64_t kc = 0);
 #endif

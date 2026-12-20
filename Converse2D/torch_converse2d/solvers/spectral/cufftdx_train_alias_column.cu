@@ -208,17 +208,15 @@ struct Tables {
     __device__ __forceinline__ float2 filter_or_otf(
         const Args &a, unsigned f_lane, float2 tw, unsigned u,
         const Column &col, int64_t plane, bool use_fb) const {
-        if constexpr (Nearest) {
-            if (__builtin_expect(use_fb, 0)) {
-                const int64_t fb_plane =
-                    (a.batch_kernels ? (plane / a.channels) : int64_t{0}) * a.kc +
-                    (a.kc == 1u ? int64_t{0} : (plane % a.channels));
-                const unsigned u_m = col.mirrored ? (u == 0u ? 0u : P::height - u) : u;
-                float2 k = __ldg(&a.fb_exact[(static_cast<size_t>(fb_plane) * P::height + u_m) * a.hr_half + col.v]);
-                if (col.mirrored)
-                    k.y = -k.y;
-                return k;
-            }
+        if (__builtin_expect(use_fb, 0)) {
+            const int64_t fb_plane =
+                (a.batch_kernels ? (plane / a.channels) : int64_t{0}) * a.kc +
+                (a.kc == 1u ? int64_t{0} : (plane % a.channels));
+            const unsigned u_m = col.mirrored ? (u == 0u ? 0u : P::height - u) : u;
+            float2 k = __ldg(&a.fb_exact[(static_cast<size_t>(fb_plane) * P::height + u_m) * a.hr_half + col.v]);
+            if (col.mirrored)
+                k.y = -k.y;
+            return k;
         }
         return dx::eval_taps<KH>(tap + f_lane * KH, tw);
     }
@@ -277,7 +275,8 @@ col_alias_train_fwd_kernel(Args a) {
     const bool active = w0 + g < a.lr_half;
     const int64_t plane = a.first + blockIdx.y;
     const Column col = Column::get<P>(a, w0, f_lane);
-    const bool use_fb = Nearest && (a.needs_df64 != nullptr) && (__ldg(a.needs_df64) != 0);
+    const bool use_fb = (a.fb_exact != nullptr) &&
+                        (a.needs_df64 == nullptr || __ldg(a.needs_df64) != 0);
     auto *z = reinterpret_cast<C *>(a.u) + static_cast<size_t>(blockIdx.y) * P::height * a.pitch;
     Tables<P, Nearest, false, KH> tables(work);
     tables.load(a, tid, w0, plane, use_fb);
@@ -411,7 +410,8 @@ col_alias_train_bwd_kernel(Args a) {
     auto *u = reinterpret_cast<C *>(a.u) + offset;
     [[maybe_unused]] auto *p_tile = reinterpret_cast<C *>(work + P::template smem_size<Nearest, true>() -
                                          (Nearest ? 0 : P::tile_bytes));
-    const bool use_fb = Nearest && (a.needs_df64 != nullptr) && (__ldg(a.needs_df64) != 0);
+    const bool use_fb = (a.fb_exact != nullptr) &&
+                        (a.needs_df64 == nullptr || __ldg(a.needs_df64) != 0);
     Tables<P, Nearest, true, KH> tables(work);
     tables.load(a, tid, w0, plane, use_fb);
     C reg[P::storage];
@@ -536,7 +536,9 @@ col_alias_train_bwd_kernel(Args a) {
 #pragma unroll
                     for (unsigned di = 0; di < P::S; ++di) {
                         const unsigned i = m + di * P::K_SUB;
-                        const auto k = tables.filter(f_lane, tables.twiddle(tx, i));
+                        const auto tw = tables.twiddle(tx, i);
+                        const auto k = tables.filter_or_otf(
+                            a, f_lane, tw, tx + i * P::TX, col, plane, use_fb);
                         const auto v = dx::cmul(conj(k), r_div);
                         reg[i] = C{-v.x, -v.y};
                     }

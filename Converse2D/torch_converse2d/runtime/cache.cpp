@@ -139,6 +139,8 @@ std::vector<Tensor> end_graph_cache() {
             owned.push_back(entry.lambda);
         if (entry.uz.defined())
             owned.push_back(entry.uz);
+        if (entry.fb_exact.defined())
+            owned.push_back(entry.fb_exact);
     }
     for (auto &token : graph_resources)
         owned.push_back(std::move(token));

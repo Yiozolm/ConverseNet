@@ -88,9 +88,13 @@ __global__ void __launch_bounds__(P::threads, 1)
 
     ColF().execute(reg, tile);
     if (active) {
-        const float lam = a.lamv ? __ldg(a.lamv + ((plane + a.plane_offset) % a.channels)) : a.lam;
+        const unsigned global_plane = plane + a.plane_offset;
+        const float lam = a.lamv ? __ldg(a.lamv + (global_plane % a.channels)) : a.lam;
+        const float2 *fb_col = dx::resolve_s1_fb_col(
+            a.fb_exact, a.needs_df64, global_plane, a.channels, a.kc,
+            a.batch_kernels, H, a.half, v);
         dx::apply_taps_column<H, EPT, ColF::stride, KH>(
-            reg, stab + f_lane * KH, a.twid, lam, a.inv_hw, tx);
+            reg, stab + f_lane * KH, a.twid, lam, a.inv_hw, tx, fb_col, a.half);
     }
     ColI().execute(reg, tile);
     __syncthreads();
@@ -210,11 +214,13 @@ __global__ void __launch_bounds__(P::threads, 1)
         }
 
         if (active) {
-            const float lam = a.lamv
-                                  ? __ldg(a.lamv + ((plane_cur + a.plane_offset) % a.channels))
-                                  : a.lam;
+            const unsigned global_plane = plane_cur + a.plane_offset;
+            const float lam = a.lamv ? __ldg(a.lamv + (global_plane % a.channels)) : a.lam;
+            const float2 *fb_col = dx::resolve_s1_fb_col(
+                a.fb_exact, a.needs_df64, global_plane, a.channels, a.kc,
+                a.batch_kernels, H, a.half, v);
             dx::apply_taps_column<H, EPT, ColF::stride, KH>(
-                reg, stab + f_lane * KH, a.twid, lam, a.inv_hw, tx);
+                reg, stab + f_lane * KH, a.twid, lam, a.inv_hw, tx, fb_col, a.half);
         }
         ColI().execute(reg, b_cur);
         __syncthreads();
@@ -309,9 +315,14 @@ __device__ __forceinline__ void column_half_finish(
     using Storage = dx::SpectrumStorageTraits<__half2>;
     const bool active = v < a.filter.half;
     if (active) {
-        const float lam = __ldg(a.filter.lamv + (plane + a.filter.plane_offset) % a.filter.channels);
+        const unsigned global_plane = plane + a.filter.plane_offset;
+        const float lam = __ldg(a.filter.lamv + global_plane % a.filter.channels);
+        const float2 *fb_col = dx::resolve_s1_fb_col(
+            a.filter.fb_exact, a.filter.needs_df64, global_plane, a.filter.channels,
+            a.filter.kc, a.filter.batch_kernels, P::height, a.filter.half, v);
         dx::apply_taps_column<P::height, FFT::elements_per_thread, P::TX, KH>(
-            reg, stab + lane * KH, a.filter.twid, lam, a.filter.inv_hw, tx);
+            reg, stab + lane * KH, a.filter.twid, lam, a.filter.inv_hw, tx,
+            fb_col, a.filter.half);
     }
     FFT().execute(reg, tile);
     __syncthreads();
@@ -490,6 +501,9 @@ cudaError_t launch_column_half_kh(void *z, const float *scale_row, float *scale_
     a.filter.tab = static_cast<const float2 *>(taps.tab);
     a.filter.twid = static_cast<const float2 *>(taps.twid);
     a.filter.lamv = taps.lamv;
+    a.filter.fb_exact = static_cast<const float2 *>(taps.fb_exact);
+    a.filter.needs_df64 = taps.needs_df64;
+    a.filter.kc = static_cast<unsigned>(taps.kc > 0 ? taps.kc : 0);
     a.filter.half = static_cast<unsigned>(w / 2 + 1);
     a.filter.pitch = static_cast<unsigned>(pitch(w));
     a.filter.channels = static_cast<unsigned>(channels);
@@ -620,6 +634,9 @@ cudaError_t column_taps_kh(void *z, int64_t planes, int64_t channels, int64_t w,
     a.tab = static_cast<const float2 *>(taps.tab);
     a.twid = static_cast<const float2 *>(taps.twid);
     a.lamv = taps.lamv;
+    a.fb_exact = static_cast<const float2 *>(taps.fb_exact);
+    a.needs_df64 = taps.needs_df64;
+    a.kc = static_cast<unsigned>(taps.kc > 0 ? taps.kc : 0);
     a.pitch = static_cast<unsigned>(pitch(w));
     a.half = static_cast<unsigned>(w / 2 + 1);
     a.batches = 1u;

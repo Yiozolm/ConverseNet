@@ -72,7 +72,8 @@ static void check_problem(const Tensor &x, const Tensor &weight, const Tensor &b
 
 static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor bias,
                                       int64_t scale, double eps,
-                                      const std::string &variant, bool precise_otf) {
+                                      const std::string &variant,
+                                      bool allow_fixed_alias = true) {
     check_problem(x, weight, bias, scale, eps, variant);
     auto B = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
     const int64_t Hs = H * scale, Ws = W * scale;
@@ -119,18 +120,18 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
 #ifdef CONVERSE2D_WITH_CUDA
     namespace inference = converse2d::inference;
     namespace rt = converse2d::runtime;
-    // CUDA calls with GradMode disabled select the inference pipeline
-    // (core/runtime.h); frozen inputs under GradMode and CPU keep the
-    // original arithmetic.
-    const auto path = x.is_cuda() && !at::GradMode::is_enabled()
-                          ? rt::path()
-                          : rt::Path::Legacy;
+    // Route B: unify no_grad, inference_mode, and frozen GradMode on CUDA when
+    // Path != Legacy, while preserving Path::Legacy and CPU behavior verbatim.
+    const auto path = (x.is_cuda() && !training) ? rt::path() : rt::Path::Legacy;
+    at::AutoGradMode grad_guard(
+        at::GradMode::is_enabled() &&
+        !(x.is_cuda() && !training && path != rt::Path::Legacy));
     if (path == rt::Path::Fixed && real_fft) {
         if (same_prior && scale == 1) {
             auto out = inference::fixed_filter(x, weight, bias, eps);
             if (out.defined())
                 return out;
-        } else if (!precise_otf && (scale == 2 || scale == 3)) {
+        } else if (allow_fixed_alias && (scale == 2 || scale == 3)) {
             auto out = inference::fixed_filter_alias(x, x0, weight, bias, scale, eps);
             if (out.defined())
                 return out;
@@ -139,7 +140,7 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
     if (x.scalar_type() != at::kFloat) {
         auto x32 = x.to(at::kFloat);
         auto x032 = same_prior ? x32 : x0.to(at::kFloat);
-        return converse2d_forward_impl(x32, x032, weight, bias, scale, eps, variant, precise_otf)
+        return converse2d_forward_impl(x32, x032, weight, bias, scale, eps, variant, allow_fixed_alias)
             .to(x.scalar_type());
     }
     // Folded pipeline (exact v4.0.0 bytes):
@@ -159,12 +160,12 @@ static Tensor converse2d_forward_impl(Tensor x, Tensor x0, Tensor weight, Tensor
     if (x.scalar_type() != at::kFloat) {
         auto x32 = x.to(at::kFloat);
         auto x032 = same_prior ? x32 : x0.to(at::kFloat);
-        return converse2d_forward_impl(x32, x032, weight, bias, scale, eps, variant, precise_otf)
+        return converse2d_forward_impl(x32, x032, weight, bias, scale, eps, variant, allow_fixed_alias)
             .to(x.scalar_type());
     }
 #endif
     auto lambda = at::sigmoid(bias - 9.0) + eps;
-    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1, precise_otf);
+    auto spectra = spectrum(source, weight, Hs, Ws, scale, real_fft, !pipeline_s1);
     auto fb = spectra.first, invw = spectra.second;
     auto fy = real_fft ? at::fft_rfft2(x) : at::fft_fft2(x);
     auto fx0 =
@@ -196,7 +197,7 @@ Tensor converse2d_forward(Tensor x, Tensor x0, Tensor weight, Tensor bias,
                           int64_t scale, double eps,
                           const std::string &variant) {
     return converse2d_forward_impl(std::move(x), std::move(x0), std::move(weight),
-                                   std::move(bias), scale, eps, variant, /*precise_otf=*/false);
+                                   std::move(bias), scale, eps, variant);
 }
 
 // Explicit nearest-prior API for s in {2, 3} with odd kh in {3, 5, 7}:
@@ -220,7 +221,9 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
     // inference semantics (matching no_grad / inference_mode) for scale >= 2,
     // leaving s=1 and ordinary forward(x, x0) contracts unchanged.
     at::AutoGradMode grad_guard(
-        at::GradMode::is_enabled() && !(x.is_cuda() && !differentiable && scale >= 2));
+        at::GradMode::is_enabled() &&
+        !(x.is_cuda() && !differentiable &&
+          (scale >= 2 || converse2d::runtime::path() != converse2d::runtime::Path::Legacy)));
     if (x.is_cuda() && !differentiable &&
         x.scalar_type() == at::kFloat && (scale == 2 || scale == 3 || scale == 4)) {
         auto out = converse2d::inference::polyphase_nearest(x, weight, bias, scale, eps);
@@ -243,17 +246,8 @@ Tensor converse2d_nearest_forward(Tensor x, Tensor weight, Tensor bias,
 #endif
     auto prior = at::upsample_nearest2d(
         x, at::IntArrayRef({scale * x.size(2), scale * x.size(3)}));
-    bool precise_otf = false;
-#ifdef CONVERSE2D_WITH_CUDA
-    precise_otf = x.is_cuda() && !differentiable && !at::GradMode::is_enabled() &&
-                  x.scalar_type() == at::kFloat &&
-                  !at::autocast::is_autocast_enabled(at::kCUDA) &&
-                  converse2d::runtime::path() != converse2d::runtime::Path::Legacy &&
-                  std::isfinite(eps) &&
-                  eps >= static_cast<double>(std::numeric_limits<float>::min()) &&
-                  eps <= static_cast<double>(std::numeric_limits<float>::max());
-#endif
-    return converse2d_forward_impl(x, prior, weight, bias, scale, eps, variant, precise_otf);
+    return converse2d_forward_impl(x, prior, weight, bias, scale, eps, variant,
+                                   /*allow_fixed_alias=*/false);
 }
 
 // An explicit nearest-prior API: ordinary forward(x, x0, ...) never guesses
@@ -321,6 +315,10 @@ Tensor converse2d_inference_padded_s1(Tensor x, Tensor weight, Tensor bias,
 #ifdef CONVERSE2D_WITH_CUDA
     const bool differentiable = at::GradMode::is_enabled() &&
         (x.requires_grad() || weight.requires_grad() || bias.requires_grad());
+    at::AutoGradMode grad_guard(
+        at::GradMode::is_enabled() &&
+        !(x.is_cuda() && !differentiable &&
+          converse2d::runtime::path() != converse2d::runtime::Path::Legacy));
     if (!differentiable && !at::GradMode::is_enabled() && x.is_cuda() &&
         converse2d::runtime::path() == converse2d::runtime::Path::Fixed) {
         c10::cuda::CUDAGuard device_guard(x.device());

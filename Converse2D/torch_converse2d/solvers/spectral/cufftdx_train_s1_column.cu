@@ -90,9 +90,11 @@ struct ColumnArgs {
     float2 *grad_tab;
     double *grad_lam;
     int64_t first;
-    unsigned channels, W, half, pitch;
+    unsigned channels, W, half, pitch, kc;
     float inv_hw, inv_w;
     bool batch_kernels, need_x;
+    const float2 *fb_exact;
+    const int *needs_df64;
 };
 
 template <class P, bool Store>
@@ -207,14 +209,21 @@ col_s1_train_fwd_kernel(ColumnArgs a) {
     load_column<P>(reg, zp, tile, tid, tx, f_lane, v0, valid_f, a.pitch);
     ColF().execute(reg, smem);
     if (f_lane < valid_f) {
+        const float2 *fb_col = dx::resolve_s1_fb_col(
+            a.fb_exact, a.needs_df64, static_cast<unsigned>(plane), a.channels,
+            a.kc, a.batch_kernels, P::H, a.half, v0 + f_lane);
         float2 ctab[KH];
+        if (!fb_col) {
 #pragma unroll
-        for (int k = 0; k < KH; ++k)
-            ctab[k] = stab[f_lane * KH + k];
+            for (int k = 0; k < KH; ++k)
+                ctab[k] = stab[f_lane * KH + k];
+        }
         const float lam = a.lam[channel];
 #pragma unroll
         for (unsigned i = 0; i < P::EPT; ++i) {
-            const float2 fb = dx::eval_taps<KH>(ctab, twiddle<P>(stwid, tx, i));
+            const float2 fb = __builtin_expect(fb_col != nullptr, 0)
+                ? __ldg(&fb_col[static_cast<size_t>(tx + i * P::TX) * a.half])
+                : dx::eval_taps<KH>(ctab, twiddle<P>(stwid, tx, i));
             const float r = a.inv_hw / fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, lam));
             // Transform only the correction G - 1. The identity term already
             // exists in zp and can skip the column FFT round trip.
@@ -313,17 +322,24 @@ col_s1_train_bwd_kernel(ColumnArgs a) {
         float2 gt_acc[KH]{};
         float gd_hi = 0.f, gd_lo = 0.f;
         if (active) {
+            const float2 *fb_col = dx::resolve_s1_fb_col(
+                a.fb_exact, a.needs_df64, static_cast<unsigned>(plane), a.channels,
+                a.kc, a.batch_kernels, P::H, a.half, v);
             float2 ctab[KH];
+            if (!fb_col) {
 #pragma unroll
-            for (int k = 0; k < KH; ++k)
-                ctab[k] = stab[f_lane * KH + k];
+                for (int k = 0; k < KH; ++k)
+                    ctab[k] = stab[f_lane * KH + k];
+            }
             const float lam = a.lam[channel];
             const float mult = v == 0u || 2u * v == a.W ? 1.0f : 2.0f;
 #pragma unroll
             for (unsigned i = 0; i < P::EPT; ++i) {
                 const unsigned u = tx + i * P::TX;
                 const float2 t = twiddle<P>(stwid, tx, i);
-                const float2 kv = dx::eval_taps<KH>(ctab, t);
+                const float2 kv = __builtin_expect(fb_col != nullptr, 0)
+                    ? __ldg(&fb_col[static_cast<size_t>(u) * a.half])
+                    : dx::eval_taps<KH>(ctab, t);
                 const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                 const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};
                 const C kg{fmaf(kv.x, g.x, -kv.y * g.y), fmaf(kv.x, g.y, kv.y * g.x)};
@@ -430,14 +446,21 @@ __global__ void __launch_bounds__(P::threads, 1)
 
     ColF().execute(reg, smem);
     if (active) {
+        const float2 *fb_col = dx::resolve_s1_fb_col(
+            a.fb_exact, a.needs_df64, static_cast<unsigned>(plane), a.channels,
+            a.kc, a.batch_kernels, P::height, a.half, v0 + f_lane);
         float2 ctab[KH];
+        if (!fb_col) {
 #pragma unroll
-        for (int k = 0; k < KH; ++k)
-            ctab[k] = stab[f_lane * KH + k];
+            for (int k = 0; k < KH; ++k)
+                ctab[k] = stab[f_lane * KH + k];
+        }
         const float lam = __ldg(a.lam + channel);
 #pragma unroll
         for (unsigned i = 0; i < EPT; ++i) {
-            const float2 fb = dx::eval_taps<KH>(ctab, dx::sym_twid<P::EPT_, P::turns, P::TX>(stwid, tx, i));
+            const float2 fb = __builtin_expect(fb_col != nullptr, 0)
+                ? __ldg(&fb_col[static_cast<size_t>(tx + i * P::TX) * a.half])
+                : dx::eval_taps<KH>(ctab, dx::sym_twid<P::EPT_, P::turns, P::TX>(stwid, tx, i));
             const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
             const float inv_d = __fdiv_rn(1.0f, power + lam);
             const float gr = fmaf(fb.x - power, inv_d, 1.0f) * a.inv_hw;
@@ -554,17 +577,24 @@ __global__ void __launch_bounds__(P::threads, 1)
         float2 gt_acc[KH]{};
         float gd_hi = 0.f, gd_lo = 0.f;
         if (active) {
+            const float2 *fb_col = dx::resolve_s1_fb_col(
+                a.fb_exact, a.needs_df64, static_cast<unsigned>(plane), a.channels,
+                a.kc, a.batch_kernels, P::height, a.half, v);
             float2 ctab[KH];
+            if (!fb_col) {
 #pragma unroll
-            for (int k = 0; k < KH; ++k)
-                ctab[k] = stab[f_lane * KH + k];
+                for (int k = 0; k < KH; ++k)
+                    ctab[k] = stab[f_lane * KH + k];
+            }
             const float lam = __ldg(a.lam + channel);
             const float mult = (v == 0u || 2u * v == a.W) ? 1.0f : 2.0f;
 #pragma unroll
             for (unsigned i = 0; i < EPT; ++i) {
                 const unsigned u_row = tx + i * P::TX;
                 const float2 tw = dx::sym_twid<P::EPT_, P::turns, P::TX>(stwid, tx, i);
-                const float2 kv = dx::eval_taps<KH>(ctab, tw);
+                const float2 kv = __builtin_expect(fb_col != nullptr, 0)
+                    ? __ldg(&fb_col[static_cast<size_t>(u_row) * a.half])
+                    : dx::eval_taps<KH>(ctab, tw);
                 const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                 const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};
                 const C kg{fmaf(kv.x, g.x, -kv.y * g.y), fmaf(kv.x, g.y, kv.y * g.x)};
@@ -715,9 +745,11 @@ ColumnArgs column_args(const DxColS1TrainArgs &a) {
             a.lam, static_cast<float2 *>(a.grad_tab_partials), a.grad_lam_partials,
             a.first, static_cast<unsigned>(a.channels), static_cast<unsigned>(a.W),
             half, (half + 7u) / 8u * 8u,
+            static_cast<unsigned>(a.kc > 0 ? a.kc : a.channels),
             static_cast<float>(1.0 / (static_cast<double>(a.H) * a.W)),
             static_cast<float>(1.0 / static_cast<double>(a.W)),
-            a.batch_kernels, a.need_x};
+            a.batch_kernels, a.need_x,
+            static_cast<const float2 *>(a.fb_exact), a.needs_df64};
 }
 
 template <class P, bool Backward, int KH>

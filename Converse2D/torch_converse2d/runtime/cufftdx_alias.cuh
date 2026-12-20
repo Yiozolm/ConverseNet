@@ -72,6 +72,9 @@ struct AliasColArgs {
     const float2 *twid;
     const float2 *uz;
     const float *lamv;
+    const float2 *fb_exact = nullptr;
+    const int *needs_df64 = nullptr;
+    unsigned kc = 0;
     unsigned pitch;
     unsigned H, W;
     unsigned lr_half;
@@ -89,6 +92,8 @@ __device__ __forceinline__ void alias_load_taps_smem(
     constexpr unsigned F = P::F, G = P::G_;
     const unsigned Ws = a.W * P::S;
     const unsigned Ws_half = Ws / 2u;
+    const bool skip_taps = (a.fb_exact != nullptr) &&
+                           (a.needs_df64 == nullptr || __ldg(a.needs_df64) != 0);
     if (tid < F) {
         const unsigned b = tid / G, g = tid - b * G;
         const unsigned w = w0 + g;
@@ -98,21 +103,23 @@ __device__ __forceinline__ void alias_load_taps_smem(
             const unsigned v_stored = mirrored ? (Ws - v_full) : v_full;
             if constexpr (NEAREST)
                 suz[tid] = taps_detail::nearest_horizontal_factor(a.uz, v_stored, mirrored);
-            const size_t col = static_cast<size_t>(gplane) * a.hr_half + v_stored;
-            float2 sc = __ldg(&a.tab[col * KH]);
-            if (mirrored)
-                sc.y = -sc.y;
-            stab[tid * KH] = sc;
+            if (!skip_taps) {
+                const size_t col = static_cast<size_t>(gplane) * a.hr_half + v_stored;
+                float2 sc = __ldg(&a.tab[col * KH]);
+                if (mirrored)
+                    sc.y = -sc.y;
+                stab[tid * KH] = sc;
 #pragma unroll
-            for (int k = 1; k <= KH / 2; ++k) {
-                float2 ak = __ldg(&a.tab[col * KH + 2 * k - 1]);
-                float2 dk = __ldg(&a.tab[col * KH + 2 * k]);
-                if (mirrored) {
-                    ak.y = -ak.y;
-                    dk.x = -dk.x;
+                for (int k = 1; k <= KH / 2; ++k) {
+                    float2 ak = __ldg(&a.tab[col * KH + 2 * k - 1]);
+                    float2 dk = __ldg(&a.tab[col * KH + 2 * k]);
+                    if (mirrored) {
+                        ak.y = -ak.y;
+                        dk.x = -dk.x;
+                    }
+                    stab[tid * KH + 2 * k - 1] = ak;
+                    stab[tid * KH + 2 * k] = dk;
                 }
-                stab[tid * KH + 2 * k - 1] = ak;
-                stab[tid * KH + 2 * k] = dk;
             }
         }
     }
@@ -123,7 +130,7 @@ __device__ __forceinline__ void alias_spectral_solve(
     typename P::complex_type (&reg)[P::storage], const float2 *stab, const float2 *stwid,
     const float2 *suz, const float2 *fy_smem, Part3 *part_smem,
     const AliasColArgs &a, unsigned tx, unsigned f_lane, unsigned g_lane,
-    unsigned c, bool active) {
+    unsigned c, bool active, unsigned global_plane, unsigned w0) {
     using C = typename P::complex_type;
     constexpr unsigned HS = P::height, S = P::S, G = P::G_, F = P::F;
     constexpr unsigned EPT = P::ColF::elements_per_thread;
@@ -155,13 +162,38 @@ __device__ __forceinline__ void alias_spectral_solve(
             for (unsigned i = 0; i < EPT; ++i)
                 tw_reg[i] = stwid[tx + i * P::TX];
         }
-        float2 ctab_local[KH];
+        const bool use_fb = (a.fb_exact != nullptr) &&
+                            (a.needs_df64 == nullptr || __ldg(a.needs_df64) != 0);
+        if (__builtin_expect(use_fb, 0)) {
+            const unsigned b_lane = f_lane / G;
+            const unsigned Ws = a.W * S;
+            const unsigned Ws_half = Ws / 2u;
+            const unsigned v_full = (w0 + g_lane) + b_lane * a.W;
+            const bool mirrored = v_full > Ws_half;
+            const unsigned v_stored = mirrored ? (Ws - v_full) : v_full;
+            const unsigned eff_kc = a.kc > 0u ? a.kc : a.channels;
+            const size_t fb_plane =
+                (a.batch_kernels ? static_cast<size_t>(global_plane / a.channels) : size_t{0}) * eff_kc +
+                (eff_kc == 1u ? size_t{0} : static_cast<size_t>(c));
+            const float2 *fb_base = a.fb_exact + fb_plane * HS * a.hr_half + v_stored;
 #pragma unroll
-        for (int k = 0; k < KH; ++k)
-            ctab_local[k] = stab[f_lane * KH + k];
+            for (unsigned i = 0; i < EPT; ++i) {
+                const unsigned u = tx + i * P::TX;
+                const unsigned u_m = mirrored ? (u == 0u ? 0u : HS - u) : u;
+                float2 k = __ldg(&fb_base[static_cast<size_t>(u_m) * a.hr_half]);
+                if (mirrored)
+                    k.y = -k.y;
+                fb_reg[i] = k;
+            }
+        } else {
+            float2 ctab_local[KH];
 #pragma unroll
-        for (unsigned i = 0; i < EPT; ++i)
-            fb_reg[i] = eval_taps<KH>(ctab_local, tw_reg[i]);
+            for (int k = 0; k < KH; ++k)
+                ctab_local[k] = stab[f_lane * KH + k];
+#pragma unroll
+            for (unsigned i = 0; i < EPT; ++i)
+                fb_reg[i] = eval_taps<KH>(ctab_local, tw_reg[i]);
+        }
 #pragma unroll
         for (unsigned m = 0; m < K_SUB; ++m) {
             float sr = 0.f, si = 0.f, pw = 0.f;
@@ -305,7 +337,8 @@ __device__ __forceinline__ void alias_column_body(const AliasColArgs a, unsigned
     }
 
     alias_spectral_solve<P, KH, NEAREST>(
-        reg, stab, stwid, suz, fy_smem, part_smem, a, tx, f_lane, g_lane, c, active);
+        reg, stab, stwid, suz, fy_smem, part_smem, a, tx, f_lane, g_lane, c, active,
+        plane + a.plane_offset, w0);
 
     ColI().execute(reg, smem);
     __syncthreads();

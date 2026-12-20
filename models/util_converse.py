@@ -339,7 +339,10 @@ class Converse2D(nn.Module):
                 and backend in ("auto", "cuda")):
             _try_import_converse2d_ext()
             if _HAS_CONVERSE2D_EXT:
-                if (not differentiable and not torch.is_grad_enabled()
+                if (not differentiable
+                        and (not torch.is_grad_enabled()
+                             or (hasattr(torch.ops.converse2d, "_inference_path")
+                                 and torch.ops.converse2d._inference_path() != "legacy"))
                         and (allow_mixed or x.dtype == torch.float32)
                         and self.padding_mode in ("circular", "replicate", "reflect", "constant")
                         and (self.padding_mode != "reflect" or self.padding < min(x.shape[-2:]))
@@ -383,8 +386,7 @@ class Converse2D(nn.Module):
             if (type(self.scale) is int and self.variant == "v7"
                   and hasattr(torch.ops.converse2d, "_nearest_forward")
                   and ((not differentiable and self.scale in (2, 3, 4)
-                        and (x.dtype == torch.float32
-                             or (not torch.is_grad_enabled() and self.scale in (2, 3))))
+                        and (x.dtype == torch.float32 or allow_mixed))
                        or (differentiable and self.scale in (2, 3, 4)
                            and hasattr(torch.ops.converse2d, "_training_path")
                            and torch.ops.converse2d._training_path() != "full")
