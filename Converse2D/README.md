@@ -1,6 +1,6 @@
 # Converse2D FP32
 
-> For mathematical derivations, the compact 6-layer directory layout (`math/`, `runtime/`, `planner/`, `solvers/`, `peripheral/`, `reference/`), the frozen `T2-GS + C3 + C4a` numerical safety policy, the hardware-aware cost model, cache lifecycle, sync inventory, and the 15-minute live debugging playbook, see [ARCHITECTURE.md](ARCHITECTURE.md).
+> For mathematical derivations, the compact 6-layer directory layout (`math/`, `runtime/`, `planner/`, `solvers/`, `peripheral/`, `reference/`), the unified `Route B + Stage 2 + M1 + Two-Tier Cache + RC3b` numerical safety and caching policy, the hardware-aware cost model, sync inventory, and the 15-minute live debugging playbook, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 By default, production inputs, weights, regularization parameters and outputs are
 `torch.float32`, and FFT spectra are `complex64`. Other tensor dtypes and historical v2–v6 variants
@@ -22,7 +22,7 @@ the full-spectrum ATen fallback.
 `CONVERSE2D_TRAINING_PATH=half|half_h1|full` (default `half`, read at first use)
 selects the CUDA training path, and `torch.ops.converse2d._set_training_path(name)`
 / `torch.ops.converse2d._training_path()` switch or inspect it at run time:
-- `half` (default): Tier H1 + Tier H2 cuFFTDx half-spectrum training (`CONVERSE2D_ALIAS_COLUMN_TRAIN=1|0` overrides `s in {2,3}` alias-column selection for diagnosis, bypassing `Polyphase` auto routing in `nearest_spatial` and the 96 KiB heuristic in `AliasIndepTrain`);
+- `half` (default): Tier H1 + Tier H2 cuFFTDx half-spectrum training (`CONVERSE2D_ALIAS_COLUMN_TRAIN=1|0` overrides `s in {2,3}` alias-column selection for diagnosis, bypassing `Polyphase` auto routing in `nearest_spatial` and the 96 KiB heuristic in `AliasIndepTrain`). On `s = 1` (`ZSplitS1Train`, `ColumnS1Train`, `TapsS1SharedTrain`), `RC3b` saves the single-step predicated `df64` OTF buffer (`8·kb·kc·H·(W/2+1)` bytes, independent of `B` only when `kb = 1` and linear in `B` when `kb = B`) in `AutogradContext` for intra-step `forward→backward` reuse and frees it on `backward()` exit (**0 B persistent cross-step cache; differentiable kernel spectra are never cached across steps**);
 - `half_h1`: Tier H1 general half-spectrum CUDA kernels only;
 - `full`: legacy v0.4.0 full-spectrum fused first-order solver (`solvers/legacy_full/`).
 
@@ -149,34 +149,36 @@ ATen. Set `CONVERSE2D_FFT_CALLBACKS=0` to force ATen everywhere, or a comma list
 of `real,circular,inverse,crop_embed` to enable only those sites.
 
 For the public arbitrary-prior `forward`, `torch.no_grad()`,
-`torch.inference_mode()`, or all-frozen inputs select the half-spectrum
-inference path, including versioned fixed-kernel caches and
-graph-owned caches. `model.eval()` alone does not disable gradients.
-Frozen inputs under GradMode keep their existing ATen half-spectrum solve;
-they can reuse fixed-kernel preparation without switching its rounding order.
-Cache entries snapshot kernel sizes, strides and storage offset as well as its
+`torch.inference_mode()`, or all-frozen inputs under `GradMode` select the
+unified half-spectrum CUDA inference path (including versioned two-tier
+fixed-kernel caches, zero-sync predicated `df64` fallback for frozen/dynamic
+kernels, and graph-owned caches). `model.eval()` alone does not disable
+gradients. Historical `v0.4.0` FP32-RFFT2 bytes remain reproducible via
+`CONVERSE2D_INFERENCE_PATH=legacy` or `CONVERSE2D_OTF_PRECISION=0`.
+Cache entries snapshot kernel sizes, strides and storage offset as well as
 identity/version. First-order backward skips unused gradient outputs and
 reductions; higher-order derivatives keep the ATen fallback.
 
-### CUDA inference (`s = 1, 2, 3`)
+### CUDA inference (`s = 1, 2, 3` & general scales)
 
-CUDA calls with GradMode disabled (`no_grad`, `inference_mode`) use one of two
-accelerated paths; frozen inputs under GradMode and CPU keep the original
-arithmetic.
+CUDA calls with GradMode disabled (`no_grad`, `inference_mode`) or all-frozen
+inputs under `GradMode` use one of two accelerated paths; CPU keeps the ATen
+reference, and `legacy` / `CONVERSE2D_OTF_PRECISION=0` preserve historical
+`v0.4.0` arithmetic.
 
-- **Folded pipeline (`s = 1, 2, 3`), every plane, v0.4.0 bytes.**
-  - For `s = 1`, the correction forms `|FB|^2` inline so the cache keeps only
-    `FB` (a frozen GradMode call that needs the power spectrum adds it to the
-    shared entry).
-  - For `s` in `{2, 3}`, `alias_solve_fused` merges `alias_correction` and
-    `apply_correction` into one register-resident pass, eliminating the
-    intermediate `Q` tensor and second HR read of `FX0` and `FB` while
-    reproducing legacy bytes bit for bit (explicitly matching architecture FMA
-    pairing on `sm_80` and `sm_120`).
+- **Folded M1 compensated pipeline (every scale and plane, FP64-budgeted).**
+  - Uses default `C4a` `df64`/FP64 OTF synthesis plus `M1` pure-FP32 `df64`
+    compensated spectral solves (`spectral_inference.cu`): inline `df64 |FB|^2`
+    (`power=false`, guaranteeing bit-identical cache hits/misses), single-kernel
+    `df64 lambda` (`sigmoid_m9_df64 + eps`), and unrounded `Df64Complex Q`
+    across all scales (`s = 1, 2, 3` register-resident; `s >= 4` `float4`
+    intermediate), gated by normal-range FP32 `eps` and nonfinite fallbacks.
   - Both invert through an own 2D C2R plan admitted per device and shape only if
     a random probe reproduces ATen's `irfft2` bit for bit (eliminating ATen's
     defensive D2D clone), and fold `1/N` into the correction on power-of-two HR
     planes where scaling is exact.
+  - Setting `CONVERSE2D_INFERENCE_PATH=legacy` or `CONVERSE2D_OTF_PRECISION=0`
+    reproduces exact `v0.4.0` FP32-RFFT2 bytes bit for bit.
 - **Fixed / cuFFTDx path (`s = 1, 2, 3`), compiled planes, FP64-budgeted.**
   - **Single-pass SMEM fusion (`s = 1`, `prior == x`)**: packed row-pair
     Hermitian-split fusion for square planes `N in {36, 64, 100}` (default
@@ -186,19 +188,27 @@ arithmetic.
     (`need_smem <= M_SMEM` and either `2 * need_smem <= M_SMEM` or
     `L2_per_SM >= 512 KiB/SM`; e.g., `196x196` activates on 227 KiB Hopper SMEM
     while cleanly falling back on smaller-SMEM GPUs).
-  - **Three-pass cuFFTDx column fusion (`s = 1` heights `H in {96, 128, 256,
-    512, 1024}` and `s in {2, 3}` alias-coupled HR heights `s=2: {16, 64, 128,
-    256, 512, 1024}`, `s=3: {30, 96, 192, 384}`)**: row R2C/C2R around a
-    single cuFFTDx column pass. For `s in {2, 3}`, each column block loads `s`
-    coupled column groups (conjugating mirrored columns), solves all `s^2`
-    aliased frequencies on chip, and reduces HR DRAM traffic from 6–7 passes to
-    3 passes.
-  - **Separable taps + 90° twiddle symmetry**: for odd kernel heights
-    `kh in {3, 5, 7}` (arbitrary `kw`, covering real `5x5` ConverseBlocks),
+  - **Three-pass cuFFTDx column fusion (`s = 1` general multi-length heights
+    covering 17 compiled/factorized lengths including `260, 508, 516` across
+    unpadded and all 4 padded modes, plus `s in {2, 3}` alias-coupled HR heights
+    `s=2: {16, 64, 128, 256, 512, 1024}`, `s=3: {30, 96, 192, 384}`)**: row
+    R2C/C2R around a single cuFFTDx column pass. For `s in {2, 3}`, each column
+    block loads `s` coupled column groups (conjugating mirrored columns), solves
+    all `s^2` aliased frequencies on chip, and reduces HR DRAM traffic from 6–7
+    passes to 3 passes.
+  - **Separable taps + I/O-decoupled safety + two-tier cache**: for odd kernel
+    heights `kh in {3, 5, 7}` (arbitrary `kw`, covering real `5x5` ConverseBlocks),
     `H(u, v)` is evaluated on chip from compact two-component FP32 tap tables
-    (no `G^T` DRAM stream, no device FP64), and 90° quadrant symmetry cuts
-    global `twid` loads 4× with zero rounding change. Other small kernels
-    (`kh * kw <= 64`) use cached two-component FP32 `G^T`.
+    with 90° quadrant symmetry (`twid` loads cut 4×). Tap spectral safety is
+    decoupled from I/O dtype across FP32/FP16/BF16: fixed parameters cache
+    Tier-1 safety certification metadata + separable tables (`256 MiB` cap)
+    independently of Tier-2 dense `fb_exact`/$G^T$ payloads
+    (`clamp(totalGlobalMem / 16, 256 MiB, 2 GiB)` per device, payload-only
+    eviction preserving Tier-1 certification to prevent repeat D2H syncs,
+    released by `clear_cache()`), while frozen (`requires_grad=False`) and
+    dynamic kernels use zero-sync predicated `df64` fallback via
+    `ephemeral_tap_tables`. Other small kernels (`kh * kw <= 64`) use cached
+    two-component FP32 `G^T`.
   - **Hardware-parameter L2-resident tiling**: on high-L2/SM GPUs
     (`L2_per_SM >= 512 KiB/SM`, e.g. RTX 5060 Ti `0.89 MiB/SM`), three-pass
     launches tile planes to `<= 0.55 * M_L2` with `cudaStreamAttributeAccessPolicyWindow`

@@ -560,6 +560,179 @@ class DefaultHalfSpectrumCUDA(CUDATestCase):
                     torch.testing.assert_close(cg, ce, atol=1e-5, rtol=1e-5)
                 graph.reset()
 
+    def test_s1_training_otf_reuse_persample_and_channel_broadcast(self):
+        # Verify RC3b intra-step OTF save/reuse across all four (kb, kc) broadcast
+        # geometries—including per-sample kernels (kb=B) and channel-broadcast
+        # kernels (kc=1)—on ZSplitS1Train, ColumnS1Train, and TapsS1SharedTrain,
+        # and verify saved OTF memory follows 8 * kb * kc * H * (W // 2 + 1) bytes
+        # (independent of B only when kb=1; linear in B when kb=B; 1/C when kc=1).
+        ops = torch.ops.converse2d
+        device = torch.device("cuda")
+        has_dx = bool(ops._fixed_filter_kind(100, 100))
+        c = torch.arange(7, device=device, dtype=torch.float32) - 3.0
+        yy, xx = torch.meshgrid(c, c, indexing="ij")
+        g7 = torch.exp(-(yy * yy + xx * xx) / 4.5)
+        g7 = (g7 / g7.sum()).view(1, 1, 7, 7)
+
+        B, C = 3, 8
+        shapes = [
+            (128, 128, "ZSplitS1Train" if has_dx else "TapsS1SharedTrain"),
+            (256, 256, "ColumnS1Train" if has_dx else "TapsS1SharedTrain"),
+            (90, 94, "TapsS1SharedTrain"),
+        ]
+        for H, W, expected_node in shapes:
+            for kb, kc in ((1, C), (B, C), (1, 1), (B, 1)):
+                with self.subTest(H=H, W=W, kb=kb, kc=kc):
+                    gen = torch.Generator(device="cpu").manual_seed(94100 + H * 3 + kb * 17 + kc)
+                    x = torch.randn((B, C, H, W), generator=gen).to(device).requires_grad_(True)
+                    # Distinct per-(kb, kc) perturbations on top of high-risk Gaussian kernel
+                    # ensure any kb/kc indexing bug produces an immediate gradient mismatch.
+                    pert = 0.03 * torch.randn((kb, kc, 7, 7), generator=gen).to(device)
+                    w = (g7.expand(kb, kc, 7, 7) + pert).contiguous().detach().requires_grad_(True)
+                    b = (0.2 * torch.randn((1, C, 1, 1), generator=gen)).to(device).requires_grad_(True)
+                    ug = torch.randn((B, C, H, W), generator=gen).to(device)
+
+                    # Warmup once
+                    yw = ops.forward(x, x, w, b, 1, 1e-5, "v7")
+                    self.assertIn(expected_node, yw.grad_fn.name())
+                    _ = torch.autograd.grad(yw, (x, w, b), ug)
+                    del yw
+                    torch.cuda.synchronize()
+
+                    # Zero blocking sync, 1 OTF build per fwd+bwd step, 0 persistent VRAM delta
+                    base_mem = torch.cuda.memory_allocated(device)
+                    prev_sync = torch.cuda.get_sync_debug_mode()
+                    torch.cuda.set_sync_debug_mode(2)
+                    try:
+                        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                            y1 = ops.forward(x, x, w, b, 1, 1e-5, "v7")
+                            g1 = torch.autograd.grad(y1, (x, w, b), ug)
+                    finally:
+                        torch.cuda.set_sync_debug_mode(prev_sync)
+                    otf_calls = sum(
+                        ev.count for ev in prof.key_averages()
+                        if ev.device_type.name == "CUDA" and "otf_from_pair" in ev.key.lower()
+                    )
+                    self.assertEqual(otf_calls, 1, f"({H},{W}) kb={kb} kc={kc}: otf_calls={otf_calls}")
+
+                    # Capture output/grads on CPU FP64 before freeing CUDA tensors to verify 0 persistent VRAM
+                    y1_cpu = y1.detach().cpu().double()
+                    g1_cpu = [t.detach().cpu().double() for t in g1]
+                    del y1, g1
+                    torch.cuda.synchronize()
+                    self.assertEqual(
+                        torch.cuda.memory_allocated(device), base_mem,
+                        f"({H},{W}) kb={kb} kc={kc} leaked persistent VRAM",
+                    )
+
+                    # Compare output and VJPs against independent FP64 reference
+                    x64 = x.detach().double().requires_grad_(True)
+                    w64 = w.detach().double().requires_grad_(True)
+                    b64 = b.detach().double().requires_grad_(True)
+                    y64 = converse2d_reference(x64, x64, w64, b64, 1, 1e-5)
+                    g64 = torch.autograd.grad(y64, (x64, w64, b64), ug.double())
+                    for idx, (cand, ref) in enumerate(zip((y1_cpu, *g1_cpu), (y64.detach().cpu(), *(t.detach().cpu() for t in g64)))):
+                        rel = (cand - ref).norm().item() / max(ref.norm().item(), 1e-30)
+                        self.assertLess(rel, 2e-6, f"({H},{W}) kb={kb} kc={kc} t={idx} rel_l2={rel:.3e}")
+                    del x64, w64, b64, y64, g64
+
+                    # In-place weight update must reflect immediately on next step
+                    with torch.no_grad():
+                        w.mul_(0.85).add_(0.015 * torch.randn_like(w))
+                        b.add_(0.3)
+                    y2 = ops.forward(x, x, w, b, 1, 1e-5, "v7")
+                    g2 = torch.autograd.grad(y2, (x, w, b), ug)
+                    x64 = x.detach().double().requires_grad_(True)
+                    w64 = w.detach().double().requires_grad_(True)
+                    b64 = b.detach().double().requires_grad_(True)
+                    y64 = converse2d_reference(x64, x64, w64, b64, 1, 1e-5)
+                    g64 = torch.autograd.grad(y64, (x64, w64, b64), ug.double())
+                    for idx, (cand, ref) in enumerate(zip((y2, *g2), (y64, *g64))):
+                        rel = (cand.double() - ref).norm().item() / max(ref.norm().item(), 1e-30)
+                        self.assertLess(rel, 2e-6, f"mutated ({H},{W}) kb={kb} kc={kc} t={idx} rel={rel:.3e}")
+                    del x, w, b, ug, y2, g2, x64, w64, b64, y64, g64
+
+        # Verify saved activation OTF memory formula: 8 * kb * kc * H * (W // 2 + 1) bytes
+        # (independent of B when kb=1; scales linearly with B when kb=B; 1/C when kc=1).
+        Hm, Wm, Cm = 256, 256, 16
+        half_w = Wm // 2 + 1
+
+        def measure_saved_extra_bytes(batch_sz, kb_val, kc_val):
+            xm = torch.randn((batch_sz, Cm, Hm, Wm), device=device, requires_grad=True)
+            wm = g7.expand(kb_val, kc_val, 7, 7).contiguous().clone().detach().requires_grad_(True)
+            bm = torch.zeros((1, Cm, 1, 1), device=device, requires_grad=True)
+            # Warmup once so allocator/plans settle
+            ym0 = ops.forward(xm, xm, wm, bm, 1, 1e-5, "v7")
+            _ = torch.autograd.grad(ym0, (xm, wm, bm), torch.ones_like(ym0))
+            del ym0
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_allocated(device)
+            ym = ops.forward(xm, xm, wm, bm, 1, 1e-5, "v7")
+            torch.cuda.synchronize()
+            after = torch.cuda.memory_allocated(device)
+            extra = (after - before) - ym.nbytes
+            del ym, xm, wm, bm
+            torch.cuda.synchronize()
+            return extra
+
+        # kb=1: extra saved bytes must NOT grow with batch size B (B=1 vs B=4)
+        extra_kb1_b1 = measure_saved_extra_bytes(1, 1, Cm)
+        extra_kb1_b4 = measure_saved_extra_bytes(4, 1, Cm)
+        self.assertEqual(extra_kb1_b4, extra_kb1_b1,
+                         f"kb=1 saved extra should be B-independent: B1={extra_kb1_b1}, B4={extra_kb1_b4}")
+
+        # kb=B: extra saved bytes must grow linearly with B (3 * (otf + tab_per_b))
+        extra_kbb_b4 = measure_saved_extra_bytes(4, 4, Cm)
+        expected_otf_delta = 3 * 8 * Cm * Hm * half_w
+        expected_tab_delta = 3 * 8 * Cm * half_w * 7
+        self.assertLess(
+            abs((extra_kbb_b4 - extra_kb1_b1) - (expected_otf_delta + expected_tab_delta)),
+            65536,
+            f"kb=B saved extra delta={extra_kbb_b4 - extra_kb1_b1}, "
+            f"expected~{expected_otf_delta + expected_tab_delta}",
+        )
+
+        # kc=1 vs kc=C at kb=B=2 (stays inside <1 MiB small-pool granularity for exact byte check)
+        extra_kbb_kcC_b2 = measure_saved_extra_bytes(2, 2, Cm)
+        extra_kbb_kc1_b2 = measure_saved_extra_bytes(2, 2, 1)
+        expected_kc_drop_b2 = 2 * (Cm - 1) * 8 * Hm * half_w
+        self.assertLess(
+            abs((extra_kbb_kcC_b2 - extra_kbb_kc1_b2) - expected_kc_drop_b2),
+            65536,
+            f"kc=1 (B=2) drop={extra_kbb_kcC_b2 - extra_kbb_kc1_b2}, expected~{expected_kc_drop_b2}",
+        )
+
+        # CUDA Graph training replay with per-sample channel-broadcast kernel (kb=B, kc=1)
+        xg = torch.randn((B, C, 128, 128), device=device, requires_grad=True)
+        wg = (g7.expand(B, 1, 7, 7) + 0.02 * torch.randn((B, 1, 7, 7), device=device)).contiguous().detach().requires_grad_(True)
+        bg = torch.zeros((1, C, 1, 1), device=device, requires_grad=True)
+        ug = torch.randn_like(xg)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                yw = ops.forward(xg, xg, wg, bg, 1, 1e-5, "v7")
+                _ = torch.autograd.grad(yw, (xg, wg, bg), ug)
+                del yw
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            yg = ops.forward(xg, xg, wg, bg, 1, 1e-5, "v7")
+            gg = torch.autograd.grad(yg, (xg, wg, bg), ug)
+        with torch.no_grad():
+            wg.mul_(1.12).add_(0.01)
+            bg.sub_(0.25)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph.replay()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        ye = ops.forward(xg, xg, wg, bg, 1, 1e-5, "v7")
+        ge = torch.autograd.grad(ye, (xg, wg, bg), ug)
+        for idx, (cg, ce) in enumerate(zip((yg, *gg), (ye, *ge))):
+            torch.testing.assert_close(cg, ce, atol=1e-5, rtol=1e-5)
+        graph.reset()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -1,7 +1,7 @@
 # Converse2D Architecture & Live Debugging Guide
 
-**Frozen baseline:** `T2-GS + C3 + C4a` (algorithm frozen at `frozen/t2-gs-16e914d`, commit `16e914d`; compact 6-layer layout merged into `main` without behavioral edits).
-**Target architectures:** primary `sm_90` (H200) and `sm_120` (RTX 5060 Ti); optional compatibility targets `sm_75` (T4), `sm_80` (A100, follow-up post-merge measurement pending capacity), and `sm_89` (L4), plus CPU-only builds (`CONVERSE2D_CPU_ONLY=1`).
+**Current production baseline:** `Route B + Stage 2 + M1 + Two-Tier Decoupled Cache + RC3b` built directly on top of the compact 6-layer `T2-GS + C3 + C4a` layout (`frozen/t2-gs-16e914d` / `v2.0.0 @ afa96d8`, 0 new directories/interfaces/TUs). Stage 3 (`16-bit SIMT FFT`) remains archived outside production.
+**Target architectures:** primary `sm_90` (H200) and `sm_120` (RTX 5060 Ti); optional compatibility targets `sm_75` (T4), `sm_80` (A100, optional post-merge compatibility target), and `sm_89` (L4), plus CPU-only builds (`CONVERSE2D_CPU_ONLY=1`).
 
 `torch_converse2d` solves regularized 2D depthwise reverse convolution strictly in IEEE-754 FP32 (`complex64` spectra, no `--use_fast_math`, no TF32), with opt-in FP16/BF16 spatial I/O (`CONVERSE2D_AMP_MODE`). All solver kernels are general, theory-driven, and contain no architecture-specific lookup hacks or inline PTX.
 
@@ -149,7 +149,7 @@ $$R[a, u] = e^{-2\pi i u (a - \lfloor k_h/2 \rfloor) / H_s}, \quad S[k_{bc}, a, 
 
 $$F_B[k_{bc}, u, v] = \operatorname{fl}_{32}\!\left(\sum_{a=0}^{k_h - 1} R[a, u]\, S[k_{bc}, a, v]\right).$$
 
-Both $R$, $S$, and the accumulation run in pure-FP32 double-float (`Df64`, ~48-bit mantissa via Knuth `TwoSum` + FMA `TwoProd`), avoiding 1/64-rate FP64 pipelines on consumer GPUs (`sm_75`, `sm_89`, `sm_120`). For $k_h k_w > 64$, `build_otf_and_lam` falls back to FP64 `pad + roll + rfft2` rounded once to `complex64`.
+Both $R$, horizontal twiddles $C_w[b, v]$, $S$, and the accumulation run in pure-FP32 double-float (`Df64`, ~47–48-bit mantissa via Knuth `TwoSum` + FMA `TwoProd` and 11-op `df_add_fast`), avoiding 1/64-rate FP64 pipelines on consumer GPUs (`sm_75`, `sm_89`, `sm_120`). `pair_twiddles_kernel` hoists $C_w[b, v]$ out of `column_sums_kernel`, and `otf_from_pair_kernel<TRANSPOSE_UV, KH_STATIC>` maps one warp per output column (`transpose_uv=true`, `[kb, kc, W/2+1, H]` for coalesced `s=1` column reads) or row (`transpose_uv=false`, `[kb, kc, H, W/2+1]`), with odd-$k_h$ symmetric pair folding ($k_h \in \{3, 5, 7\}$). For $k_h k_w > 64$, `build_otf_and_lam` falls back to FP64 `pad + roll + rfft2` rounded once to `complex64`.
 
 ### 2.5 First-Order Adjoints (VJP)
 
@@ -186,10 +186,10 @@ PyTorch API (converse2d.cpp)
 
 | Op (`torch.ops.converse2d.*`) | CUDA Differentiable (`GradMode` on & any `requires_grad`) | CUDA Non-Differentiable | CPU / Higher-Order |
 | :--- | :--- | :--- | :--- |
-| `forward(x, x0, w, b, s, eps, "v7")` | `half_training::spatial` (default) or `full_training::spatial` (`full`) | `fixed_filter` (`s=1, x==x0`) / `fixed_filter_alias` (`s=2,3`) → Folded pipeline (frozen `GradMode` stays `Legacy`) | `reference::spectral` (CPU train uses full FFT) |
-| `_nearest_forward(x, w, b, s, eps, "v7")` | `half_training::nearest_spatial` (`s in {2,3,4}`) | **D1 rule:** all-frozen `GradMode` with `s >= 2` is upgraded to safe `no_grad` inference semantics → `polyphase_nearest` → `fixed_filter_alias_nearest` → Folded with `precise_otf=true` | `upsample_nearest2d` + `forward` |
+| `forward(x, x0, w, b, s, eps, "v7")` | `half_training::spatial` (default) or `full_training::spatial` (`full`) | `fixed_filter` (`s=1, x==x0`) / `fixed_filter_alias` (`s=2,3`) → Folded M1 `df64` pipeline (frozen `GradMode` unified with `no_grad`/`inference_mode`; `Path::Legacy` and `OTF_PRECISION=0` retain historical `v0.4.0` bytes) | `reference::spectral` (CPU train uses full FFT) |
+| `_nearest_forward(x, w, b, s, eps, "v7")` | `half_training::nearest_spatial` (`s in {2,3,4}`) | **D1 + Route B:** all-frozen `GradMode`, `no_grad`, and `inference_mode` share unified safety (`polyphase_nearest` → `fixed_filter_alias_nearest` → Folded M1 `df64`) | `upsample_nearest2d` + `forward` |
 | `_nearest_k2_s2(x, w, b, eps, "v7")` | `upsample_nearest2d` + `forward` | Unified Polyphase Path A1 `<2,2,2>` (normal-range FP32 `eps`) | `upsample_nearest2d` + `forward` |
-| `_inference_padded_s1(x, w, b, pad, mode, eps)` | `pad` + `forward` | `fixed_filter_padded_s1` → `pad` + `forward` + `slice` | `pad` + `forward` + `slice` |
+| `_inference_padded_s1(x, w, b, pad, mode, eps)` | `pad` + `forward` | `fixed_filter_padded_s1` (Stage 2 general 17-length padded `s=1` cuFFTDx across all 4 pad modes, incl. `260, 508, 516`) → `pad` + `forward` + `slice` | `pad` + `forward` + `slice` |
 | `_training_{circular,padded}_s1(...)` | `ZSplitS1Train` → `ColumnS1Train` → `TapsS1SharedTrain` → `spatial` (or `full`) | Rejected (`TORCH_CHECK`) | CUDA only |
 
 ### 3.2 `s in {2, 3, 4}` Nearest-Prior Training (`half_training::nearest_spatial`)
@@ -216,38 +216,47 @@ All production switches are centralized in `runtime/config.{h,cpp}` (16 total `s
 
 ---
 
-## 4. Numerical Safety Policy (`T2-GS + C3 + C4a`)
+## 4. Numerical Safety Policy (`Route B + M1 + T2-GS + C3 + C4a + RC3b`)
 
-Track B eliminated the legacy 150 `Refine=true` cuFFTDx templates, `tab_lo/twid_lo` tables, `eval_taps_df64_stream`, the redundant `M/4` guard, and the `M/16` empirical switch, converging on **three unified mechanisms**:
+Track B eliminated the legacy 150 `Refine=true` cuFFTDx templates, `tab_lo/twid_lo` tables, `eval_taps_df64_stream`, the redundant `M/4` guard, and the `M/16` empirical switch. The current production baseline extends those primitives with **Route B** (I/O-dtype-decoupled tap safety + unified `C4a` default OTF), **M1** (pure-FP32 `df64` compensated Folded solve), and **RC3b** (single-step `s=1` training OTF reuse):
 
-### 4.1 `C4a`: Unified High-Precision OTF Builder (`math/otf_df64.{h,cu}`)
+### 4.1 `C4a` + Route B: Unified Default OTF & I/O-Decoupled Safety (`math/otf_df64.{h,cu}`, `solvers/spectral/`)
 
-- `build_otf_and_lam` provides one shared OTF + `lam` implementation for inference (`otf_cache.cpp`, `psf_tables.cu`) and training (`half_psf_kernels.cu`): `df64` separable for `kh * kw <= 64`, FP64 `rfft2` for larger kernels.
+- `build_otf_and_lam` provides one shared OTF + `lam` implementation for inference (`otf_cache.cpp`, `psf_tables.cu`, `cufftdx_inference.cpp`) and training (`half_psf_kernels.cu`, `half_training.cpp`): `df64` separable for `kh * kw <= 64`, FP64 `rfft2` for larger kernels.
+- **I/O-dtype decoupling:** FP32, FP16, and BF16 spatial I/O all share the same spectral tap-safety policy (`check_alias_taps_safe_kernel` -> exact `fb_exact` fallback when unsafe) while retaining their dtype-specific I/O and scaled-spectrum (`__half2`) dynamic-range guards.
+- **Complete kernel coverage:** Fixed parameters (`requires_grad=True` leaves outside inference mode) use the two-tier `cached_tap_tables` cache; frozen (`requires_grad=False`) and dynamic per-call kernels (e.g., `ConvReverseDataNet`) and cold captures use `ephemeral_tap_tables` with zero-sync device-predicated `needs_df64` + single-wave `build_otf_df64_if`.
+- **Unified frozen `GradMode`:** On non-Legacy CUDA paths, frozen `GradMode` unifies with `no_grad` and `inference_mode` (bitwise identical across all three contexts). Historical `v0.4.0` FP32-RFFT2 bytes remain reproducible via `CONVERSE2D_INFERENCE_PATH=legacy` or `CONVERSE2D_OTF_PRECISION=0`.
 
-### 4.2 `C3`: Tri-State FP32 Tap-Cache Safety (Inference)
+### 4.2 `M1`: Pure-FP32 `df64` Compensated Folded Spectral Solve (`solvers/spectral/spectral_inference.{h,cu}`, `dispatch.cpp`)
+
+To close spectral-zero cancellation on general Folded inference (`1760/1760` on both `sm_90` and `sm_120` under strict frozen FP32/FP64 `numerical_policy.py` budgets without changing thresholds or floors):
+- **`invw` cache consistency:** When `compensated` is active, `dispatch.cpp` passes `power = false` to `spectrum()`, never reusing an FP32 cached power spectrum; all scales (`s = 1, 2, 3, >= 4`) accumulate $|F_B|^2 / s^2$ inline in `df64`, guaranteeing `cache_mismatch = 0` and `ctx_mismatch = 0`.
+- **`lambda` precision:** Single-kernel `build_lambda_df64_kernel` computes `math::sigmoid_m9_df64(bias) + df64(eps)` (~48-bit precision), replacing 3 ATen lambda launches (`sub + sigmoid + add`).
+- **Unrounded `Q`:** `s = 1, 2, 3` keep `Df64Complex Q` in registers; `s >= 4` passes `Q` between its two passes via a `float4` (`{qr.hi, qr.lo, qi.hi, qi.lo}`) buffer, rounding to FP32 once at the final `fx0 + conj(FB) * Q` write.
+- **Range guards & Legacy reproduction:** Compensated mode requires normal-range FP32 `eps` (`FLT_MIN <= eps <= FLT_MAX`) and adds `df_squared_norm_f` / `df_div_safe` nonfinite fallbacks. `CONVERSE2D_INFERENCE_PATH=legacy` and `CONVERSE2D_OTF_PRECISION=0` bypass M1 and reproduce exact `v0.4.0` bytes.
+
+### 4.3 `C3`: Tri-State Tap-Cache Safety & Two-Tier Admission (`runtime/cache.h`, `cufftdx_inference.cpp`)
 
 In `runtime/cache.h` and `solvers/spectral/cufftdx_inference.cpp`:
-- `check_alias_taps_safe_kernel<SCALE, KH>` (instantiated once in `math/fp32_math.cu` for `SCALE in {2,3}, KH in {3,5,7}` = 6 kernels) flags an alias group as unsafe iff any `M_max`, `lam`, or `den` is non-finite, or:
+- `check_alias_taps_safe_kernel<SCALE, KH>` (instantiated once in `math/fp32_math.cu` for `SCALE in {1,2,3}, KH in {3,5,7}`) flags an alias group as unsafe iff any `M_max`, `lam`, or `den` is non-finite, or:
   $$D + \sqrt{P} < \frac{M_{\max}}{64} \qquad (\text{\texttt{kTapsCheckRatio}} = 2^{-6}),$$
-  writing `needs_df64` via warp-leader `atomicOr` (`VOTEU.ANY + REDUX.OR + REDG.E.OR.STRONG.GPU`, 0 non-atomic `STG`). The former `M/4` check is mathematically redundant for `s <= 16` (`FN = 0` in IEEE-754 binary32 RNE, conservative-only FP for `M_max <= 0x1.bb67aep-73`).
-- `TransferEntry::fp32_safety` stores a tri-state flag (`kTapSafetyUnverified = 0`, `Safe = 1`, `Unsafe = -1`), and `TransferKey` includes `device` so entries from different dtypes/devices cannot cross-contaminate:
-  - FP16/BF16 calls admit `Unverified` entries without triggering FP32 gating; a subsequent FP32 call verifies outside capture (or returns empty during capture) before using it.
-  - Failed FP32 checks admit a lightweight rejected sentinel (`Unsafe`, omitting `tab`) outside capture so repeated calls skip re-verification; FP16/BF16 may upgrade the sentinel in-place while preserving `Unsafe`.
+  writing `needs_df64` via warp-leader `atomicOr` (`VOTEU.ANY + REDUX.OR + REDG.E.OR.STRONG.GPU`, 0 non-atomic `STG`).
+- `TransferEntry::fp32_safety` stores a tri-state flag (`kTapSafetyUnverified = 0`, `Safe = 1`, `Unsafe = -1`) in **Tier-1** metadata, decoupled from the heavy **Tier-2** dense `fb_exact` / $G^T$ payload (see Section 6.1):
+  - When a fixed parameter is flagged `Unsafe`, Tier-1 permanently retains `fp32_safety = Unsafe` and separable tables even if Tier-2 evicts `fb_exact` under memory pressure, avoiding repeated blocking `flag.item<int>()` syncs.
   - `pre_verified = true` (from `polyphase_inference.cpp`) sets `reject_if_unsafe = true` and **never** forges `Safe`.
   - All lookups return `Tensor` handles **by value** under `cache_mutex` (no raw pointer escapes).
 
-### 4.3 `T2-OTF` + `T2-GS`: Zero-Sync Predicated Training Fallback & Grid-Stride Cap
+### 4.4 `T2-OTF` + `T2-GS` + `RC3b`: Zero-Sync Predicated Training & Single-Step `s = 1` OTF Reuse
 
-In `solvers/spectral/half_training.cpp` and `cufftdx_train_alias_column.cu`:
-1. In `AliasNearestTrain::forward`, unless `pre_verified == true`, `dx_train_prepare_taps` runs `check_alias_taps_safe_kernel` and writes a 4-byte device tensor `needs_df64` (saved in `ctx->save_for_backward`). **No D2H `.item<int>()` sync occurs.**
-2. `build_otf_df64_if(weight, Hs, Ws, needs_df64)` launches the three `otf_df64.cu` kernels with `pred = needs_df64.const_data_ptr<int>()`; each kernel returns immediately when `pred && __ldg(pred) == 0`.
-3. `col_alias_train_{fwd,bwd}_kernel` reads one warp-uniform boolean `use_fb = Nearest && needs_df64 && __ldg(needs_df64) != 0`. When `use_fb` is true, it skips `tab` SMEM loads and reads `fb_exact` directly using Hermitian conjugate symmetry (`u_m = (Hs - u) % Hs`, conjugating mirrored columns).
-4. **`T2-GS` occupancy cap (`predicated_otf_grid`):** To eliminate GigaThread empty-CTA retire latency when `flag == 0` on large grids (e.g., 32,896–65,792 CTAs), `build_otf_df64_if` caps `otf_from_pair_kernel` to **one resident wave** when `pred != nullptr`:
-   $$G_{\text{cap}}(\text{dev}) = N_{\text{SM}} \times \text{cudaOccupancyMaxActiveBlocksPerMultiprocessor}(\text{otf\_from\_pair\_kernel}, 256, 0),$$
-   launching `min(ceil(numel / 256), G_cap)` CTAs with a 64-bit `stride = gridDim.x * blockDim.x` loop. `G_cap` is cached per device in `std::atomic<int>[64]` and is safe during cold CUDA Graph capture. Unconditional `build_otf_and_lam` (`pred == nullptr`, `Spatial` path) retains the full `grid_256(numel)` launch unchanged.
-   - Verified `otf_from_pair_kernel` registers: `32` (`STACK:0 LOCAL:0`) on both `sm_120` (`G_cap = 216 = 36×6`, `flag=0` flat `0.78–0.82 µs`) and `sm_90` (`G_cap = 1,056 = 132×8`, `flag=0` flat `1.70–1.78 µs`).
+In `solvers/spectral/half_training.cpp`, `math/otf_df64.cu`, and `cufftdx_train_*.cu`:
+1. In `AliasNearestTrain::forward` and `s = 1` training (`ZSplitS1Train`, `ColumnS1Train`, `TapsS1SharedTrain`), `dx_train_prepare_taps` runs `check_alias_taps_safe_kernel` and writes a 4-byte device tensor `needs_df64` (saved in `ctx->save_for_backward`). **No D2H `.item<int>()` sync occurs.**
+2. `build_otf_df64_if(weight, Hs, Ws, needs_df64, transpose_uv)` launches `pair_twiddles_kernel`, `column_sums_kernel`, and warp-coalesced `otf_from_pair_kernel` with `pred = needs_df64.const_data_ptr<int>()`; each kernel returns immediately when `pred && __ldg(pred) == 0`.
+3. **`T2-GS` occupancy cap (`predicated_otf_grid`):** When `pred != nullptr`, `otf_from_pair_kernel` caps its grid to **one resident wave** ($G_{\text{cap}}(\text{dev}) = N_{\text{SM}} \times \text{occ}_{\max}$, cached per device in `std::atomic<int>[64]`, Graph-capture safe), eliminating empty-CTA retire latency when `flag == 0`.
+4. **`RC3b` single-step `forward→backward` save/reuse (`s = 1`):** `ZSplitS1Train`, `ColumnS1Train`, and `TapsS1SharedTrain` save `tp.fb_exact` alongside `tp.saved_flag` in `ctx->save_for_backward(...)` so `backward()` reuses the exact same `fb_exact` without rebuilding the OTF (`1` OTF synthesis per `fwd+bwd` step, `0` blocking syncs, Graph-safe under in-place weight updates).
+   - **Exact intra-step memory:** `fb_exact` is `complex64` of shape `(kb, kc, W/2+1, H)` (`transpose_uv=true`) or `(kb, kc, H, W/2+1)` (`transpose_uv=false`), occupying exactly **$8 \cdot k_b \cdot k_c \cdot H \cdot (\lfloor W/2 \rfloor + 1)$ bytes** per layer. It is independent of batch size $B$ **only when $k_b = 1$** (batch-shared kernel); when $k_b = B$ (per-sample kernel), it scales linearly with $B$; when $k_c = 1$ (channel-broadcast kernel), it scales as $1/C$. Because `needs_df64` is evaluated without host sync, the buffer is allocated for both safe and high-risk kernels.
+   - **Strict lifetime invariant:** `fb_exact` is owned solely by `AutogradContext` for a single `forward→backward` pass and freed immediately when `backward()` exits (**0 B persistent VRAM across steps; differentiable kernel spectra are never cached across training steps**). No extra production recompute knob or heuristic is added (`RC3a` recompute-only remains archived in the experiment workspace).
 
-### 4.4 Condition-Aware Polyphase & Mixed-I/O Gates (`planner/numerical_policy.h`)
+### 4.5 Condition-Aware Polyphase & Mixed-I/O Gates (`planner/numerical_policy.h`)
 
 - `kForm1MaxErrBound = 1.0e-6f` (Form 1 single-tone $L_2$ error bound).
 - `kHrFallbackMaxErr = 1.0e-5f` (`hr_fallback_numerically_safe(err_hr)` requires `0 <= err_hr <= 1e-5`, rejecting NaN/Inf). Inference and training evaluate `err_hr` with different rounding units matching their active HR arithmetic:
@@ -255,18 +264,21 @@ In `solvers/spectral/half_training.cpp` and `cufftdx_train_alias_column.cu`:
   - **Training (`solvers/polyphase/polyphase_train_kernels.cu`):** $\hat{\varepsilon}_{\text{HR, train}} = \frac{\|K\|_1 \cdot 2^{-48}}{g_x (\hat{D} + \lambda)}$ (`kUdf48 = 2^-48`, computed in FP32 with $g_x = \sqrt{\max(g_x^2, 10^{-18})}$; invalid/non-finite/overflowing entries clamp to `1e30f`), because `SpatialNearest` uses `C4a` `df64` OTF and `AliasNearestTrain` falls back to `T2-OTF` `df64`. Before skipping `check_alias_taps_safe_kernel`, `polyphase_train.cpp` also checks `err_hr_32 = err_hr * 2^24` (`16777216.0f = u32 / u48`) against `kHrFallbackMaxErr` to set `alias_pre_verified`.
 - `kScaledSpectrumMinLambda = 1.0e-5f` (required `min_lambda` for `__half2` spectrum staging).
 
-### 4.5 Known Limitations & Retained Disclosures
+### 4.6 Known Limitations & Retained Disclosures
 
 No special-case branches are added for these items; they remain explicitly tracked:
-- **`D2` mixed precision (`R5`):** `s2_72_diag_k7_fp16` (`no_grad` / `frozen_grad`) relative $L_2 = 0.6716$ (FP16 boundary quantization on ill-conditioned spectral-zero kernels).
-- **`s = 1` spectral zeros (`R5`):** `s1_48_kb3v_no_grad = 3.011` and `s1_48_diag_k7_no_grad = 1.166` under default FP32 taps (`6.00e-8` and `4.81e-7` with `df64`).
+- **Resolved `R5/D2` spectral-zero instability:** Closed across FP32/FP16/BF16 and all three inference contexts by `Route B + M1` (`1760/1760` on both `sm_90` and `sm_120` with frozen baselines and unmodified `numerical_policy.py` thresholds).
+- **H200 large-size Folded `df64` Graph ALU cost:** On H200 (`4.8 TB/s` HBM3e), high BW/ALU exposes `M1` `df64` solve arithmetic (`2.1×–2.5×` isolated solve kernel, `+171 µs/call` at `516²`), producing `+5.5–6.7 ms` (`0.93–0.95×`) on `516²/508²` pretrained `ConverseUSRNet` Graph replay (35 Folded `p`-layer calls) while Eager still speeds up `1.20×–1.25×`.
+- **`sf = 3` local regressions:** On pretrained `ConverseUSRNet`, `sf=3 84→252` (`p=256²`) observes `0.92×` (H200 AMP) / `0.68–0.88×` (5060 Ti AMP) with higher Eager peak VRAM due to Tier-2 OTF residency, and `sf=3 168→504` (`p=508²`) Graph observes `0.84–0.94×` on 5060 Ti (FP32/FP16).
+- **Tier-2 steady-state resident VRAM growth:** Caching unsafe-tap `fb_exact` payloads up to `clamp(totalGlobalMem/16, 256 MiB, 2 GiB)` increases steady-state Eager resident VRAM (e.g., `~943 MB` for 7 `p`-layers at `508²`, `~958 MB` at `516²`, released immediately by `clear_cache()`) in exchange for eliminating repeated D2H syncs and OTF rebuilds.
+- **RTX 5060 Ti pre-existing `dprior` exceedance:** On 16-seed `r5d2_suite.py`, `sm_120` retains the pre-existing `C0` (`afa96d8`) `AliasColumnTrain` `dprior = 1.3215` (`31/32`), while H200 passes `32/32`.
+- **RC3b single-step saved OTF VRAM:** `s = 1` training holds `8·kb·kc·H·(W/2+1)` bytes per layer in `AutogradContext` between `forward` and `backward` (independent of `B` only when `kb=1`, linear in `B` when `kb=B`; freed at `backward()` exit, `0` B persistent VRAM across steps).
 - **H200 non-dx `80²`:** `s2_k7_80_B1_ndx` routes `Spatial → PolyphaseNearestTrain` on H200 (`1.2701×` Auto / `1.1781×` Oracle vs `post_m4` in Track B `T2-GS`).
-- **Standalone `T2` transient peak VRAM:** `fb_exact` adds `p50 +4.3 / max +65.4 MB` on `alias_elig` (`auto`) and up to `+145.8 MB` on forced `s3 256²` when called standalone; in full `ConverseUSRNet` training, `Δpeak = 0.0 MB` because `fb_exact` is freed before `MultiConverseBlock`s reach peak memory. Saved activations increase by only 4 bytes (`needs_df64`).
-- **Rare `flag = 1` kernel overhead on `sm_120`:** The 64-bit grid-stride loop adds `~4%–5%` inside `otf_from_pair_kernel` vs full-grid at 32 regs. On H200 (`sm_90`), `REG: 36→32` lifts occupancy `6→8` blocks/SM and offsets it (`0.972×–1.014×`); on RTX 5060 Ti (`sm_120`, already capped at `6` blocks/SM by 1,536 thr/SM), `otf_from_pair_kernel` is `1.013×–1.066×` (`~+1.9%–2.1%` full fwd+bwd on spectral-zero inputs).
-- **Pre-existing single spill:** `solvers/spectral/psf_tables.cu::tap_tables_kernel` (`REG:42 STACK:112`); all other compiled CUDA functions (`3,484` of `3,485` on `sm_120`; `3,436` of `3,437` on `sm_90`) have `STACK:0 LOCAL:0`.
-- **Local Windows WDDM variance:** RTX 5060 Ti benchmarks can observe desktop GPU jitter (`0–17%`) and intermittent Graph-pool paging near 16 GB (e.g., `ConverseUSRNet 5×7 128 B1` at `10.3 GB` Eager).
-- **H200 expected skipped test:** `test_fixed_filter_capture_preserves_eager_chunks` skips on H200 (`50 MB / 132 SM ≈ 388 KiB/SM < 512 KiB/SM`).
-- **A100 (`sm_80`) coverage pending:** `T2-GS + C3 + C4a` and the compact 6-layer layout are verified on `sm_120` (RTX 5060 Ti, `351/351`) and `sm_90` (H200, `351` run / `0` fail / `0` err / `1` skip at `16e914d`); `sm_80` follow-up measurement is deferred until Colab A100 capacity returns (prior `503 Service Unavailable` across 284 consecutive probes).
+- **Pre-existing single spill:** `solvers/spectral/psf_tables.cu::tap_tables_kernel` (`REG:42 STACK:112`); all other compiled CUDA functions have `STACK:0 LOCAL:0`.
+- **Local Windows WDDM variance:** RTX 5060 Ti benchmarks can observe desktop GPU jitter (`0–17%`) and intermittent Graph-pool paging near 16 GB.
+- **H200 expected skipped test:** `test_fixed_filter_capture_preserves_eager_chunks` skips on H200 (`50 MB / 132 SM ≈ 388 KiB/SM < 512 KiB/SM`); H200 full release verification at `rc3-full` recorded `353 run, 0 fail, 0 error, 1 skip`.
+- **Stage 3 (`16-bit SIMT FFT`) archived:** Kept in the separate HPC experiment workspace and excluded from production code (negative end-to-end performance result vs Stage 2 FP32 FFT).
+- **A100 (`sm_80`) optional compatibility target:** Primary verification covers `sm_90` (H200) and `sm_120` (RTX 5060 Ti); routine A100 probes are skipped per `AGENTS.md`.
 
 ---
 
@@ -301,26 +313,27 @@ The planner solves the constrained optimization problem $p^* = \arg\min_p T(p)$ 
 
 | Cache | Location | Limit | Key / Validation | Cleared By |
 | :--- | :--- | :--- | :--- | :--- |
-| `cache` (`CacheEntry`) | `runtime/cache.cpp` | 256 MB / 64 entries | `source.is_same` + `Snapshot`, `h, w, scale, stream, real_fft, inference, otf_mode` | `clear_cache()` |
-| `transfers` (`TransferEntry`) | `runtime/cache.cpp` | 256 MB / 64 entries | `weight/bias` + `Snapshot`, `eps, h, w, stream, nearest_scale, device, inference, is_taps`; carries tri-state `fp32_safety` | `clear_cache()` |
+| `cache` (`CacheEntry`) | `runtime/cache.cpp` | 256 MiB / 64 entries | `source.is_same` + `Snapshot`, `h, w, scale, stream, real_fft, inference, otf_mode` | `clear_cache()` |
+| `transfers` Tier-1 (metadata + separable tables) | `runtime/cache.cpp` | 256 MiB / 64 entries | `weight/bias` + `Snapshot`, `eps, h, w, stream, alias_scale, device, inference, is_taps, has_uz`; carries tri-state `fp32_safety` | `clear_cache()` |
+| `transfers` Tier-2 (dense `fb_exact` / $G^T$ payloads) | `runtime/cache.cpp` | `clamp(totalGlobalMem / 16, 256 MiB, 2 GiB)` per device | Owned by parent `TransferEntry`, evicted independently of Tier-1 metadata after `TRANSFER_PAYLOAD_IDLE_LOOKUPS = 64` | `clear_cache()` / payload eviction |
 | `min_lambdas` | `runtime/cache.cpp` | 64 entries | `bias.is_same` + `Snapshot`, `eps` | `clear_cache()` |
 | `PlanCache` (cuFFT) | `runtime/runtime.cpp` | 256 runtime / 128 callback | `(device, dims, type, batch, ...)` LRU | `clear_cache()` |
 | `plan_cache<T>` (cost model) | `planner/cost_model.cpp` | 512 per plan type | `PlanCacheKey` (shape, flags, env sig) | `clear_cache()` |
 
 - **`Snapshot` validation:** records `(data_ptr, _version(), sizes, strides, storage_offset, is_neg(), is_conj())`. Holding `source`/`weight`/`bias` `Tensor` references prevents `TensorImpl` pointer reuse; only trainable leaves (`fixed_parameter`: `is_leaf() && requires_grad() && !is_inference()`) enter persistent caches.
-- **Anti-thrash eviction:** eager `TransferEntry` entries used within the last `TRANSFER_IDLE_LOOKUPS = 256` lookups are protected from eviction.
+- **Two-tier anti-thrash eviction (`cufftdx_inference.cpp`):** Tier-1 lightweight safety certification metadata and separable tables (`table_bytes`, `TRANSFER_IDLE_LOOKUPS = 256`) are budgeted separately from Tier-2 dense `fb_exact` / $G^T$ payloads (`payload_bytes`, `TRANSFER_PAYLOAD_IDLE_LOOKUPS = 64`, per-device cap `clamp(totalGlobalMem / 16, 256 MiB, 2 GiB)`). When a taps entry exceeds the Tier-2 payload budget, eviction drops **only** `fb_exact` and preserves Tier-1 `fp32_safety` + `tab/twid/lambda`, preventing repeated `flag.item<int>()` D2H syncs on multi-resolution switches or large stacks.
 - **CUDA Graph scopes:** `begin_graph_cache()` activates non-nested `thread_local` lists (`graph_cache`, `graph_transfers`, `graph_min_lambdas`, `graph_resources`) completely isolated from the evictable eager cache. `end_graph_cache()` clears the TLS lists and returns `std::vector<Tensor>` ownership tokens (including `retain_graph_resource` plan handles) that the caller (e.g., `USRNetCUDAGraph`) must retain until all pending replays complete.
 - **L2 persistence hygiene:** `L2PersistGuard` sets `cudaStreamAttributeAccessPolicyWindow` outside capture only; `reset_l2_persistence_dev` resets persisting set-aside (`cudaCtxResetPersistingL2Cache` + `cudaDeviceSetLimit(..., 0)`) on cache clear or path switch (never during capture).
 
 ### 6.2 Synchronization Inventory (Complete Static Audit)
 
-> **Important scope:** The **zero-sync** guarantee applies **specifically to the `Alias` training path (`AliasNearestTrain`)** (0 blocking D2H or stream/device syncs in both forward and backward). Other paths retain their pre-existing synchronization sites listed below:
+> **Important scope:** The **zero-sync** guarantee applies to **all half-spectrum `s=1` and `Alias` training paths** (`ZSplitS1Train`, `ColumnS1Train`, `TapsS1SharedTrain`, `AliasNearestTrain`), **`ephemeral_tap_tables`** (frozen/dynamic inference), and **steady-state `cached_tap_tables` hits** (including after Tier-2 payload eviction while Tier-1 safety metadata remains cached). Other cold/explicit sites retain their synchronization points listed below:
 
 | File & Site | Call | When It Runs |
 | :--- | :--- | :--- |
 | `solvers/polyphase/polyphase_train.cpp` (`err_t.cpu()`, `err_t.item<float>()`) | Blocking D2H | Eager `Auto` Stage-1/2 gate (`!capturing`) and `PolyTrainMode::Force` without prebuilt `num/dhat` |
 | `solvers/polyphase/polyphase_inference.cpp` (`err_t.cpu()`, 2 sites) | Blocking D2H | Cold cache / uncached Polyphase inference error-gate evaluation (`!capturing`) |
-| `solvers/spectral/cufftdx_inference.cpp` (`flag.item<int>()`) | Blocking D2H | Cold `C3` FP32 tap-cache admission (`hot_zero_sync = True` on cache hit) |
+| `solvers/spectral/cufftdx_inference.cpp` (`flag.item<int>()`) | Blocking D2H | Cold `C3` Tier-1 tap-safety admission (`0` syncs on cache hit or Tier-2 payload-only rebuild) |
 | `runtime/cache.cpp` (`prewarm_min_lambda`, `.item<float>()`) | Blocking D2H | Cold admission of `cached_min_lambda` (`!capturing`; returns `0.f` on cold capture) |
 | `runtime/runtime.cpp` (`Plan::~Plan`, `cudaDeviceSynchronize()`) | Device sync | cuFFT plan destruction/eviction (skipped during stream capture) |
 | `solvers/legacy_full/fft_callbacks.cpp` & `full_kernels.cu` | Device sync / `cudaMemcpy` | Isolated legacy `v0.4.0` full-spectrum path only |
