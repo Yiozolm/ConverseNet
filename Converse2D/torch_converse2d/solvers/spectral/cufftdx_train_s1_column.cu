@@ -556,6 +556,7 @@ __global__ void __launch_bounds__(P::threads, 1)
             for (unsigned i = 0; i < EPT; ++i)
                 tma::tma_c_ref<P::SWIZZLE, F>(y_tile, tx + i * P::TX, f_lane) = reg[i];
         }
+        tma::tma_fence_proxy_shared();
         __syncthreads();
     }
 

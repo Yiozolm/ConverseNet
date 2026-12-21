@@ -351,6 +351,8 @@ __global__ void __launch_bounds__(P::threads, 1)
                 decode(next_item, plane_nxt, w0_nxt);
                 const bool clean_nxt = tma::alias_group_is_tma_clean<P::S, P::G_>(w0_nxt, a.W, a.lr_half);
                 tma::tma_wait_s2g_read<0>();
+                if (!clean_nxt)
+                    tma::tma_fence_proxy_shared();
                 const unsigned next = cur ^ 1u;
                 C *b_nxt = next ? buf1 : buf0;
                 tma::issue_alias_g2s<P>(b_nxt, &tmap, &tmap_pad, w0_nxt, plane_nxt, a.W,
@@ -396,11 +398,13 @@ __global__ void __launch_bounds__(P::threads, 1)
                 if (last_odd) {
                     tma::alias_store_odd_mirrored_branch<P>(b_cur + (P::S - 1u) * P::slab_elems,
                                                        zp, tid, last_x, a.pitch);
+                    tma::tma_fence_proxy_shared();
                     __syncthreads();
                 }
             } else {
                 __syncthreads();
                 alias_scalar_store_tile<P>(b_cur, zp, tid, w0_cur, a.W, a.lr_half, a.pitch);
+                tma::tma_fence_proxy_shared();
                 __syncthreads();
             }
         }
@@ -684,6 +688,8 @@ __device__ __forceinline__ void alias_half_tma_body(const CUtensorMap *map, cons
                     const bool next_clean = tma::alias_half_group_is_tma_clean<S, G>(
                         next_w0, a.filter.W, a.filter.lr_half);
                     tma::tma_wait_s2g_read<0>();
+                    if (!next_clean)
+                        tma::tma_fence_proxy_shared();
                     tma::issue_alias_half_g2s<P>(
                         reinterpret_cast<__half2 *>(smem + (cur ^ 1u) * P::buf_bytes), map, map_pad,
                         next_w0, next / a.groups, a.filter.W, next_clean, bar + (cur ^ 1u), token);
@@ -727,8 +733,11 @@ __device__ __forceinline__ void alias_half_tma_body(const CUtensorMap *map, cons
         } else {
             alias_half_transfer<P, true>(tile, z, a.filter, tid, w0);
         }
-        if constexpr (PIPE2)
+        if constexpr (PIPE2) {
+            if (!clean || last_pad)
+                tma::tma_fence_proxy_shared();
             __syncthreads();
+        }
     }
     if (tid == 0u)
         tma::tma_wait_s2g_read<0>();

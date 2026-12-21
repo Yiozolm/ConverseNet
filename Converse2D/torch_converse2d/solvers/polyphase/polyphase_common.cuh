@@ -56,7 +56,7 @@ __device__ __forceinline__ void build_horizontal_hp_phase_df64(
     const float2 tw1_i = make_float2(tw1.z, tw1.w);
     const float2 tw2_r = pair_sub(pair_mul(tw1_r, tw1_r), pair_mul(tw1_i, tw1_i));
     const float2 tw1_ri = pair_mul(tw1_r, tw1_i);
-    const float2 tw2_i = make_float2(tw1_ri.x + tw1_ri.x, tw1_ri.y + tw1_ri.y);
+    const float2 tw2_i = make_float2(__fadd_rn(tw1_ri.x, tw1_ri.x), __fadd_rn(tw1_ri.y, tw1_ri.y));
     const float4 tw_2 = make_float4(tw2_r.x, tw2_r.y, tw2_i.x, tw2_i.y);
 
     float2 p0_r = make_float2(0.0f, 0.0f), p0_i = make_float2(0.0f, 0.0f);
