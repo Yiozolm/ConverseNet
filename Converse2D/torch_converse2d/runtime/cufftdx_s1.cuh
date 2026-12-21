@@ -267,11 +267,23 @@ struct FactorizedColumnFFT {
             }
         }
         __syncthreads();
+        if constexpr (!coprime && (stride % A == 0)) {
+            // Since x < stride and stride is a multiple of A, u = x + i * stride
+            // has invariant u % A = x % A and linear u / A = x / A + i * (stride / A).
+            // Hoisting base avoids CSE pinning EPT=24 separate SMEM indices across
+            // both Stage-2 FFTs (eliminating Col1536 24 B stack spills on sm_75/80/89).
+            const unsigned base = (x / A + B * (x % A)) * pitch + f;
+            constexpr unsigned step = (stride / A) * pitch;
 #pragma unroll
-        for (unsigned i = 0; i < EPT; ++i) {
-            const unsigned u = x + i * stride;
-            const unsigned n = coprime ? (A * (u % B) + B * (u % A)) % H : u / A + B * (u % A);
-            reg[i] = tile[n * pitch + f];
+            for (unsigned i = 0; i < EPT; ++i)
+                reg[i] = tile[base + i * step];
+        } else {
+#pragma unroll
+            for (unsigned i = 0; i < EPT; ++i) {
+                const unsigned u = x + i * stride;
+                const unsigned n = coprime ? (A * (u % B) + B * (u % A)) % H : u / A + B * (u % A);
+                reg[i] = tile[n * pitch + f];
+            }
         }
     }
 };
