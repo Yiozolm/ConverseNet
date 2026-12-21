@@ -63,8 +63,8 @@ __global__ void transfer(const float4 *__restrict__ r, const float4 *__restrict_
 //   tab[kbc, v] = {S_c, A_1, D_1, ..., A_c, D_c}, c = kh / 2,
 //   A_k = S_{c-k} + S_{c+k},  D_k = (Im(S_{c-k} - S_{c+k}), Re(S_{c+k} - S_{c-k})),
 //   twid[u] = exp(-2 pi i u / H).
-// When tab_lo / twid_lo are non-null, writes exact IEEE-754 low-half residuals
-// for adaptive ~48-bit cancellation refinement in eval_taps_df64_stream.
+// Evaluated directly by center row and symmetric row pairs (center - k, center + k)
+// so horizontal twiddles are shared per pair without a thread-local S_a[7] array.
 __global__ void tap_tables_kernel(const float *__restrict__ weight,
                                   float2 *__restrict__ tab,
                                   float2 *__restrict__ twid,
@@ -92,26 +92,29 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
     const long long v = i % half, kbc = i / half;
     const long long c = kbc % channels, kb = kbc / channels;
     const long long center = kh / 2;
-    Complex sa[7];
-    for (long long a = 0; a < kh; ++a) {
-        const float *row =
-            weight + ((kb * kernel_channels + (kernel_channels == 1 ? 0 : c)) * kh + a) * kw;
-        Complex sum{{0.f, 0.f}, {0.f, 0.f}};
+    const long long k_base = (kb * kernel_channels + (kernel_channels == 1 ? 0 : c)) * kh;
+    float2 *out = tab + i * kh;
+    for (long long k = 0; k <= center; ++k) {
+        const float *row_lo = weight + (k_base + (center - k)) * kw;
+        const float *row_hi = weight + (k_base + (center + k)) * kw;
+        Complex sum_lo{{0.f, 0.f}, {0.f, 0.f}};
+        Complex sum_hi{{0.f, 0.f}, {0.f, 0.f}};
         for (long long b = 0; b < kw; ++b) {
             const long long m = (v * (b - kw / 2)) % W;
-            sum = multiply_add({{row[b], 0.f}, {0.f, 0.f}},
-                               twiddle(m < 0 ? m + W : m, W), sum);
+            const Complex tw = twiddle(m < 0 ? m + W : m, W);
+            sum_lo = multiply_add({{row_lo[b], 0.f}, {0.f, 0.f}}, tw, sum_lo);
+            if (k > 0) {
+                sum_hi = multiply_add({{row_hi[b], 0.f}, {0.f, 0.f}}, tw, sum_hi);
+            }
         }
-        sa[a] = sum;
-    }
-    float2 *out = tab + i * kh;
-    out[0] = make_float2(rounded(sa[center].re), rounded(sa[center].im));
-    for (long long k = 1; k <= center; ++k) {
-        const long long lo = center - k, hi = center + k;
-        out[2 * k - 1] = make_float2(rounded(add(sa[lo].re, sa[hi].re)),
-                                     rounded(add(sa[lo].im, sa[hi].im)));
-        out[2 * k] = make_float2(rounded(add(sa[lo].im, neg(sa[hi].im))),
-                                 rounded(add(sa[hi].re, neg(sa[lo].re))));
+        if (k == 0) {
+            out[0] = make_float2(rounded(sum_lo.re), rounded(sum_lo.im));
+        } else {
+            out[2 * k - 1] = make_float2(rounded(add(sum_lo.re, sum_hi.re)),
+                                         rounded(add(sum_lo.im, sum_hi.im)));
+            out[2 * k] = make_float2(rounded(add(sum_lo.im, neg(sum_hi.im))),
+                                     rounded(add(sum_hi.re, neg(sum_lo.re))));
+        }
     }
 }
 
