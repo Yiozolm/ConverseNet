@@ -39,7 +39,6 @@ using converse2d::polyphase_common::eval_phase_h_df64;
 using converse2d::polyphase_common::fill_stage_attrs;
 
 __device__ __forceinline__ float2 df_mul(float2 a, float2 b) { return converse2d::math::pair_mul(a, b); }
-__device__ __forceinline__ float2 df_div(float2 a, float2 b) { return converse2d::math::pair_div(a, b); }
 
 __device__ __forceinline__ float lam_f32_from_bias(float b_val, float eps_hi, float eps_lo) {
     const float2 sig = sigmoid_m9_df64(b_val);
@@ -1496,7 +1495,6 @@ __global__ void poly_train_form2b_bwd_t1_kernel(
 #ifdef CONVERSE2D_WITH_CUFFTDX
 
 namespace dx = converse2d::dx;
-constexpr unsigned ARCH = converse2d::polyphase_common::kArch;
 using converse2d::polyphase_common::ColCfg;
 using converse2d::polyphase_common::MakeColFFT;
 

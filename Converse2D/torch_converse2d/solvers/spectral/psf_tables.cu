@@ -22,7 +22,6 @@
 namespace {
 using Pair = converse2d::math::Df64;
 using Complex = converse2d::math::Df64Complex;
-__device__ __forceinline__ Pair two_sum(float a, float b) { return converse2d::math::df_two_sum(a, b); }
 __device__ __forceinline__ Pair add(Pair a, Pair b) { return converse2d::math::df_add(a, b); }
 __device__ __forceinline__ Pair neg(Pair a) { return converse2d::math::df_neg(a); }
 __device__ __forceinline__ Pair mul(Pair a, Pair b) { return converse2d::math::df_mul(a, b); }
@@ -31,7 +30,6 @@ __device__ __forceinline__ float rounded(Pair a) { return converse2d::math::df_r
 __device__ __forceinline__ Complex multiply_add(Complex a, Complex b, Complex c) {
     return converse2d::math::df_cmul_add(a, b, c);
 }
-__device__ __forceinline__ float4 pack(Complex a) { return converse2d::math::df_pack(a); }
 __device__ __forceinline__ Complex unpack(float4 a) { return converse2d::math::df_unpack(a); }
 __device__ __forceinline__ Complex twiddle(long long m, long long n) {
     return converse2d::math::df_twiddle_neg(m, n);

@@ -533,7 +533,6 @@ cudaError_t launch_local_t(
 #ifdef CONVERSE2D_WITH_CUFFTDX
 
 namespace dx = converse2d::dx;
-constexpr unsigned ARCH = converse2d::polyphase_common::kArch;
 using converse2d::polyphase_common::RowCfg;
 using converse2d::polyphase_common::ColCfg;
 using converse2d::polyphase_common::kPolyRowFolded;
@@ -720,7 +719,6 @@ __global__ void poly_build_transfer_kernel(
         //   eps_hat_f1(w) = kappa_rms(w) * eps_LR(H, W) + kappa_add(w) * u32 + delta_dft_f64(w)
         //   eps_hat_hr(w) = (l1_k * u_df48) / (gx(w) * (d_hat(w) + lam))
         constexpr double kU32 = 5.9604644775390625e-8;     // 2^-24 (IEEE-754 binary32)
-        constexpr double kUdf48 = 3.552713678800501e-15;   // 2^-48 (two-component df64)
         constexpr double kU64 = 1.1102230246251565e-16;    // 2^-53 (IEEE-754 binary64)
         const double inv_s = 1.0 / static_cast<double>(S);
         const double inv_s2 = inv_s * inv_s;
