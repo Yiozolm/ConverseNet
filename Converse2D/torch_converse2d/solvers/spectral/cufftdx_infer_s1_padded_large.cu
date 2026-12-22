@@ -339,25 +339,47 @@ half_c2c_padded_rows(const void* x, void* out, SpecT* spectrum, float* scales,
             }
         }
         __syncthreads();
+        auto inv_unpack = [&](unsigned idx, unsigned m, float2 wn) {
+            const float2 xm = z_row[m];
+            const float2 xk = z_row[M - m];
+            const float two_er = xm.x + xk.x;
+            const float two_ei = xm.y - xk.y;
+            const float dr = xm.x - xk.x;
+            const float di = xm.y + xk.y;
+            const float cs = wn.x, sn = -wn.y;
+            const float two_or = fmaf(cs, dr, -sn * di);
+            const float two_oi = fmaf(cs, di, sn * dr);
+            reg[idx] = C{two_er - two_oi, two_ei + two_or};
+        };
+        if constexpr (M % 2u == 0u && EPT_M % 2u == 0u) {
+            // Quarter-period identity for W = 2*M divisible by 4:
+            // exp(-2*pi*i*(m + M/2)/W) = -i * exp(-2*pi*i*m/W) = (Im w_m, -Re w_m).
+            constexpr unsigned Q = EPT_M / 2u;
 #pragma unroll
-        for (unsigned i = 0; i < EPT_M; ++i) {
-            const unsigned m = tx + i * STRIDE;
-            if (m == 0u) {
-                const float x0 = z_row[0].x;
-                const float xm = z_row[M].x;
-                reg[i] = C{x0 + xm, x0 - xm};
-            } else {
-                const float2 xm = z_row[m];
-                const float2 xk = z_row[M - m];
-                const float two_er = xm.x + xk.x;
-                const float two_ei = xm.y - xk.y;
-                const float dr = xm.x - xk.x;
-                const float di = xm.y + xk.y;
-                const float2 wn = half_row_twiddle_neg<W>(m); // (cos, -sin) -> conj is (wn.x, -wn.y)
-                const float cs = wn.x, sn = -wn.y;
-                const float two_or = fmaf(cs, dr, -sn * di);
-                const float two_oi = fmaf(cs, di, sn * dr);
-                reg[i] = C{two_er - two_oi, two_ei + two_or};
+            for (unsigned i = 0; i < Q; ++i) {
+                const unsigned m = tx + i * STRIDE;
+                if (m == 0u) {
+                    const float x0 = z_row[0].x;
+                    const float xm = z_row[M].x;
+                    reg[0] = C{x0 + xm, x0 - xm};
+                    inv_unpack(Q, M / 2u, half_row_twiddle_neg<W>(M / 2u));
+                } else {
+                    const float2 wn = half_row_twiddle_neg<W>(m);
+                    inv_unpack(i, m, wn);
+                    inv_unpack(i + Q, m + M / 2u, make_float2(wn.y, -wn.x));
+                }
+            }
+        } else {
+#pragma unroll
+            for (unsigned i = 0; i < EPT_M; ++i) {
+                const unsigned m = tx + i * STRIDE;
+                if (m == 0u) {
+                    const float x0 = z_row[0].x;
+                    const float xm = z_row[M].x;
+                    reg[i] = C{x0 + xm, x0 - xm};
+                } else {
+                    inv_unpack(i, m, half_row_twiddle_neg<W>(m));
+                }
             }
         }
         __syncthreads();
@@ -388,28 +410,53 @@ half_c2c_padded_rows(const void* x, void* out, SpecT* spectrum, float* scales,
         __syncthreads();
 
         float2 out_bins[EPT_OUT];
+        auto fwd_pack = [&](unsigned idx, unsigned v, float2 wn) {
+            const float2 zv = z_row[v];
+            const float2 zm = z_row[M - v];
+            const float er = 0.5f * (zv.x + zm.x);
+            const float ei = 0.5f * (zv.y - zm.y);
+            const float or_v = 0.5f * (zv.y + zm.y);
+            const float oi_v = -0.5f * (zv.x - zm.x);
+            out_bins[idx] = make_float2(
+                er + fmaf(wn.x, or_v, -wn.y * oi_v),
+                ei + fmaf(wn.x, oi_v, wn.y * or_v));
+        };
+        if constexpr (M % 2u == 0u && EPT_M % 2u == 0u) {
+            constexpr unsigned Q = EPT_M / 2u;
 #pragma unroll
-        for (unsigned j = 0; j < EPT_OUT; ++j) {
-            const unsigned v = tx + j * STRIDE;
-            if (v == 0u) {
+            for (unsigned j = 0; j < Q; ++j) {
+                const unsigned v = tx + j * STRIDE;
+                if (v == 0u) {
+                    const float2 z0 = z_row[0];
+                    out_bins[0] = make_float2(z0.x + z0.y, 0.f);
+                    fwd_pack(Q, M / 2u, half_row_twiddle_neg<W>(M / 2u));
+                } else {
+                    const float2 wn = half_row_twiddle_neg<W>(v);
+                    fwd_pack(j, v, wn);
+                    fwd_pack(j + Q, v + M / 2u, make_float2(wn.y, -wn.x));
+                }
+            }
+            if (tx == 0u) {
                 const float2 z0 = z_row[0];
-                out_bins[j] = make_float2(z0.x + z0.y, 0.f);
-            } else if (v == M) {
-                const float2 z0 = z_row[0];
-                out_bins[j] = make_float2(z0.x - z0.y, 0.f);
-            } else if (v < M) {
-                const float2 zv = z_row[v];
-                const float2 zm = z_row[M - v];
-                const float er = 0.5f * (zv.x + zm.x);
-                const float ei = 0.5f * (zv.y - zm.y);
-                const float or_v = 0.5f * (zv.y + zm.y);
-                const float oi_v = -0.5f * (zv.x - zm.x);
-                const float2 wn = half_row_twiddle_neg<W>(v);
-                out_bins[j] = make_float2(
-                    er + fmaf(wn.x, or_v, -wn.y * oi_v),
-                    ei + fmaf(wn.x, oi_v, wn.y * or_v));
+                out_bins[EPT_M] = make_float2(z0.x - z0.y, 0.f);
             } else {
-                out_bins[j] = make_float2(0.f, 0.f);
+                out_bins[EPT_M] = make_float2(0.f, 0.f);
+            }
+        } else {
+#pragma unroll
+            for (unsigned j = 0; j < EPT_OUT; ++j) {
+                const unsigned v = tx + j * STRIDE;
+                if (v == 0u) {
+                    const float2 z0 = z_row[0];
+                    out_bins[j] = make_float2(z0.x + z0.y, 0.f);
+                } else if (v == M) {
+                    const float2 z0 = z_row[0];
+                    out_bins[j] = make_float2(z0.x - z0.y, 0.f);
+                } else if (v < M) {
+                    fwd_pack(j, v, half_row_twiddle_neg<W>(v));
+                } else {
+                    out_bins[j] = make_float2(0.f, 0.f);
+                }
             }
         }
         float inv_scale = 1.f;
