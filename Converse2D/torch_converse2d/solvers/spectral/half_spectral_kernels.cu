@@ -1,4 +1,5 @@
 #include "half_training.h"
+#include "train_ops.cuh"
 #include "../../math/fp32_math.cuh"
 #include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
@@ -86,23 +87,54 @@ __global__ void half_s1_backward_planes_kernel(
 
     Z<T> gk_acc(0, 0);
     double gd_acc = 0.0;
-    for (int b = first; b < last; ++b) {
-        const int64_t i = (int64_t(b) * C + c) * HW + offset;
-        const Z<T> grad = g[i];
-        const Z<T> r = (filt * grad) / denom;
-        if (gy)
-            gy[i] = r;
-        if (gp) {
-            const Z<T> gp_val = grad - cj(filt) * r;
-            gp[i] = shared ? (r + gp_val) : gp_val;
+    if (shared && !gy) {
+        const T inv_d = T(1) / denom;
+        const T c_re = s1_shared_cre(filt.real(), filt.imag());
+        const T ar = c_re * inv_d, ai = filt.imag() * inv_d;
+        double m_re = 0.0, m_im = 0.0;
+        for (int b = first; b < last; ++b) {
+            const int64_t i = (int64_t(b) * C + c) * HW + offset;
+            const Z<T> grad = g[i];
+            if (gp) {
+                gp[i] = Z<T>(grad.real() + (ar * grad.real() - ai * grad.imag()),
+                             grad.imag() + (ar * grad.imag() + ai * grad.real()));
+            }
+            if (gk_row || gd_row) {
+                const Z<T> yv = y[i];
+                m_re += static_cast<double>(grad.real()) * static_cast<double>(yv.real()) +
+                        static_cast<double>(grad.imag()) * static_cast<double>(yv.imag());
+                m_im += static_cast<double>(grad.real()) * static_cast<double>(yv.imag()) -
+                        static_cast<double>(grad.imag()) * static_cast<double>(yv.real());
+            }
         }
         if (gk_row || gd_row) {
-            const Z<T> pr = p[i];
-            const Z<T> q = (y[i] - filt * pr) / denom;
-            const T gd_val = -(cj(r) * q).real();
-            gd_acc += static_cast<double>(gd_val);
-            if (gk_row)
-                gk_acc += cj(grad) * q - cj(pr) * r + filt * (T(2) * gd_val);
+            T gd_val = T(0), gkr = T(0), gki = T(0);
+            s1_shared_param_grads(filt.real(), filt.imag(), c_re, inv_d,
+                                  static_cast<T>(m_re) * inv_d,
+                                  static_cast<T>(m_im) * inv_d,
+                                  gk_row != nullptr, gd_val, gkr, gki);
+            gd_acc = static_cast<double>(gd_val);
+            gk_acc = Z<T>(gkr, gki);
+        }
+    } else {
+        for (int b = first; b < last; ++b) {
+            const int64_t i = (int64_t(b) * C + c) * HW + offset;
+            const Z<T> grad = g[i];
+            const Z<T> r = (filt * grad) / denom;
+            if (gy)
+                gy[i] = r;
+            if (gp) {
+                const Z<T> gp_val = grad - cj(filt) * r;
+                gp[i] = shared ? (r + gp_val) : gp_val;
+            }
+            if (gk_row || gd_row) {
+                const Z<T> pr = p[i];
+                const Z<T> q = (y[i] - filt * pr) / denom;
+                const T gd_val = -(cj(r) * q).real();
+                gd_acc += static_cast<double>(gd_val);
+                if (gk_row)
+                    gk_acc += cj(grad) * q - cj(pr) * r + filt * (T(2) * gd_val);
+            }
         }
     }
     if (gk_row)
@@ -940,36 +972,36 @@ __global__ void s1_shared_taps_bwd_inplace_kernel(
                 ? __ldg(&fb_exact[(fb_plane * H + u) * wh + v])
                 : converse2d::taps_detail::eval_taps<KH>(ctab, t1);
             const float denom = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
+            const float inv_d = __fdiv_rn(1.0f, denom);
             float gkr_sum = 0.f, gki_sum = 0.f;
+            double m_re = 0.0, m_im = 0.0;
 
             for (int64_t b = first_b; b < last_b; ++b) {
                 const int64_t idx = (b * C + c) * plane_stride + u * wh + v;
                 const float2 u_val = u_spec[idx];
                 const float2 g_tilde = f2_scale(u_val, inv_hw);
-                const float2 r_tilde = f2_div_scalar(f2_mul(kv, g_tilde), denom);
                 if (need_x) {
-                    const float2 kcr = f2_cmul_conj_a(kv, r_tilde);
-                    u_spec[idx] = make_float2(r_tilde.x + (g_tilde.x - kcr.x),
-                                              r_tilde.y + (g_tilde.y - kcr.y));
+                    u_spec[idx] = s1_shared_vjp_full_f32(
+                        kv.x, kv.y, lam, inv_d, g_tilde.x, g_tilde.y);
                 }
                 if (need_k || need_b) {
                     const float2 y_uv = __ldg(y_spec + idx);
-                    const float2 ky = f2_mul(kv, y_uv);
-                    const float2 q = f2_div_scalar(f2_sub(y_uv, ky), denom);
-                    const float2 r = f2_scale(r_tilde, mult);
-                    const float gd = -fmaf(r.x, q.x, r.y * q.y);
-                    if (need_b)
-                        gd_sum += static_cast<double>(gd);
-                    if (need_k) {
-                        const float2 g = f2_scale(g_tilde, mult);
-                        gkr_sum += fmaf(2.0f * gd, kv.x,
-                                        fmaf(g.x, q.x, g.y * q.y) -
-                                            fmaf(y_uv.x, r.x, y_uv.y * r.y));
-                        gki_sum += fmaf(2.0f * gd, kv.y,
-                                        fmaf(g.x, q.y, -g.y * q.x) -
-                                            fmaf(y_uv.x, r.y, -y_uv.y * r.x));
-                    }
+                    const double gx = g_tilde.x, gy = g_tilde.y;
+                    const double yx = y_uv.x, yy = y_uv.y;
+                    m_re = __fma_rn(gx, yx, __fma_rn(gy, yy, m_re));
+                    m_im = __fma_rn(gx, yy, __fma_rn(-gy, yx, m_im));
                 }
+            }
+            if (need_k || need_b) {
+                const float c_re = s1_shared_cre(kv.x, kv.y);
+                const float s_md = __fmul_rn(mult, inv_d);
+                const float mpr = __fmul_rn(static_cast<float>(m_re), s_md);
+                const float mpi = __fmul_rn(static_cast<float>(m_im), s_md);
+                float gd = 0.f;
+                s1_shared_param_grads(kv.x, kv.y, c_re, inv_d, mpr, mpi,
+                                      need_k, gd, gkr_sum, gki_sum);
+                if (need_b)
+                    gd_sum += static_cast<double>(gd);
             }
             if (need_k) {
                 gt_acc[0].x += gkr_sum;
@@ -1073,29 +1105,61 @@ __global__ void spatial_s1_bwd_planes_kernel(
         const int64_t first = (KB == 1) ? 0 : kb;
         const int64_t last = (KB == 1) ? B : (kb + 1);
         float2 gk_acc = make_float2(0.f, 0.f);
-
-        for (int64_t b = first; b < last; ++b) {
-            const int64_t i = (b * C + c) * HW + offset;
-            const float2 g_tilde = f2_scale(__ldg(u_grad + i), inv_hw);
-            const float2 r_tilde = f2_div_scalar(f2_mul(filt, g_tilde), denom);
-            if (gy)
-                gy[i] = r_tilde;
-            if (gp) {
-                const float2 gp_val = f2_sub(g_tilde, f2_cmul_conj_a(filt, r_tilde));
-                gp[i] = shared ? f2_add(r_tilde, gp_val) : gp_val;
+        if (shared && !gy) {
+            const float inv_d = __fdiv_rn(1.0f, denom);
+            const float c_re = s1_shared_cre(filt.x, filt.y);
+            double m_re = 0.0, m_im = 0.0;
+            for (int64_t b = first; b < last; ++b) {
+                const int64_t i = (b * C + c) * HW + offset;
+                const float2 g_tilde = f2_scale(__ldg(u_grad + i), inv_hw);
+                if (gp) {
+                    const float2 res = s1_shared_vjp_res_f32(
+                        c_re, filt.y, inv_d, g_tilde.x, g_tilde.y);
+                    gp[i] = make_float2(__fadd_rn(g_tilde.x, res.x),
+                                        __fadd_rn(g_tilde.y, res.y));
+                }
+                if (gk_row || need_b) {
+                    const float2 yv = __ldg(y + i);
+                    const double gx = g_tilde.x, gy = g_tilde.y;
+                    const double yx = yv.x, yy = yv.y;
+                    m_re = __fma_rn(gx, yx, __fma_rn(gy, yy, m_re));
+                    m_im = __fma_rn(gx, yy, __fma_rn(-gy, yx, m_im));
+                }
             }
             if (gk_row || need_b) {
-                const float2 pr = __ldg(p + i);
-                const float2 q = f2_div_scalar(f2_sub(__ldg(y + i), f2_mul(filt, pr)), denom);
-                const float gd_val = -fmaf(r_tilde.x, q.x, r_tilde.y * q.y);
+                float gd_val = 0.f;
+                s1_shared_param_grads(
+                    filt.x, filt.y, c_re, inv_d,
+                    __fmul_rn(static_cast<float>(m_re), inv_d),
+                    __fmul_rn(static_cast<float>(m_im), inv_d),
+                    gk_row != nullptr, gd_val, gk_acc.x, gk_acc.y);
                 if (need_b)
-                    gd_acc += static_cast<double>(gd_val) * mult;
-                if (gk_row) {
-                    const float2 term = f2_add(
-                        f2_sub(f2_cmul_conj_a(g_tilde, q),
-                               f2_cmul_conj_a(pr, r_tilde)),
-                        f2_scale(filt, 2.0f * gd_val));
-                    gk_acc = f2_add(gk_acc, term);
+                    gd_acc = static_cast<double>(gd_val) * mult;
+            }
+        } else {
+            for (int64_t b = first; b < last; ++b) {
+                const int64_t i = (b * C + c) * HW + offset;
+                const float2 g_tilde = f2_scale(__ldg(u_grad + i), inv_hw);
+                const float2 r_tilde = f2_div_scalar(f2_mul(filt, g_tilde), denom);
+                if (gy)
+                    gy[i] = r_tilde;
+                if (gp) {
+                    const float2 gp_val = f2_sub(g_tilde, f2_cmul_conj_a(filt, r_tilde));
+                    gp[i] = shared ? f2_add(r_tilde, gp_val) : gp_val;
+                }
+                if (gk_row || need_b) {
+                    const float2 pr = __ldg(p + i);
+                    const float2 q = f2_div_scalar(f2_sub(__ldg(y + i), f2_mul(filt, pr)), denom);
+                    const float gd_val = -fmaf(r_tilde.x, q.x, r_tilde.y * q.y);
+                    if (need_b)
+                        gd_acc += static_cast<double>(gd_val) * mult;
+                    if (gk_row) {
+                        const float2 term = f2_add(
+                            f2_sub(f2_cmul_conj_a(g_tilde, q),
+                                   f2_cmul_conj_a(pr, r_tilde)),
+                            f2_scale(filt, 2.0f * gd_val));
+                        gk_acc = f2_add(gk_acc, term);
+                    }
                 }
             }
         }

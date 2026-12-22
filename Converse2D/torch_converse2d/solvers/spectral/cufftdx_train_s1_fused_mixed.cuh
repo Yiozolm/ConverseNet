@@ -466,35 +466,21 @@ __device__ __forceinline__ void
                         : eval_taps<KH>(ctab_smem, t1);
                     const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                     const float inv_d = 1.0f / d;
-                    const C u_val = reg[i];
-                    const C g_tilde{u_val.x * inv_hw, u_val.y * inv_hw};
-                    const C kg{fmaf(kv.x, g_tilde.x, -kv.y * g_tilde.y),
-                               fmaf(kv.x, g_tilde.y, kv.y * g_tilde.x)};
-                    const C r_tilde{kg.x * inv_d, kg.y * inv_d};
-                    const C kcr{fmaf(kv.x, r_tilde.x, kv.y * r_tilde.y),
-                                fmaf(kv.x, r_tilde.y, -kv.y * r_tilde.x)};
-                    reg[i] = C{r_tilde.x + (g_tilde.x - kcr.x),
-                               r_tilde.y + (g_tilde.y - kcr.y)};
+                    const C g_tilde{reg[i].x * inv_hw, reg[i].y * inv_hw};
 
                     if (need_k || need_b) {
                         const C y_uv = y_col[u * y_stride];
-                        const C ky{fmaf(kv.x, y_uv.x, -kv.y * y_uv.y),
-                                   fmaf(kv.x, y_uv.y, kv.y * y_uv.x)};
-                        const C q{(y_uv.x - ky.x) * inv_d, (y_uv.y - ky.y) * inv_d};
-                        const C r{r_tilde.x * mult, r_tilde.y * mult};
-                        const float gd = -fmaf(r.x, q.x, r.y * q.y);
+                        const float c_re = s1_shared_cre(kv.x, kv.y);
+                        const float s_md = __fmul_rn(mult, inv_d);
+                        const float mpr = __fmul_rn(
+                            __fmaf_rn(g_tilde.x, y_uv.x, __fmul_rn(g_tilde.y, y_uv.y)), s_md);
+                        const float mpi = __fmul_rn(
+                            __fmaf_rn(g_tilde.x, y_uv.y, -__fmul_rn(g_tilde.y, y_uv.x)), s_md);
+                        float gd = 0.f, gkr = 0.f, gki = 0.f;
+                        s1_shared_param_grads(kv.x, kv.y, c_re, inv_d, mpr, mpi, need_k, gd, gkr, gki);
                         if (need_b)
                             converse2d::two_sum_f32(gd_hi, gd_lo, gd);
                         if (need_k) {
-                            const C g{g_tilde.x * mult, g_tilde.y * mult};
-                            const float gkr = fmaf(
-                                2.0f * gd, kv.x,
-                                fmaf(g.x, q.x, g.y * q.y) -
-                                    fmaf(y_uv.x, r.x, y_uv.y * r.y));
-                            const float gki = fmaf(
-                                2.0f * gd, kv.y,
-                                fmaf(g.x, q.y, -g.y * q.x) -
-                                    fmaf(y_uv.x, r.y, -y_uv.y * r.x));
                             if constexpr (smem_gt) {
                                 accumulate_tap_gradient_ptr<KH>(s_gt + (j * TX + t) * KH, t1, gkr, gki);
                             } else {
@@ -502,6 +488,10 @@ __device__ __forceinline__ void
                             }
                         }
                     }
+
+                    const float2 gy = s1_shared_vjp_full_f32(
+                        kv.x, kv.y, lam, inv_d, g_tilde.x, g_tilde.y);
+                    reg[i] = C{gy.x, gy.y};
                 }
             }
         }

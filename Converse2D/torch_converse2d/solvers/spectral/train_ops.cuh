@@ -114,4 +114,58 @@ __device__ __forceinline__ void accumulate_tap_gradient(float2 (&gt)[KH],
     accumulate_tap_gradient_ptr<KH>(static_cast<float2 *>(gt), t, gr, gi);
 }
 
+// --- S2: Sterbenz-stabilized closed-form s=1 shared-prior (X0 = Y) backward ---
+// Evaluates Re(conj(K) * (1 - K)) = kx * (1 - kx) - ky^2 without intermediate
+// |K|^2 rounding cancellation near K -> 1 + 0i, and eliminates cross-terms in
+// (gd, gk) via M' = (mult / D) * conj(g_tilde) * y.
+__device__ __forceinline__ float s1_shared_cre(float kx, float ky) {
+    return __fmaf_rn(kx, __fsub_rn(1.0f, kx), -__fmul_rn(ky, ky));
+}
+
+__device__ __forceinline__ double s1_shared_cre(double kx, double ky) {
+    return __fma_rn(kx, __dsub_rn(1.0, kx), -__dmul_rn(ky, ky));
+}
+
+__device__ __forceinline__ float2 s1_shared_vjp_full_f32(
+    float kx, float ky, float lam, float inv_d, float gx, float gy) {
+    const float br = __fmul_rn(__fadd_rn(lam, kx), inv_d);
+    const float bi = __fmul_rn(ky, inv_d);
+    return make_float2(__fmaf_rn(br, gx, -__fmul_rn(bi, gy)),
+                       __fmaf_rn(br, gy, __fmul_rn(bi, gx)));
+}
+
+__device__ __forceinline__ float2 s1_shared_vjp_res_f32(
+    float c_re, float ky, float inv_d, float gx, float gy) {
+    const float ar = __fmul_rn(c_re, inv_d);
+    const float ai = __fmul_rn(ky, inv_d);
+    return make_float2(__fmaf_rn(ar, gx, -__fmul_rn(ai, gy)),
+                       __fmaf_rn(ar, gy, __fmul_rn(ai, gx)));
+}
+
+__device__ __forceinline__ void s1_shared_param_grads(
+    float kx, float ky, float c_re, float inv_d,
+    float mpr, float mpi, bool want_k,
+    float &gd, float &gkr, float &gki) {
+    gd = -__fmul_rn(__fmaf_rn(c_re, mpr, __fmul_rn(ky, mpi)), inv_d);
+    if (want_k) {
+        const float two_gd = __fadd_rn(gd, gd);
+        const float one_m_2kx = __fmaf_rn(-2.0f, kx, 1.0f);
+        gkr = __fmaf_rn(two_gd, kx, __fmul_rn(one_m_2kx, mpr));
+        gki = __fmaf_rn(two_gd, ky, __fmaf_rn(-2.0f * ky, mpr, mpi));
+    }
+}
+
+__device__ __forceinline__ void s1_shared_param_grads(
+    double kx, double ky, double c_re, double inv_d,
+    double mpr, double mpi, bool want_k,
+    double &gd, double &gkr, double &gki) {
+    gd = -__dmul_rn(__fma_rn(c_re, mpr, __dmul_rn(ky, mpi)), inv_d);
+    if (want_k) {
+        const double two_gd = __dadd_rn(gd, gd);
+        const double one_m_2kx = __fma_rn(-2.0, kx, 1.0);
+        gkr = __fma_rn(two_gd, kx, __dmul_rn(one_m_2kx, mpr));
+        gki = __fma_rn(two_gd, ky, __fma_rn(-2.0 * ky, mpr, mpi));
+    }
+}
+
 } // namespace converse2d::half_training

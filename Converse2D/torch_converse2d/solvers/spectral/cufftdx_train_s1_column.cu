@@ -342,33 +342,27 @@ col_s1_train_bwd_kernel(ColumnArgs a) {
                     : dx::eval_taps<KH>(ctab, t);
                 const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                 const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};
-                const C kg{fmaf(kv.x, g.x, -kv.y * g.y), fmaf(kv.x, g.y, kv.y * g.x)};
-                const C rt{kg.x * inv_d, kg.y * inv_d};
-                // The g term of rt + (g - conj(kv) * rt) bypasses the column
-                // FFTs, as in forward. Carry only (1 - conj(kv)) * rt.
-                const float one_minus_k = 1.0f - kv.x;
-                reg[i] = C{fmaf(one_minus_k, rt.x, -kv.y * rt.y),
-                           fmaf(one_minus_k, rt.y, kv.y * rt.x)};
+                const float c_re = s1_shared_cre(kv.x, kv.y);
                 if (yp) {
                     const C y = Dual ? y_tile[u * P::PADF + f_lane]
                                      : yp[static_cast<size_t>(u) * a.pitch + v];
-                    const C ky{fmaf(kv.x, y.x, -kv.y * y.y), fmaf(kv.x, y.y, kv.y * y.x)};
-                    const C q{(y.x - ky.x) * inv_d, (y.y - ky.y) * inv_d};
-                    const C r{rt.x * mult, rt.y * mult};
-                    const float gd = -fmaf(r.x, q.x, r.y * q.y);
+                    const float s_md = __fmul_rn(mult, inv_d);
+                    const float mpr = __fmul_rn(
+                        __fmaf_rn(g.x, y.x, __fmul_rn(g.y, y.y)), s_md);
+                    const float mpi = __fmul_rn(
+                        __fmaf_rn(g.x, y.y, -__fmul_rn(g.y, y.x)), s_md);
+                    float gd = 0.f, gr = 0.f, gi = 0.f;
+                    s1_shared_param_grads(kv.x, kv.y, c_re, inv_d, mpr, mpi,
+                                          a.grad_tab != nullptr, gd, gr, gi);
                     if (a.grad_lam)
                         converse2d::two_sum_f32(gd_hi, gd_lo, gd);
-                    if (a.grad_tab) {
-                        const C gm{g.x * mult, g.y * mult};
-                        const float gr = fmaf(2.0f * gd, kv.x,
-                                              fmaf(gm.x, q.x, gm.y * q.y) -
-                                              fmaf(y.x, r.x, y.y * r.y));
-                        const float gi = fmaf(2.0f * gd, kv.y,
-                                              fmaf(gm.x, q.y, -gm.y * q.x) -
-                                              fmaf(y.x, r.y, -y.y * r.x));
+                    if (a.grad_tab)
                         accumulate_tap_gradient(gt_acc, t, gr, gi);
-                    }
                 }
+                // The g term of rt + (g - conj(kv) * rt) bypasses the column
+                // FFTs, as in forward. Carry only (1 - conj(kv)) * rt = ((c_re + i*kv.y)/d) * g.
+                const float2 res = s1_shared_vjp_res_f32(c_re, kv.y, inv_d, g.x, g.y);
+                reg[i] = C{res.x, res.y};
             }
         }
         if (yp)
@@ -598,29 +592,24 @@ __global__ void __launch_bounds__(P::threads, 1)
                     : dx::eval_taps<KH>(ctab, tw);
                 const float inv_d = 1.0f / fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
                 const C g{reg[i].x * a.inv_hw, reg[i].y * a.inv_hw};
-                const C kg{fmaf(kv.x, g.x, -kv.y * g.y), fmaf(kv.x, g.y, kv.y * g.x)};
-                const C rt{kg.x * inv_d, kg.y * inv_d};
-                const C kcr{fmaf(kv.x, rt.x, kv.y * rt.y), fmaf(kv.x, rt.y, -kv.y * rt.x)};
-                reg[i] = C{rt.x + (g.x - kcr.x), rt.y + (g.y - kcr.y)};
                 if (has_y) {
                     const C y = tma::tma_c_cref<P::SWIZZLE, F>(y_tile, u_row, f_lane);
-                    const C ky{fmaf(kv.x, y.x, -kv.y * y.y), fmaf(kv.x, y.y, kv.y * y.x)};
-                    const C q{(y.x - ky.x) * inv_d, (y.y - ky.y) * inv_d};
-                    const C r{rt.x * mult, rt.y * mult};
-                    const float gd = -fmaf(r.x, q.x, r.y * q.y);
+                    const float c_re = s1_shared_cre(kv.x, kv.y);
+                    const float s_md = __fmul_rn(mult, inv_d);
+                    const float mpr = __fmul_rn(
+                        __fmaf_rn(g.x, y.x, __fmul_rn(g.y, y.y)), s_md);
+                    const float mpi = __fmul_rn(
+                        __fmaf_rn(g.x, y.y, -__fmul_rn(g.y, y.x)), s_md);
+                    float gd = 0.f, gr = 0.f, gi = 0.f;
+                    s1_shared_param_grads(kv.x, kv.y, c_re, inv_d, mpr, mpi,
+                                          a.grad_tab != nullptr, gd, gr, gi);
                     if (a.grad_lam)
                         converse2d::two_sum_f32(gd_hi, gd_lo, gd);
-                    if (a.grad_tab) {
-                        const C gm{g.x * mult, g.y * mult};
-                        const float gr = fmaf(2.0f * gd, kv.x,
-                                              fmaf(gm.x, q.x, gm.y * q.y) -
-                                              fmaf(y.x, r.x, y.y * r.y));
-                        const float gi = fmaf(2.0f * gd, kv.y,
-                                              fmaf(gm.x, q.y, -gm.y * q.x) -
-                                              fmaf(y.x, r.y, -y.y * r.x));
+                    if (a.grad_tab)
                         accumulate_tap_gradient(gt_acc, tw, gr, gi);
-                    }
                 }
+                const float2 gy = s1_shared_vjp_full_f32(kv.x, kv.y, lam, inv_d, g.x, g.y);
+                reg[i] = C{gy.x, gy.y};
             }
         }
         if (has_y)
