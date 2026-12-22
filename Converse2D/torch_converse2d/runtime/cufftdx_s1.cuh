@@ -448,35 +448,46 @@ __device__ __forceinline__ void apply_taps_column(
 #pragma unroll
     for (int k = 0; k < KH; ++k)
         ctab_local[k] = ctab[k];
-    auto apply_one = [&](unsigned idx, float2 tw) {
-        const float2 fb = eval_taps<KH>(ctab_local, tw);
+    auto apply_fb = [&](unsigned idx, float2 fb) {
         const float power = fmaf(fb.x, fb.x, fb.y * fb.y);
         const float inv_den = __fdiv_rn(1.0f, power + lam);
         const float gr = fmaf(fb.x - power, inv_den, 1.0f) * inv_hw;
         const float gi = (-fb.y * inv_den) * inv_hw;
         reg[idx] = cmul(reg[idx], C{gr, gi});
     };
-    if constexpr (EPT % 4 == 0 && H % 4 == 0) {
+    if constexpr (EPT % 4 == 0 && H % 4 == 0 && KH >= 5) {
+        constexpr unsigned Q = EPT / 4;
+#pragma unroll
+        for (unsigned i = 0; i < Q; ++i) {
+            float2 fb0, fb1, fb2, fb3;
+            taps_detail::eval_taps_quad<KH>(
+                ctab_local, __ldg(&twid[tx + i * STRIDE]), fb0, fb1, fb2, fb3);
+            apply_fb(i, fb0);
+            apply_fb(i + Q, fb1);
+            apply_fb(i + 2 * Q, fb2);
+            apply_fb(i + 3 * Q, fb3);
+        }
+    } else if constexpr (EPT % 4 == 0 && H % 4 == 0) {
         constexpr unsigned Q = EPT / 4;
 #pragma unroll
         for (unsigned i = 0; i < Q; ++i) {
             const float2 t0 = __ldg(&twid[tx + i * STRIDE]);
-            apply_one(i, t0);
-            apply_one(i + Q, make_float2(t0.y, -t0.x));
-            apply_one(i + 2 * Q, make_float2(-t0.x, -t0.y));
-            apply_one(i + 3 * Q, make_float2(-t0.y, t0.x));
+            apply_fb(i, eval_taps<KH>(ctab_local, t0));
+            apply_fb(i + Q, eval_taps<KH>(ctab_local, make_float2(t0.y, -t0.x)));
+            apply_fb(i + 2 * Q, eval_taps<KH>(ctab_local, make_float2(-t0.x, -t0.y)));
+            apply_fb(i + 3 * Q, eval_taps<KH>(ctab_local, make_float2(-t0.y, t0.x)));
         }
     } else if constexpr (EPT % 2 == 0 && H % 2 == 0) {
         constexpr unsigned Q = EPT / 2;
 #pragma unroll
         for (unsigned i = 0; i < Q; ++i) {
             const float2 t0 = __ldg(&twid[tx + i * STRIDE]);
-            apply_one(i, t0);
-            apply_one(i + Q, make_float2(-t0.x, -t0.y));
+            apply_fb(i, eval_taps<KH>(ctab_local, t0));
+            apply_fb(i + Q, eval_taps<KH>(ctab_local, make_float2(-t0.x, -t0.y)));
         }
     } else {
         for (unsigned i = 0; i < EPT; ++i)
-            apply_one(i, __ldg(&twid[tx + i * STRIDE]));
+            apply_fb(i, eval_taps<KH>(ctab_local, __ldg(&twid[tx + i * STRIDE])));
     }
 }
 

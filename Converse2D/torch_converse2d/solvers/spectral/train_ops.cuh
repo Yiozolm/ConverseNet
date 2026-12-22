@@ -114,6 +114,45 @@ __device__ __forceinline__ void accumulate_tap_gradient(float2 (&gt)[KH],
     accumulate_tap_gradient_ptr<KH>(static_cast<float2 *>(gt), t, gr, gi);
 }
 
+// Transpose quarter-turn Chebyshev butterfly (S5): folds 4 quadrant tap gradients
+// g0..g3 at t^{(0)}=(c1,s1), t^{(1)}=(s1,-c1), t^{(2)}=(-c1,-s1), t^{(3)}=(-s1,c1)
+// in one shared harmonic evaluation (40 ops vs 80 ops for KH = 7).
+template <int KH>
+__device__ __forceinline__ void accumulate_tap_gradient_quad_ptr(
+    float2 *gt, float2 t0, float2 g0, float2 g1, float2 g2, float2 g3) {
+    static_assert(KH >= 7, "transpose quarter-turn butterfly requires KH >= 7");
+    const float2 p0 = make_float2(g0.x + g2.x, g0.y + g2.y);
+    const float2 p1 = make_float2(g1.x + g3.x, g1.y + g3.y);
+    const float2 d0 = make_float2(g0.x - g2.x, g0.y - g2.y);
+    const float2 d1 = make_float2(g1.x - g3.x, g1.y - g3.y);
+    gt[0].x += p0.x + p1.x;
+    gt[0].y += p0.y + p1.y;
+    gt[1].x = fmaf(t0.y, d1.x, fmaf(t0.x, d0.x, gt[1].x));
+    gt[1].y = fmaf(t0.y, d1.y, fmaf(t0.x, d0.y, gt[1].y));
+    gt[2].x = fmaf(-t0.x, d1.x, fmaf(t0.y, d0.x, gt[2].x));
+    gt[2].y = fmaf(-t0.x, d1.y, fmaf(t0.y, d0.y, gt[2].y));
+    const float two_cx = 2.0f * t0.x;
+    const float c2 = fmaf(two_cx, t0.x, -1.0f);
+    const float s2 = two_cx * t0.y;
+    const float2 te = make_float2(p0.x - p1.x, p0.y - p1.y);
+    gt[3].x = fmaf(c2, te.x, gt[3].x);
+    gt[3].y = fmaf(c2, te.y, gt[3].y);
+    gt[4].x = fmaf(s2, te.x, gt[4].x);
+    gt[4].y = fmaf(s2, te.y, gt[4].y);
+    const float c3 = fmaf(two_cx, c2, -t0.x);
+    const float s3 = fmaf(two_cx, s2, -t0.y);
+    gt[5].x = fmaf(-s3, d1.x, fmaf(c3, d0.x, gt[5].x));
+    gt[5].y = fmaf(-s3, d1.y, fmaf(c3, d0.y, gt[5].y));
+    gt[6].x = fmaf(c3, d1.x, fmaf(s3, d0.x, gt[6].x));
+    gt[6].y = fmaf(c3, d1.y, fmaf(s3, d0.y, gt[6].y));
+}
+
+template <int KH>
+__device__ __forceinline__ void accumulate_tap_gradient_quad(
+    float2 (&gt)[KH], float2 t0, float2 g0, float2 g1, float2 g2, float2 g3) {
+    accumulate_tap_gradient_quad_ptr<KH>(static_cast<float2 *>(gt), t0, g0, g1, g2, g3);
+}
+
 // --- S2: Sterbenz-stabilized closed-form s=1 shared-prior (X0 = Y) backward ---
 // Evaluates Re(conj(K) * (1 - K)) = kx * (1 - kx) - ky^2 without intermediate
 // |K|^2 rounding cancellation near K -> 1 + 0i, and eliminates cross-terms in

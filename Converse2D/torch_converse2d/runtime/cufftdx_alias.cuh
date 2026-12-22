@@ -138,29 +138,29 @@ __device__ __forceinline__ void alias_spectral_solve(
     float2 fb_reg[EPT];
     float2 fy_reg[NEAREST ? K_SUB : 1];
     if (active) {
-        float2 tw_reg[EPT];
-        if constexpr (EPT % 4u == 0u && HS % 4u == 0u) {
-            constexpr unsigned Q = EPT / 4u;
+        constexpr bool kQuadSym = (EPT % 4u == 0u && HS % 4u == 0u);
+        constexpr unsigned Q = kQuadSym ? (EPT / 4u) : 1u;
+        float2 tw_store[(NEAREST ? (kQuadSym ? Q : EPT) : 1u)];
+        if constexpr (NEAREST) {
+            if constexpr (kQuadSym) {
 #pragma unroll
-            for (unsigned i = 0; i < Q; ++i) {
-                const float2 t0 = stwid[tx + i * P::TX];
-                tw_reg[i] = t0;
-                tw_reg[i + Q] = make_float2(t0.y, -t0.x);
-                tw_reg[i + 2u * Q] = make_float2(-t0.x, -t0.y);
-                tw_reg[i + 3u * Q] = make_float2(-t0.y, t0.x);
-            }
-        } else if constexpr (EPT % 2u == 0u && HS % 2u == 0u) {
-            constexpr unsigned Q = EPT / 2u;
+                for (unsigned i = 0; i < Q; ++i)
+                    tw_store[i] = stwid[tx + i * P::TX];
+            } else if constexpr (EPT % 2u == 0u && HS % 2u == 0u) {
+                constexpr unsigned H2 = EPT / 2u;
 #pragma unroll
-            for (unsigned i = 0; i < Q; ++i) {
-                const float2 t0 = stwid[tx + i * P::TX];
-                tw_reg[i] = t0;
-                tw_reg[i + Q] = make_float2(-t0.x, -t0.y);
+                for (unsigned i = 0; i < H2; ++i) {
+                    const float2 t0 = stwid[tx + i * P::TX];
+                    tw_store[i] = t0;
+                    tw_store[i + H2] = make_float2(-t0.x, -t0.y);
+                }
+            } else {
+#pragma unroll
+                for (unsigned i = 0; i < EPT; ++i)
+                    tw_store[i] = stwid[tx + i * P::TX];
             }
         } else {
-#pragma unroll
-            for (unsigned i = 0; i < EPT; ++i)
-                tw_reg[i] = stwid[tx + i * P::TX];
+            (void)tw_store;
         }
         const bool use_fb = (a.fb_exact != nullptr) &&
                             (a.needs_df64 == nullptr || __ldg(a.needs_df64) != 0);
@@ -190,9 +190,38 @@ __device__ __forceinline__ void alias_spectral_solve(
 #pragma unroll
             for (int k = 0; k < KH; ++k)
                 ctab_local[k] = stab[f_lane * KH + k];
+            if constexpr (kQuadSym && KH >= 5) {
 #pragma unroll
-            for (unsigned i = 0; i < EPT; ++i)
-                fb_reg[i] = eval_taps<KH>(ctab_local, tw_reg[i]);
+                for (unsigned i = 0; i < Q; ++i) {
+                    const float2 t0 = NEAREST ? tw_store[i] : stwid[tx + i * P::TX];
+                    taps_detail::eval_taps_quad<KH>(
+                        ctab_local, t0,
+                        fb_reg[i], fb_reg[i + Q], fb_reg[i + 2u * Q], fb_reg[i + 3u * Q]);
+                }
+            } else if constexpr (kQuadSym) {
+#pragma unroll
+                for (unsigned i = 0; i < Q; ++i) {
+                    const float2 t0 = NEAREST ? tw_store[i] : stwid[tx + i * P::TX];
+                    fb_reg[i] = eval_taps<KH>(ctab_local, t0);
+                    fb_reg[i + Q] = eval_taps<KH>(ctab_local, make_float2(t0.y, -t0.x));
+                    fb_reg[i + 2u * Q] = eval_taps<KH>(ctab_local, make_float2(-t0.x, -t0.y));
+                    fb_reg[i + 3u * Q] = eval_taps<KH>(ctab_local, make_float2(-t0.y, t0.x));
+                }
+            } else if constexpr (!NEAREST && EPT % 2u == 0u && HS % 2u == 0u) {
+                constexpr unsigned H2 = EPT / 2u;
+#pragma unroll
+                for (unsigned i = 0; i < H2; ++i) {
+                    const float2 t0 = stwid[tx + i * P::TX];
+                    fb_reg[i] = eval_taps<KH>(ctab_local, t0);
+                    fb_reg[i + H2] = eval_taps<KH>(ctab_local, make_float2(-t0.x, -t0.y));
+                }
+            } else {
+#pragma unroll
+                for (unsigned i = 0; i < EPT; ++i) {
+                    const float2 tw = NEAREST ? tw_store[i] : stwid[tx + i * P::TX];
+                    fb_reg[i] = eval_taps<KH>(ctab_local, tw);
+                }
+            }
         }
 #pragma unroll
         for (unsigned m = 0; m < K_SUB; ++m) {
@@ -205,7 +234,10 @@ __device__ __forceinline__ void alias_spectral_solve(
             for (unsigned di = 0; di < S; ++di) {
                 const unsigned idx = m + di * K_SUB;
                 if constexpr (NEAREST) {
-                    const auto u = taps_detail::nearest_repeat_factor<S>(tw_reg[idx]);
+                    const float2 tw_idx = kQuadSym
+                        ? taps_detail::quad_rotate_twiddle(tw_store[idx % Q], idx / Q)
+                        : tw_store[idx];
+                    const auto u = taps_detail::nearest_repeat_factor<S>(tw_idx);
                     const auto p = cmul(fy_reg[m], cmul(u, suz[f_lane]));
                     reg[idx] = C{p.x, p.y};
                 }

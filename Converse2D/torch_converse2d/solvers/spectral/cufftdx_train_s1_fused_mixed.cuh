@@ -187,13 +187,36 @@ __device__ __forceinline__ void
                 ctab_local[m] = stab[j * KH + m];
         }
         const float lam = __ldg(lamv + chan);
-#pragma unroll
-        for (unsigned i = 0; i < ColF::elements_per_thread; ++i) {
-            const float2 fb = __builtin_expect(fb_col != nullptr, 0)
-                ? __ldg(&fb_col[t + i * TX])
-                : eval_taps<KH>(ctab_local, sym_twid_mixed<P>(stwid, t, i));
+        auto apply_fwd = [&](unsigned idx, float2 fb) {
             const float r = inv_hw / fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, lam));
-            reg[i] = dx::cmul(reg[i], C{(lam + fb.x) * r, -fb.y * r});
+            reg[idx] = dx::cmul(reg[idx], C{(lam + fb.x) * r, -fb.y * r});
+        };
+        if constexpr (P::TURNS == 4u && KH >= 5) {
+            constexpr unsigned Q = P::EPT_C / 4u;
+#pragma unroll
+            for (unsigned r_idx = 0; r_idx < Q; ++r_idx) {
+                float2 fb_q[4];
+                if (__builtin_expect(fb_col != nullptr, 0)) {
+#pragma unroll
+                    for (unsigned q_idx = 0; q_idx < 4u; ++q_idx)
+                        fb_q[q_idx] = __ldg(&fb_col[t + (r_idx + q_idx * Q) * TX]);
+                } else {
+                    taps_detail::eval_taps_quad<KH>(
+                        ctab_local, stwid[t + r_idx * TX],
+                        fb_q[0], fb_q[1], fb_q[2], fb_q[3]);
+                }
+#pragma unroll
+                for (unsigned q_idx = 0; q_idx < 4u; ++q_idx)
+                    apply_fwd(r_idx + q_idx * Q, fb_q[q_idx]);
+            }
+        } else {
+#pragma unroll
+            for (unsigned i = 0; i < ColF::elements_per_thread; ++i) {
+                const float2 fb = __builtin_expect(fb_col != nullptr, 0)
+                    ? __ldg(&fb_col[t + i * TX])
+                    : eval_taps<KH>(ctab_local, sym_twid_mixed<P>(stwid, t, i));
+                apply_fwd(i, fb);
+            }
         }
     }
     ColI().execute(reg, work);
@@ -449,49 +472,99 @@ __device__ __forceinline__ void
 #pragma unroll
             for (unsigned r_idx = 0; r_idx < P::EPT_C / P::TURNS; ++r_idx) {
                 const float2 tw0 = stwid[t + r_idx * TX];
+                if constexpr (P::TURNS == 4u && KH >= 7) {
+                    constexpr unsigned Q = P::EPT_C / 4u;
+                    float2 fb_q[4];
+                    if (__builtin_expect(fb_col != nullptr, 0)) {
 #pragma unroll
-                for (unsigned q_idx = 0; q_idx < P::TURNS; ++q_idx) {
-                    const unsigned i = r_idx + q_idx * (P::EPT_C / P::TURNS);
-                    const unsigned u = t + i * TX;
-                    float2 t1 = tw0;
-                    if constexpr (P::TURNS == 4u) {
-                        if (q_idx == 1u) t1 = make_float2(tw0.y, -tw0.x);
-                        else if (q_idx == 2u) t1 = make_float2(-tw0.x, -tw0.y);
-                        else if (q_idx == 3u) t1 = make_float2(-tw0.y, tw0.x);
-                    } else if constexpr (P::TURNS == 2u) {
-                        if (q_idx == 1u) t1 = make_float2(-tw0.x, -tw0.y);
+                        for (unsigned q_idx = 0; q_idx < 4u; ++q_idx)
+                            fb_q[q_idx] = __ldg(&fb_col[t + (r_idx + q_idx * Q) * TX]);
+                    } else {
+                        taps_detail::eval_taps_quad<KH>(
+                            ctab_smem, tw0, fb_q[0], fb_q[1], fb_q[2], fb_q[3]);
                     }
-                    const float2 kv = __builtin_expect(fb_col != nullptr, 0)
-                        ? __ldg(&fb_col[u])
-                        : eval_taps<KH>(ctab_smem, t1);
-                    const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
-                    const float inv_d = 1.0f / d;
-                    const C g_tilde{reg[i].x * inv_hw, reg[i].y * inv_hw};
-
-                    if (need_k || need_b) {
-                        const C y_uv = y_col[u * y_stride];
-                        const float c_re = s1_shared_cre(kv.x, kv.y);
-                        const float s_md = __fmul_rn(mult, inv_d);
-                        const float mpr = __fmul_rn(
-                            __fmaf_rn(g_tilde.x, y_uv.x, __fmul_rn(g_tilde.y, y_uv.y)), s_md);
-                        const float mpi = __fmul_rn(
-                            __fmaf_rn(g_tilde.x, y_uv.y, -__fmul_rn(g_tilde.y, y_uv.x)), s_md);
-                        float gd = 0.f, gkr = 0.f, gki = 0.f;
-                        s1_shared_param_grads(kv.x, kv.y, c_re, inv_d, mpr, mpi, need_k, gd, gkr, gki);
-                        if (need_b)
-                            converse2d::two_sum_f32(gd_hi, gd_lo, gd);
-                        if (need_k) {
-                            if constexpr (smem_gt) {
-                                accumulate_tap_gradient_ptr<KH>(s_gt + (j * TX + t) * KH, t1, gkr, gki);
-                            } else {
-                                accumulate_tap_gradient<KH>(gt_acc, t1, gkr, gki);
-                            }
+                    float2 g_q[4];
+#pragma unroll
+                    for (unsigned q_idx = 0; q_idx < 4u; ++q_idx) {
+                        const unsigned i = r_idx + q_idx * Q;
+                        const unsigned u = t + i * TX;
+                        const float2 kv = fb_q[q_idx];
+                        const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
+                        const float inv_d = 1.0f / d;
+                        const C g_tilde{reg[i].x * inv_hw, reg[i].y * inv_hw};
+                        float gkr = 0.f, gki = 0.f;
+                        if (need_k || need_b) {
+                            const C y_uv = y_col[u * y_stride];
+                            const float c_re = s1_shared_cre(kv.x, kv.y);
+                            const float s_md = __fmul_rn(mult, inv_d);
+                            const float mpr = __fmul_rn(
+                                __fmaf_rn(g_tilde.x, y_uv.x, __fmul_rn(g_tilde.y, y_uv.y)), s_md);
+                            const float mpi = __fmul_rn(
+                                __fmaf_rn(g_tilde.x, y_uv.y, -__fmul_rn(g_tilde.y, y_uv.x)), s_md);
+                            float gd = 0.f;
+                            s1_shared_param_grads(kv.x, kv.y, c_re, inv_d, mpr, mpi, need_k, gd, gkr, gki);
+                            if (need_b)
+                                converse2d::two_sum_f32(gd_hi, gd_lo, gd);
+                        }
+                        g_q[q_idx] = make_float2(gkr, gki);
+                        const float2 gy = s1_shared_vjp_full_f32(
+                            kv.x, kv.y, lam, inv_d, g_tilde.x, g_tilde.y);
+                        reg[i] = C{gy.x, gy.y};
+                    }
+                    if (need_k) {
+                        if constexpr (smem_gt) {
+                            accumulate_tap_gradient_quad_ptr<KH>(
+                                s_gt + (j * TX + t) * KH, tw0, g_q[0], g_q[1], g_q[2], g_q[3]);
+                        } else {
+                            accumulate_tap_gradient_quad<KH>(
+                                gt_acc, tw0, g_q[0], g_q[1], g_q[2], g_q[3]);
                         }
                     }
+                } else {
+#pragma unroll
+                    for (unsigned q_idx = 0; q_idx < P::TURNS; ++q_idx) {
+                        const unsigned i = r_idx + q_idx * (P::EPT_C / P::TURNS);
+                        const unsigned u = t + i * TX;
+                        float2 t1 = tw0;
+                        if constexpr (P::TURNS == 4u) {
+                            if (q_idx == 1u) t1 = make_float2(tw0.y, -tw0.x);
+                            else if (q_idx == 2u) t1 = make_float2(-tw0.x, -tw0.y);
+                            else if (q_idx == 3u) t1 = make_float2(-tw0.y, tw0.x);
+                        } else if constexpr (P::TURNS == 2u) {
+                            if (q_idx == 1u) t1 = make_float2(-tw0.x, -tw0.y);
+                        }
+                        const float2 kv = __builtin_expect(fb_col != nullptr, 0)
+                            ? __ldg(&fb_col[u])
+                            : eval_taps<KH>(ctab_smem, t1);
+                        const float d = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, lam));
+                        const float inv_d = 1.0f / d;
+                        const C g_tilde{reg[i].x * inv_hw, reg[i].y * inv_hw};
 
-                    const float2 gy = s1_shared_vjp_full_f32(
-                        kv.x, kv.y, lam, inv_d, g_tilde.x, g_tilde.y);
-                    reg[i] = C{gy.x, gy.y};
+                        if (need_k || need_b) {
+                            const C y_uv = y_col[u * y_stride];
+                            const float c_re = s1_shared_cre(kv.x, kv.y);
+                            const float s_md = __fmul_rn(mult, inv_d);
+                            const float mpr = __fmul_rn(
+                                __fmaf_rn(g_tilde.x, y_uv.x, __fmul_rn(g_tilde.y, y_uv.y)), s_md);
+                            const float mpi = __fmul_rn(
+                                __fmaf_rn(g_tilde.x, y_uv.y, -__fmul_rn(g_tilde.y, y_uv.x)), s_md);
+                            float gd = 0.f, gkr = 0.f, gki = 0.f;
+                            s1_shared_param_grads(kv.x, kv.y, c_re, inv_d, mpr, mpi, need_k, gd, gkr, gki);
+                            if (need_b)
+                                converse2d::two_sum_f32(gd_hi, gd_lo, gd);
+                            if (need_k) {
+                                if constexpr (smem_gt) {
+                                    accumulate_tap_gradient_ptr<KH>(s_gt + (j * TX + t) * KH, t1, gkr, gki);
+                                } else {
+                                    accumulate_tap_gradient<KH>(gt_acc, t1, gkr, gki);
+                                }
+                            }
+                        }
+
+                        const float2 gy = s1_shared_vjp_full_f32(
+                            kv.x, kv.y, lam, inv_d, g_tilde.x, g_tilde.y);
+                        reg[i] = C{gy.x, gy.y};
+                    }
                 }
             }
         }

@@ -131,6 +131,53 @@ __device__ __forceinline__ float2 eval_taps(const float2 *ctab, float2 t1) {
     return make_float2(fr, fi);
 }
 
+__device__ __forceinline__ float2 quad_rotate_twiddle(float2 t0, unsigned q) {
+    if (q == 0u)
+        return t0;
+    if (q == 1u)
+        return make_float2(t0.y, -t0.x);
+    if (q == 2u)
+        return make_float2(-t0.x, -t0.y);
+    return make_float2(-t0.y, t0.x);
+}
+
+// Quarter-turn Chebyshev even/odd harmonic butterfly (S5): evaluates FB at
+// t^{(0)} = (c1, s1), t^{(1)} = (s1, -c1), t^{(2)} = (-c1, -s1), t^{(3)} = (-s1, c1)
+// simultaneously by sharing (c2, s2), (c3, s3), even sums E_{0,1}, and odd sums O_{0,1}.
+template <int KH>
+__device__ __forceinline__ void eval_taps_quad(
+    const float2 *ctab, float2 t0,
+    float2 &fb0, float2 &fb1, float2 &fb2, float2 &fb3) {
+    static_assert(KH >= 5, "quarter-turn harmonic butterfly requires KH >= 5");
+    float2 e0 = ctab[0], e1 = ctab[0];
+    const float2 a1 = ctab[1], d1 = ctab[2];
+    float o0r = fmaf(t0.y, d1.x, t0.x * a1.x);
+    float o0i = fmaf(t0.y, d1.y, t0.x * a1.y);
+    float o1r = fmaf(-t0.x, d1.x, t0.y * a1.x);
+    float o1i = fmaf(-t0.x, d1.y, t0.y * a1.y);
+    const float two_cx = 2.0f * t0.x;
+    const float c2 = fmaf(two_cx, t0.x, -1.0f);
+    const float s2 = two_cx * t0.y;
+    const float2 a2 = ctab[3], d2 = ctab[4];
+    const float t2r = fmaf(s2, d2.x, c2 * a2.x);
+    const float t2i = fmaf(s2, d2.y, c2 * a2.y);
+    e0 = make_float2(e0.x + t2r, e0.y + t2i);
+    e1 = make_float2(e1.x - t2r, e1.y - t2i);
+    if constexpr (KH >= 7) {
+        const float c3 = fmaf(two_cx, c2, -t0.x);
+        const float s3 = fmaf(two_cx, s2, -t0.y);
+        const float2 a3 = ctab[5], d3 = ctab[6];
+        o0r = fmaf(s3, d3.x, fmaf(c3, a3.x, o0r));
+        o0i = fmaf(s3, d3.y, fmaf(c3, a3.y, o0i));
+        o1r = fmaf(c3, d3.x, fmaf(-s3, a3.x, o1r));
+        o1i = fmaf(c3, d3.y, fmaf(-s3, a3.y, o1i));
+    }
+    fb0 = make_float2(e0.x + o0r, e0.y + o0i);
+    fb1 = make_float2(e1.x + o1r, e1.y + o1i);
+    fb2 = make_float2(e0.x - o0r, e0.y - o0i);
+    fb3 = make_float2(e1.x - o1r, e1.y - o1i);
+}
+
 // Unified pure-FP32 double-float (~48-bit mantissa) primitives from core/compensated_math.cuh.
 using math::Df64;
 using math::df_quick_two_sum;
