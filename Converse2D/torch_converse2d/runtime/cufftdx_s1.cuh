@@ -209,22 +209,35 @@ struct FactorizedColumnFFT {
         __syncthreads();
 
         // Cooley--Tukey uses n = b + B*a and a cross-factor twiddle.
-        // Coprime factors use n = (A*b + B*a) mod H, which removes the twiddle.
+        // Coprime factors use n = (A*b + B*a) mod H, which removes the twiddle;
+        // since A*b < H, B*a < H, and col < pitch, (A*b + B*a)*pitch + col < 2*H*pitch
+        // wraps with a single pitched subtract without integer division.
         for (unsigned first = tid; first < B * F; first += lanes) {
             const unsigned b = first / F, col = first % F;
             value_type data[First::storage_size];
+            if constexpr (coprime) {
+                constexpr unsigned HP = H * pitch;
+                const unsigned base = (A * b) * pitch + col;
 #pragma unroll
-            for (unsigned a = 0; a < A; ++a) {
-                const unsigned n = coprime ? (A * b + B * a) % H : b + B * a;
-                data[a] = tile[n * pitch + col];
-            }
-            First().execute(data, smem);
+                for (unsigned a = 0; a < A; ++a) {
+                    const unsigned delta = (B * a) * pitch;
+                    const unsigned idx = base + delta;
+                    data[a] = tile[(a == 0u || idx < HP) ? idx : (idx - HP)];
+                }
+                First().execute(data, smem);
 #pragma unroll
-            for (unsigned k = 0; k < A; ++k) {
-                const unsigned n = coprime ? (A * b + B * k) % H : b + B * k;
-                if constexpr (coprime) {
-                    tile[n * pitch + col] = data[k];
-                } else {
+                for (unsigned k = 0; k < A; ++k) {
+                    const unsigned delta = (B * k) * pitch;
+                    const unsigned idx = base + delta;
+                    tile[(k == 0u || idx < HP) ? idx : (idx - HP)] = data[k];
+                }
+            } else {
+#pragma unroll
+                for (unsigned a = 0; a < A; ++a)
+                    data[a] = tile[(b + B * a) * pitch + col];
+                First().execute(data, smem);
+#pragma unroll
+                for (unsigned k = 0; k < A; ++k) {
                     // Keep the trigonometric argument in [-pi/4, pi/4].
                     constexpr int height = H;
                     const int phase = 4 * static_cast<int>(b * k);
@@ -243,7 +256,7 @@ struct FactorizedColumnFFT {
                     }
                     if constexpr (Dir == cufftdx::fft_direction::forward)
                         sn = -sn;
-                    tile[n * pitch + col] = cmul(data[k], value_type{cs, sn});
+                    tile[(b + B * k) * pitch + col] = cmul(data[k], value_type{cs, sn});
                 }
             }
         }
@@ -254,20 +267,46 @@ struct FactorizedColumnFFT {
         for (unsigned second = tid; second < A * F; second += lanes) {
             const unsigned k = second / F, col = second % F;
             value_type data[Second::storage_size];
+            if constexpr (coprime) {
+                constexpr unsigned HP = H * pitch;
+                const unsigned base = (B * k) * pitch + col;
 #pragma unroll
-            for (unsigned b = 0; b < B; ++b) {
-                const unsigned n = coprime ? (A * b + B * k) % H : b + B * k;
-                data[b] = tile[n * pitch + col];
-            }
-            Second().execute(data, smem);
+                for (unsigned b = 0; b < B; ++b) {
+                    const unsigned delta = (A * b) * pitch;
+                    const unsigned idx = base + delta;
+                    data[b] = tile[(b == 0u || idx < HP) ? idx : (idx - HP)];
+                }
+                Second().execute(data, smem);
 #pragma unroll
-            for (unsigned q = 0; q < B; ++q) {
-                const unsigned n = coprime ? (A * q + B * k) % H : q + B * k;
-                tile[n * pitch + col] = data[q];
+                for (unsigned q = 0; q < B; ++q) {
+                    const unsigned delta = (A * q) * pitch;
+                    const unsigned idx = base + delta;
+                    tile[(q == 0u || idx < HP) ? idx : (idx - HP)] = data[q];
+                }
+            } else {
+#pragma unroll
+                for (unsigned b = 0; b < B; ++b)
+                    data[b] = tile[(b + B * k) * pitch + col];
+                Second().execute(data, smem);
+#pragma unroll
+                for (unsigned q = 0; q < B; ++q)
+                    tile[(q + B * k) * pitch + col] = data[q];
             }
         }
         __syncthreads();
-        if constexpr (!coprime && (stride % A == 0)) {
+        if constexpr (coprime) {
+            // Good--Thomas CRT identity: (A*(u % B) + B*(u % A)) % H == ((A + B)*u) % H.
+            // Final readback has no subsequent FFT stage, so constant-offset single-wrap
+            // maximizes load ILP without cross-stage CSE register pinning.
+            constexpr unsigned HP = H * pitch;
+            const unsigned base = (((A + B) * x) % H) * pitch + f;
+#pragma unroll
+            for (unsigned i = 0; i < EPT; ++i) {
+                const unsigned delta = (((A + B) * (i * stride)) % H) * pitch;
+                const unsigned idx = base + delta;
+                reg[i] = tile[(i == 0u || idx < HP) ? idx : (idx - HP)];
+            }
+        } else if constexpr (stride % A == 0) {
             // Since x < stride and stride is a multiple of A, u = x + i * stride
             // has invariant u % A = x % A and linear u / A = x / A + i * (stride / A).
             // Hoisting base avoids CSE pinning EPT=24 separate SMEM indices across
@@ -281,8 +320,7 @@ struct FactorizedColumnFFT {
 #pragma unroll
             for (unsigned i = 0; i < EPT; ++i) {
                 const unsigned u = x + i * stride;
-                const unsigned n = coprime ? (A * (u % B) + B * (u % A)) % H : u / A + B * (u % A);
-                reg[i] = tile[n * pitch + f];
+                reg[i] = tile[(u / A + B * (u % A)) * pitch + f];
             }
         }
     }
