@@ -905,7 +905,8 @@ __global__ void poly_col_form2b_cold_kernel(
                     si = pair_add(si, h_im);
                     dh = pair_add(dh, pair_add(df_mul(h_re, h_re), df_mul(h_im, h_im)));
                 }
-                const float2 nr = pair_sub(make_float2(1.0f, 0.0f), sr);
+                const auto nr_df = converse2d::math::df_add_f(1.0f, {-sr.x, -sr.y});
+                const float2 nr = make_float2(nr_df.hi, nr_df.lo);
                 const float2 ni = make_float2(-si.x, -si.y);
                 const float2 dn = pair_add(dh, lam);
                 const float2 gr = df_div(nr, dn);

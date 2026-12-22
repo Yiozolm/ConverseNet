@@ -71,13 +71,28 @@ __device__ __forceinline__ Df64 df_mul(Df64 a, Df64 b) {
     return df_quick_two_sum(p.hi, e);
 }
 
+__device__ __forceinline__ Df64 df_mul_f(Df64 a, float b) {
+    const Df64 p = df_two_prod(a.hi, b);
+    return df_quick_two_sum(p.hi, __fmaf_rn(a.lo, b, p.lo));
+}
+
+__device__ __forceinline__ Df64 df_add_f(float a, Df64 b) {
+    const Df64 s = df_two_sum(a, b.hi);
+    return df_quick_two_sum(s.hi, __fadd_rn(s.lo, b.lo));
+}
+
+__device__ __forceinline__ float df_add_f_round(float a, Df64 b) {
+    const Df64 s = df_two_sum(a, b.hi);
+    return __fadd_rn(s.hi, __fadd_rn(s.lo, b.lo));
+}
+
 __device__ __forceinline__ Df64 df_fma(Df64 a, Df64 b, Df64 c) {
     return df_add(c, df_mul(a, b));
 }
 
 __device__ __forceinline__ Df64 df_div(Df64 a, Df64 b) {
     const float q1 = __fdiv_rn(a.hi, b.hi);
-    const Df64 r = df_add(a, df_neg(df_mul(b, Df64{q1, 0.f})));
+    const Df64 r = df_add(a, df_neg(df_mul_f(b, q1)));
     return df_quick_two_sum(q1, __fdiv_rn(r.hi, b.hi));
 }
 
@@ -195,7 +210,7 @@ __device__ __forceinline__ float2 pair_mul(float2 a, float2 b) {
 
 __device__ __forceinline__ float2 pair_div(float2 a, float2 b) {
     const float q1 = __fdiv_rn(a.x, b.x);
-    const float2 rem = pair_sub(a, pair_mul(make_float2(q1, 0.0f), b));
+    const float2 rem = pair_sub(a, pair_mul_f(b, q1));
     const float q2 = __fdiv_rn(rem.x, b.x);
     return two_sum(q1, q2);
 }

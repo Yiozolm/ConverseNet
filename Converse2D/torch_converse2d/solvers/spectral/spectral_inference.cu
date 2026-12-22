@@ -797,13 +797,10 @@ __device__ __forceinline__ c10::complex<float>
 df_apply_conj_mul(c10::complex<float> prior, c10::complex<float> filter,
                   converse2d::math::Df64Complex q) {
     using namespace converse2d::math;
-    const Df64 fr{filter.real(), 0.f};
-    const Df64 fi{filter.imag(), 0.f};
-    const Df64 cr = df_add(df_mul(fr, q.re), df_mul(fi, q.im));
-    const Df64 ci = df_sub(df_mul(fr, q.im), df_mul(fi, q.re));
-    const Df64 out_r = df_add(Df64{prior.real(), 0.f}, cr);
-    const Df64 out_i = df_add(Df64{prior.imag(), 0.f}, ci);
-    return {df_round(out_r), df_round(out_i)};
+    const float fr = filter.real(), fi = filter.imag();
+    const Df64 cr = df_add(df_mul_f(q.re, fr), df_mul_f(q.im, fi));
+    const Df64 ci = df_sub(df_mul_f(q.im, fr), df_mul_f(q.re, fi));
+    return {df_add_f_round(prior.real(), cr), df_add_f_round(prior.imag(), ci)};
 }
 
 template <typename I>
@@ -847,8 +844,8 @@ __global__ void correction_scale_one_df64(
     const float2 lam2 = __ldg(&lam_df[c]);
     const Df64 den = df_add(df_squared_norm_f(filter), Df64{lam2.x, lam2.y});
     const Df64Complex prod = df_cmul_ff(filter, prior);
-    const Df64 nr = df_sub(Df64{y.real(), 0.f}, prod.re);
-    const Df64 ni = df_sub(Df64{y.imag(), 0.f}, prod.im);
+    const Df64 nr = df_add_f(y.real(), df_neg(prod.re));
+    const Df64 ni = df_add_f(y.imag(), df_neg(prod.im));
     const Df64Complex q{df_div_safe(nr, den), df_div_safe(ni, den)};
     auto value = df_apply_conj_mul(prior, filter, q);
     if constexpr (SCALED)
@@ -900,36 +897,27 @@ __global__ void alias_solve_fused_df64(
     const float2 lam2 = __ldg(&lam_df[c]);
     const Df64 den = df_add(df_mul(power_sum, inv_s2), Df64{lam2.x, lam2.y});
     const z fyi = fy[i];
-    const Df64 nr = df_sub(Df64{fyi.real(), 0.f}, df_mul(sum.re, inv_s2));
-    const Df64 ni = df_sub(Df64{fyi.imag(), 0.f}, df_mul(sum.im, inv_s2));
+    const Df64 nr = df_add_f(fyi.real(), df_neg(df_mul(sum.re, inv_s2)));
+    const Df64 ni = df_add_f(fyi.imag(), df_neg(df_mul(sum.im, inv_s2)));
     const Df64Complex q{df_div_safe(nr, den), df_div_safe(ni, den)};
-    const Df64Complex q_conj{q.re, df_neg(q.im)};
     const bool mirror_owner = w > 0 && 2 * w < W;
 #pragma unroll
     for (I di = 0; di < s; ++di) {
 #pragma unroll
         for (I dj = 0; dj < s; ++dj) {
             const I hh = h + di * H, ww = w + dj * W;
-            z prior, filter;
-            Df64Complex correction;
-            I index;
-            if (ww <= Ws / 2) {
-                prior = x0v[di * s + dj];
-                filter = fbv[di * s + dj];
-                correction = q;
-                index = (bc * Hs + hh) * hr_w + ww;
-            } else if (mirror_owner) {
-                prior = conjugate(x0v[di * s + dj]);
-                filter = conjugate(fbv[di * s + dj]);
-                correction = q_conj;
-                index = (bc * Hs + (Hs - hh) % Hs) * hr_w + (Ws - ww);
-            } else {
+            const bool in_half = ww <= Ws / 2;
+            if (!in_half && !mirror_owner)
                 continue;
-            }
-            z value = df_apply_conj_mul(prior, filter, correction);
+            z value = df_apply_conj_mul(x0v[di * s + dj], fbv[di * s + dj], q);
+            if (!in_half)
+                value = conjugate(value);
             if constexpr (SCALED)
                 value = {scale_rn(value.real(), output_scale),
                          scale_rn(value.imag(), output_scale)};
+            const I index = in_half
+                ? (bc * Hs + hh) * hr_w + ww
+                : (bc * Hs + (Hs - hh) % Hs) * hr_w + (Ws - ww);
             out[index] = value;
         }
     }
@@ -972,8 +960,8 @@ __global__ void alias_correction_df64(
     const float2 lam2 = __ldg(&lam_df[c]);
     const Df64 den = df_add(df_mul(power_sum, inv_s2), Df64{lam2.x, lam2.y});
     const auto fyi = fy[i];
-    const Df64 nr = df_sub(Df64{fyi.real(), 0.f}, df_mul(sum.re, inv_s2));
-    const Df64 ni = df_sub(Df64{fyi.imag(), 0.f}, df_mul(sum.im, inv_s2));
+    const Df64 nr = df_add_f(fyi.real(), df_neg(df_mul(sum.re, inv_s2)));
+    const Df64 ni = df_add_f(fyi.imag(), df_neg(df_mul(sum.im, inv_s2)));
     q_out[i] = df_pack(Df64Complex{df_div_safe(nr, den), df_div_safe(ni, den)});
 }
 

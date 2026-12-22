@@ -30,10 +30,7 @@ __device__ __forceinline__ Pair df_sub_fast(Pair a, Pair b) {
     return df_add_fast(a, converse2d::math::df_neg(b));
 }
 
-__device__ __forceinline__ Pair df_mul_f(Pair a, float b) {
-    const Pair p = converse2d::math::df_two_prod(a.hi, b);
-    return converse2d::math::df_quick_two_sum(p.hi, __fmaf_rn(a.lo, b, p.lo));
-}
+using converse2d::math::df_mul_f;
 
 // Combined vertical r[kh, H] and horizontal cw[kw, half] twiddle builder.
 // Hoists df_twiddle_neg out of column_sums_kernel so horizontal twiddles are

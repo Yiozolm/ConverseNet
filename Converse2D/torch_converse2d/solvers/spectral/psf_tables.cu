@@ -50,11 +50,12 @@ __global__ void transfer(const float4 *__restrict__ r, const float4 *__restrict_
     for (long long a = 0; a < kh; ++a)
         fb = multiply_add(unpack(r[a * H + u]), unpack(column[a * half]), fb);
     const Pair power = add(mul(fb.re, fb.re), mul(fb.im, fb.im));
-    const Pair denominator = add(power, Pair{lambda[kbc % channels], 0.f});
-    const Pair real = add(Pair{1.f, 0.f}, divide(add(fb.re, neg(power)), denominator));
+    const Pair denominator = converse2d::math::df_add_f(lambda[kbc % channels], power);
+    const Pair real = converse2d::math::df_add_f(1.f, divide(add(fb.re, neg(power)), denominator));
     const Pair imag = neg(divide(fb.im, denominator));
-    const Pair factor{scale, 0.f};
-    gt[i] = make_float2(rounded(mul(real, factor)), rounded(mul(imag, factor)));
+    gt[i] = make_float2(
+        rounded(converse2d::math::df_mul_f(real, scale)),
+        rounded(converse2d::math::df_mul_f(imag, scale)));
 }
 
 // Separable tap tables for on-chip H(u, v) recomputation (odd kh in {3, 5, 7},
