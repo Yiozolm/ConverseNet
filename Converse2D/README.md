@@ -1,6 +1,6 @@
 # Converse2D FP32
 
-> For mathematical derivations, the compact 6-layer directory layout (`math/`, `runtime/`, `planner/`, `solvers/`, `peripheral/`, `reference/`), the unified `Route B + Stage 2 + M1 + Two-Tier Cache + RC3b` numerical safety and caching policy, the hardware-aware cost model, sync inventory, and the 15-minute live debugging playbook, see [ARCHITECTURE.md](ARCHITECTURE.md).
+> For mathematical derivations, the compact 6-layer directory layout (`math/`, `runtime/`, `planner/`, `solvers/`, `peripheral/`, `reference/`), the unified `v2.1.0` (`Route B + Stage 2 + M1 + Two-Tier Cache + RC3b + Zero-Spill + Math Simplifications`) numerical safety and caching policy, the hardware-aware cost model, sync inventory, and the 15-minute live debugging playbook, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 By default, production inputs, weights, regularization parameters and outputs are
 `torch.float32`, and FFT spectra are `complex64`. Other tensor dtypes and historical v2–v6 variants
