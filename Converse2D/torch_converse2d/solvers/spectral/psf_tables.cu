@@ -95,17 +95,28 @@ __global__ void tap_tables_kernel(const float *__restrict__ weight,
     const long long center = kh / 2;
     const long long k_base = (kb * kernel_channels + (kernel_channels == 1 ? 0 : c)) * kh;
     float2 *out = tab + i * kh;
+    const long long cw = kw / 2;
     for (long long k = 0; k <= center; ++k) {
         const float *row_lo = weight + (k_base + (center - k)) * kw;
         const float *row_hi = weight + (k_base + (center + k)) * kw;
-        Complex sum_lo{{0.f, 0.f}, {0.f, 0.f}};
-        Complex sum_hi{{0.f, 0.f}, {0.f, 0.f}};
-        for (long long b = 0; b < kw; ++b) {
-            const long long m = (v * (b - kw / 2)) % W;
-            const Complex tw = twiddle(m < 0 ? m + W : m, W);
-            sum_lo = multiply_add({{row_lo[b], 0.f}, {0.f, 0.f}}, tw, sum_lo);
+        Complex sum_lo{{row_lo[cw], 0.f}, {0.f, 0.f}};
+        Complex sum_hi{{k > 0 ? row_hi[cw] : 0.f, 0.f}, {0.f, 0.f}};
+        for (long long j = 1; j <= cw; ++j) {
+            const bool has_plus = (cw + j < kw);
+            const Complex tw = twiddle((v * j) % W, W);
+            const float wl_m = row_lo[cw - j];
+            const float wl_p = has_plus ? row_lo[cw + j] : 0.f;
+            const Pair wl_s = converse2d::math::df_two_sum(wl_p, wl_m);
+            const Pair wl_d = converse2d::math::df_two_sum(wl_p, -wl_m);
+            sum_lo = {add(sum_lo.re, mul(tw.re, wl_s)),
+                      add(sum_lo.im, mul(tw.im, wl_d))};
             if (k > 0) {
-                sum_hi = multiply_add({{row_hi[b], 0.f}, {0.f, 0.f}}, tw, sum_hi);
+                const float wh_m = row_hi[cw - j];
+                const float wh_p = has_plus ? row_hi[cw + j] : 0.f;
+                const Pair wh_s = converse2d::math::df_two_sum(wh_p, wh_m);
+                const Pair wh_d = converse2d::math::df_two_sum(wh_p, -wh_m);
+                sum_hi = {add(sum_hi.re, mul(tw.re, wh_s)),
+                          add(sum_hi.im, mul(tw.im, wh_d))};
             }
         }
         if (k == 0) {
