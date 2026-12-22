@@ -667,11 +667,14 @@ __global__ void poly_train_spectral_bwd_kernel(
                     }();
                     const float cs = tw.x, sn = tw.y;
                     np0.x = __fadd_rn(np0.x, cv.x); np0.y = __fadd_rn(np0.y, cv.y);
-                    np1.x = __fmaf_rn(cv.x, cs, __fmaf_rn(-cv.y, sn, np1.x));
-                    np1.y = __fmaf_rn(cv.x, sn, __fmaf_rn( cv.y, cs, np1.y));
                     if constexpr (S <= 3) {
-                        npm1.x = __fmaf_rn(cv.x, cs, __fmaf_rn( cv.y, sn, npm1.x));
-                        npm1.y = __fmaf_rn(-cv.x, sn, __fmaf_rn(cv.y, cs, npm1.y));
+                        np1.x  = __fmaf_rn(cv.x, cs, np1.x);
+                        npm1.x = __fmaf_rn(cv.y, sn, npm1.x);
+                        np1.y  = __fmaf_rn(cv.x, sn, np1.y);
+                        npm1.y = __fmaf_rn(cv.y, cs, npm1.y);
+                    } else {
+                        np1.x = __fmaf_rn(cv.x, cs, __fmaf_rn(-cv.y, sn, np1.x));
+                        np1.y = __fmaf_rn(cv.x, sn, __fmaf_rn( cv.y, cs, np1.y));
                     }
                     q0 = __fadd_rn(q0, q_den);
                     q1.x = __fmaf_rn(q_den, cs, q1.x); q1.y = __fmaf_rn(q_den, sn, q1.y);
@@ -688,6 +691,13 @@ __global__ void poly_train_spectral_bwd_kernel(
                         }
                     }
                 }
+            }
+        }
+        if constexpr (S <= 3) {
+            if (need_k) {
+                const float cc = np1.x, ss = npm1.x, cs_s = np1.y, sc_s = npm1.y;
+                np1  = make_float2(__fsub_rn(cc, ss), __fadd_rn(cs_s, sc_s));
+                npm1 = make_float2(__fadd_rn(cc, ss), __fsub_rn(sc_s, cs_s));
             }
         }
     }
@@ -1320,11 +1330,14 @@ __global__ void poly_train_form2b_bwd_spectral_kernel(
                     const double cs = th.x;
                     const double sn = -th.y; // e^{+2*pi*i*h/H}
                     np0.x += c_re; np0.y += c_im;
-                    np1.x += c_re * cs - c_im * sn;
-                    np1.y += c_re * sn + c_im * cs;
                     if constexpr (S <= 3) {
-                        npm1.x += c_re * cs + c_im * sn;
-                        npm1.y += -c_re * sn + c_im * cs;
+                        np1.x  += c_re * cs;
+                        npm1.x += c_im * sn;
+                        np1.y  += c_re * sn;
+                        npm1.y += c_im * cs;
+                    } else {
+                        np1.x += c_re * cs - c_im * sn;
+                        np1.y += c_re * sn + c_im * cs;
                     }
                     q0 += q_d;
                     q1.x += q_d * cs; q1.y += q_d * sn;
@@ -1341,6 +1354,13 @@ __global__ void poly_train_form2b_bwd_spectral_kernel(
                         }
                     }
                 }
+            }
+        }
+        if constexpr (S <= 3) {
+            if (need_k) {
+                const double cc = np1.x, ss = npm1.x, cs_s = np1.y, sc_s = npm1.y;
+                np1  = make_double2(cc - ss, cs_s + sc_s);
+                npm1 = make_double2(cc + ss, sc_s - cs_s);
             }
         }
     }
@@ -1451,18 +1471,26 @@ __global__ void poly_train_form2b_bwd_t1_kernel(
             }();
             const double cs = tw.x, sn = tw.y;
             tp0.x += c_re; tp0.y += c_im;
-            tp1.x += c_re * cs - c_im * sn;
-            tp1.y += c_re * sn + c_im * cs;
             if constexpr (S <= 3) {
-                tpm1.x += c_re * cs + c_im * sn;
-                tpm1.y += -c_re * sn + c_im * cs;
+                tp1.x  += c_re * cs;
+                tpm1.x += c_im * sn;
+                tp1.y  += c_re * sn;
+                tpm1.y += c_im * cs;
                 if constexpr (S == 2) {
                     const double c2 = cs * cs - sn * sn;
                     const double s2 = 2.0 * cs * sn;
                     tp2.x += c_re * c2 - c_im * s2;
                     tp2.y += c_re * s2 + c_im * c2;
                 }
+            } else {
+                tp1.x += c_re * cs - c_im * sn;
+                tp1.y += c_re * sn + c_im * cs;
             }
+        }
+        if constexpr (S <= 3) {
+            const double cc = tp1.x, ss = tpm1.x, cs_s = tp1.y, sc_s = tpm1.y;
+            tp1  = make_double2(cc - ss, cs_s + sc_s);
+            tpm1 = make_double2(cc + ss, sc_s - cs_s);
         }
     }
 
@@ -1784,18 +1812,26 @@ __global__ void train_col_bwd_kernel(
                     const float2 cv = make_float2(__fmul_rn(c_raw.x, inv_den), __fmul_rn(c_raw.y, inv_den));
                     const float2 tw = s_th[h];
                     np0.x = __fadd_rn(np0.x, cv.x); np0.y = __fadd_rn(np0.y, cv.y);
-                    np1.x = __fmaf_rn(cv.x, tw.x, __fmaf_rn(-cv.y, tw.y, np1.x));
-                    np1.y = __fmaf_rn(cv.x, tw.y, __fmaf_rn( cv.y, tw.x, np1.y));
                     if constexpr (S <= 3) {
-                        npm1.x = __fmaf_rn(cv.x, tw.x, __fmaf_rn( cv.y, tw.y, npm1.x));
-                        npm1.y = __fmaf_rn(-cv.x, tw.y, __fmaf_rn(cv.y, tw.x, npm1.y));
+                        np1.x  = __fmaf_rn(cv.x, tw.x, np1.x);
+                        npm1.x = __fmaf_rn(cv.y, tw.y, npm1.x);
+                        np1.y  = __fmaf_rn(cv.x, tw.y, np1.y);
+                        npm1.y = __fmaf_rn(cv.y, tw.x, npm1.y);
                         if constexpr (S == 2) {
                             const float c2 = __fmaf_rn(tw.x, tw.x, -__fmul_rn(tw.y, tw.y));
                             const float s2 = __fmul_rn(2.0f, __fmul_rn(tw.x, tw.y));
                             np2.x = __fmaf_rn(cv.x, c2, __fmaf_rn(-cv.y, s2, np2.x));
                             np2.y = __fmaf_rn(cv.x, s2, __fmaf_rn( cv.y, c2, np2.y));
                         }
+                    } else {
+                        np1.x = __fmaf_rn(cv.x, tw.x, __fmaf_rn(-cv.y, tw.y, np1.x));
+                        np1.y = __fmaf_rn(cv.x, tw.y, __fmaf_rn( cv.y, tw.x, np1.y));
                     }
+                }
+                if constexpr (S <= 3) {
+                    const float cc = np1.x, ss = npm1.x, cs_s = np1.y, sc_s = npm1.y;
+                    np1  = make_float2(__fsub_rn(cc, ss), __fadd_rn(cs_s, sc_s));
+                    npm1 = make_float2(__fadd_rn(cc, ss), __fsub_rn(sc_s, cs_s));
                 }
             }
             const size_t base = (static_cast<size_t>(kbc) * WH + w_col) * 4;
