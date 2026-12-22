@@ -96,6 +96,35 @@ __device__ __forceinline__ Df64 df_div(Df64 a, Df64 b) {
     return df_quick_two_sum(q1, __fdiv_rn(r.hi, b.hi));
 }
 
+// Shared single-reciprocal division for finite (nr, ni) / den with den.hi != 0
+// (~45.8-bit reciprocal via multiplicative Newton-Dekker step; <= 10.75 * 2^-48
+// quotient error vs 11 * 2^-48 for two independent df_div calls). Exact 2^+-64
+// power-of-two rescaling outside [2^-100, 2^100] keeps 1/d.hi strictly normal.
+__device__ __forceinline__ Df64Complex df_div_pair(Df64 nr, Df64 ni, Df64 den) {
+    const float ad = fabsf(den.hi);
+    const float s = (ad > 0x1.0p+100f) ? 0x1.0p-64f : ((ad < 0x1.0p-100f) ? 0x1.0p+64f : 1.0f);
+    const Df64 d{__fmul_rn(den.hi, s), __fmul_rn(den.lo, s)};
+    const float q1 = __fdiv_rn(1.0f, d.hi);
+    const float e1 = __fmaf_rn(-d.hi, q1, 1.0f);
+    const float r = __fmaf_rn(-d.lo, q1, e1);
+    const Df64 inv = df_quick_two_sum(q1, __fmul_rn(r, q1));
+    const Df64 qr = df_mul(nr, inv);
+    const Df64 qi = df_mul(ni, inv);
+    return {{__fmul_rn(qr.hi, s), __fmul_rn(qr.lo, s)},
+            {__fmul_rn(qi.hi, s), __fmul_rn(qi.lo, s)}};
+}
+
+__device__ __forceinline__ Df64Complex df_div_pair_safe(Df64 nr, Df64 ni, Df64 den) {
+    if (!isfinite(den.hi) || !isfinite(den.lo) || den.hi == 0.f)
+        return {{__fdiv_rn(nr.hi, den.hi), 0.f}, {__fdiv_rn(ni.hi, den.hi), 0.f}};
+    Df64Complex q = df_div_pair(nr, ni, den);
+    if (!isfinite(q.re.hi) || !isfinite(q.re.lo))
+        q.re = {__fdiv_rn(nr.hi, den.hi), 0.f};
+    if (!isfinite(q.im.hi) || !isfinite(q.im.lo))
+        q.im = {__fdiv_rn(ni.hi, den.hi), 0.f};
+    return q;
+}
+
 __device__ __forceinline__ float df_round(Df64 a) { return __fadd_rn(a.hi, a.lo); }
 
 __device__ __forceinline__ Df64Complex df_cmul_add(Df64Complex a, Df64Complex b, Df64Complex c) {

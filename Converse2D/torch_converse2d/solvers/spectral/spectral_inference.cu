@@ -771,16 +771,6 @@ df_squared_norm_f(c10::complex<float> z) {
     return converse2d::math::df_add(rr, ii);
 }
 
-__device__ __forceinline__ converse2d::math::Df64
-df_div_safe(converse2d::math::Df64 a, converse2d::math::Df64 b) {
-    if (!isfinite(b.hi) || !isfinite(b.lo) || b.hi == 0.f)
-        return {__fdiv_rn(a.hi, b.hi), 0.f};
-    const auto q = converse2d::math::df_div(a, b);
-    return (isfinite(q.hi) && isfinite(q.lo))
-               ? q
-               : converse2d::math::Df64{__fdiv_rn(a.hi, b.hi), 0.f};
-}
-
 __device__ __forceinline__ converse2d::math::Df64Complex
 df_cmul_ff(c10::complex<float> a, c10::complex<float> b) {
     return {
@@ -846,7 +836,7 @@ __global__ void correction_scale_one_df64(
     const Df64Complex prod = df_cmul_ff(filter, prior);
     const Df64 nr = df_add_f(y.real(), df_neg(prod.re));
     const Df64 ni = df_add_f(y.imag(), df_neg(prod.im));
-    const Df64Complex q{df_div_safe(nr, den), df_div_safe(ni, den)};
+    const Df64Complex q = df_div_pair_safe(nr, ni, den);
     auto value = df_apply_conj_mul(prior, filter, q);
     if constexpr (SCALED)
         value = {scale_rn(value.real(), output_scale),
@@ -899,7 +889,7 @@ __global__ void alias_solve_fused_df64(
     const z fyi = fy[i];
     const Df64 nr = df_add_f(fyi.real(), df_neg(df_mul(sum.re, inv_s2)));
     const Df64 ni = df_add_f(fyi.imag(), df_neg(df_mul(sum.im, inv_s2)));
-    const Df64Complex q{df_div_safe(nr, den), df_div_safe(ni, den)};
+    const Df64Complex q = df_div_pair_safe(nr, ni, den);
     const bool mirror_owner = w > 0 && 2 * w < W;
 #pragma unroll
     for (I di = 0; di < s; ++di) {
@@ -962,7 +952,7 @@ __global__ void alias_correction_df64(
     const auto fyi = fy[i];
     const Df64 nr = df_add_f(fyi.real(), df_neg(df_mul(sum.re, inv_s2)));
     const Df64 ni = df_add_f(fyi.imag(), df_neg(df_mul(sum.im, inv_s2)));
-    q_out[i] = df_pack(Df64Complex{df_div_safe(nr, den), df_div_safe(ni, den)});
+    q_out[i] = df_pack(df_div_pair_safe(nr, ni, den));
 }
 
 template <typename I>

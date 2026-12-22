@@ -25,7 +25,6 @@ using Complex = converse2d::math::Df64Complex;
 __device__ __forceinline__ Pair add(Pair a, Pair b) { return converse2d::math::df_add(a, b); }
 __device__ __forceinline__ Pair neg(Pair a) { return converse2d::math::df_neg(a); }
 __device__ __forceinline__ Pair mul(Pair a, Pair b) { return converse2d::math::df_mul(a, b); }
-__device__ __forceinline__ Pair divide(Pair a, Pair b) { return converse2d::math::df_div(a, b); }
 __device__ __forceinline__ float rounded(Pair a) { return converse2d::math::df_round(a); }
 __device__ __forceinline__ Complex multiply_add(Complex a, Complex b, Complex c) {
     return converse2d::math::df_cmul_add(a, b, c);
@@ -51,11 +50,12 @@ __global__ void transfer(const float4 *__restrict__ r, const float4 *__restrict_
         fb = multiply_add(unpack(r[a * H + u]), unpack(column[a * half]), fb);
     const Pair power = add(mul(fb.re, fb.re), mul(fb.im, fb.im));
     const Pair denominator = converse2d::math::df_add_f(lambda[kbc % channels], power);
-    const Pair real = converse2d::math::df_add_f(1.f, divide(add(fb.re, neg(power)), denominator));
-    const Pair imag = neg(divide(fb.im, denominator));
+    const Complex q = converse2d::math::df_div_pair(
+        add(fb.re, neg(power)), neg(fb.im), denominator);
+    const Pair real = converse2d::math::df_add_f(1.f, q.re);
     gt[i] = make_float2(
         rounded(converse2d::math::df_mul_f(real, scale)),
-        rounded(converse2d::math::df_mul_f(imag, scale)));
+        rounded(converse2d::math::df_mul_f(q.im, scale)));
 }
 
 // Separable tap tables for on-chip H(u, v) recomputation (odd kh in {3, 5, 7},

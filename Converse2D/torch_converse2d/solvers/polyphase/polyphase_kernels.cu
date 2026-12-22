@@ -906,13 +906,11 @@ __global__ void poly_col_form2b_cold_kernel(
                     dh = pair_add(dh, pair_add(df_mul(h_re, h_re), df_mul(h_im, h_im)));
                 }
                 const auto nr_df = converse2d::math::df_add_f(1.0f, {-sr.x, -sr.y});
-                const float2 nr = make_float2(nr_df.hi, nr_df.lo);
-                const float2 ni = make_float2(-si.x, -si.y);
                 const float2 dn = pair_add(dh, lam);
-                const float2 gr = df_div(nr, dn);
-                const float2 gi = df_div(ni, dn);
-                g_re = __fadd_rn(gr.x, gr.y);
-                g_im = __fadd_rn(gi.x, gi.y);
+                const auto q_df = converse2d::math::df_div_pair(
+                    nr_df, {-si.x, -si.y}, {dn.x, dn.y});
+                g_re = converse2d::math::df_round(q_df.re);
+                g_im = converse2d::math::df_round(q_df.im);
             }
             const float2 y_val = s_zcol[h * PADF + f_lane];
             s_zcol[h * PADF + f_lane] = cmul_f(y_val, make_float2(g_re, g_im));
