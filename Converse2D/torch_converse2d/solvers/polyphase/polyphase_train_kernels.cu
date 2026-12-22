@@ -749,7 +749,11 @@ __global__ void poly_train_finalize_dk_kernel(
     constexpr int DMAX = (S == 4) ? 1 : ((S == 3) ? 2 : 3);
     constexpr int DSPAN = 2 * DMAX + 1;
     constexpr int MAX_W_SMEM = 513;
-    constexpr int N_LAGS = 16 + DSPAN * DSPAN;
+    // Antipodal symmetry R_den(-dp, -dt) == R_den(dp, dt) halves unique R_den lags
+    // from DSPAN^2 (49/25/9) to (DSPAN^2 + 1)/2 (25/13/5), keeping N_LAGS <= 41 <= 64.
+    constexpr int N_RDEN = (DSPAN * DSPAN + 1) / 2;
+    constexpr int N_LAGS = 16 + N_RDEN;
+    static_assert(N_LAGS <= 64, "256 threads (64 x 4-way) cover all unique lags");
 
     __shared__ double2 s_tw_w[MAX_W_SMEM];
     __shared__ double s_lag_red[N_LAGS][4];
@@ -854,11 +858,6 @@ __global__ void poly_train_finalize_dk_kernel(
     if (lag_id < N_LAGS) {
         s_lag_red[lag_id][sub] = eval_lag_chunk(lag_id, sub);
     }
-    if constexpr (N_LAGS > 64) {
-        if (tid < 4) {
-            s_lag_red[64][tid] = eval_lag_chunk(64, tid);
-        }
-    }
     __syncthreads();
 
     if (tid < N_LAGS) {
@@ -867,7 +866,9 @@ __global__ void poly_train_finalize_dk_kernel(
             s_num_field[tid >> 2][tid & 3] = sum4;
         } else {
             const int id = tid - 16;
+            const int rev = DSPAN * DSPAN - 1 - id;
             s_rden[id / DSPAN][id % DSPAN] = sum4;
+            s_rden[rev / DSPAN][rev % DSPAN] = sum4;
         }
     }
     __syncthreads();
