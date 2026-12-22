@@ -825,10 +825,11 @@ __global__ void poly_col_form2b_cold_kernel(
     const int w_col = w0 + static_cast<int>(f_lane);
     const bool active = w_col < WH;
     if (active) {
+        const float4 tw1 = unit_twiddle_neg_df64(w_col, W);
         for (int pid = static_cast<int>(tx); pid < S * S; pid += static_cast<int>(TX)) {
             build_horizontal_hp_phase_df64<S>(
                 s_hp + (static_cast<int>(f_lane) * S * S + pid) * SLOTS,
-                s_k, w_col, W, kh, kw, pid);
+                s_k, tw1, kh, kw, pid);
         }
     }
     if (tid == 0) {

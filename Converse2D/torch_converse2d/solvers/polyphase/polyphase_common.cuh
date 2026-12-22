@@ -37,10 +37,11 @@ template <int S>
 constexpr int kStoredSlots = (S == 2) ? 4 : 3;
 
 #ifdef __CUDACC__
-// Compute horizontal 1D polyphase DFT for ONE phase (a, b_ph) in pure-FP32 49-bit df64.
+// Compute horizontal 1D polyphase DFT for ONE phase (a, b_ph) in pure-FP32 49-bit df64
+// using column-invariant base twiddle tw1 = exp(-2*pi*i*w/W) (kh, kw <= 7, s in {2, 3, 4}).
 template <int S>
 __device__ __forceinline__ void build_horizontal_hp_phase_df64(
-    float4 *dst_phase, const float *s_k, int w, int W, int kh, int kw, int pid) {
+    float4 *dst_phase, const float *s_k, float4 tw1, int kh, int kw, int pid) {
     using namespace converse2d::math;
     const int a = pid / S;
     const int b_ph = pid - a * S;
@@ -49,36 +50,36 @@ __device__ __forceinline__ void build_horizontal_hp_phase_df64(
     const int i0 = nonneg_mod(cy - a, S);
     const int j0 = nonneg_mod(cx - b_ph, S);
 
-    const float4 tw1 = unit_twiddle_neg_df64(w, W);
     const float4 tw_m1 = make_float4(tw1.x, tw1.y, -tw1.z, -tw1.w);
     const float4 tw_0 = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
-    const float2 tw1_r = make_float2(tw1.x, tw1.y);
-    const float2 tw1_i = make_float2(tw1.z, tw1.w);
-    const float2 tw2_r = pair_sub(pair_mul(tw1_r, tw1_r), pair_mul(tw1_i, tw1_i));
-    const float2 tw1_ri = pair_mul(tw1_r, tw1_i);
-    const float2 tw2_i = make_float2(__fadd_rn(tw1_ri.x, tw1_ri.x), __fadd_rn(tw1_ri.y, tw1_ri.y));
-    const float4 tw_2 = make_float4(tw2_r.x, tw2_r.y, tw2_i.x, tw2_i.y);
+    [[maybe_unused]] float4 tw_2 = tw_0;
+    if constexpr (S == 2) {
+        const float2 tw1_r = make_float2(tw1.x, tw1.y);
+        const float2 tw1_i = make_float2(tw1.z, tw1.w);
+        const float2 tw2_r = pair_sub(pair_mul(tw1_r, tw1_r), pair_mul(tw1_i, tw1_i));
+        const float2 tw1_ri = pair_mul(tw1_r, tw1_i);
+        const float2 tw2_i = make_float2(__fadd_rn(tw1_ri.x, tw1_ri.x), __fadd_rn(tw1_ri.y, tw1_ri.y));
+        tw_2 = make_float4(tw2_r.x, tw2_r.y, tw2_i.x, tw2_i.y);
+    }
 
     float2 p0_r = make_float2(0.0f, 0.0f), p0_i = make_float2(0.0f, 0.0f);
     float2 s02_r = make_float2(0.0f, 0.0f), s02_i = make_float2(0.0f, 0.0f);
     float2 d02_r = make_float2(0.0f, 0.0f), d02_i = make_float2(0.0f, 0.0f);
-    float2 p2_r = make_float2(0.0f, 0.0f), p2_i = make_float2(0.0f, 0.0f);
+    [[maybe_unused]] float2 p2_r = make_float2(0.0f, 0.0f), p2_i = make_float2(0.0f, 0.0f);
 
-    for (int i = i0; i < kh; i += S) {
-        const int u = i - cy;
-        const int p = (u + a) / S;
+    const int t0 = (j0 - cx + b_ph) / S;
+    int p = (i0 - cy + a) / S;
+    for (int i = i0; i < kh; i += S, ++p) {
         float2 row_r = make_float2(0.0f, 0.0f);
         float2 row_i = make_float2(0.0f, 0.0f);
-        for (int j = j0; j < kw; j += S) {
-            const int v = j - cx;
-            const int t = (v + b_ph) / S;
+        int t = t0;
+        for (int j = j0; j < kw; j += S, ++t) {
             const float wv = s_k[i * kw + j];
             float4 tw;
             if (t == 0) tw = tw_0;
             else if (t == 1) tw = tw1;
-            else if (t == -1) tw = tw_m1;
-            else if (t == 2) tw = tw_2;
-            else tw = unit_twiddle_neg_df64(t * w, W);
+            else if constexpr (S == 2) tw = (t == -1) ? tw_m1 : tw_2;
+            else tw = tw_m1;
             row_r = pair_add(row_r, pair_mul_f(make_float2(tw.x, tw.y), wv));
             row_i = pair_add(row_i, pair_mul_f(make_float2(tw.z, tw.w), wv));
         }

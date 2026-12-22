@@ -48,7 +48,7 @@ __device__ __forceinline__ float lam_f32_from_bias(float b_val, float eps_hi, fl
 
 template <int S>
 __device__ __forceinline__ void build_horizontal_hp_phase_f64(
-    double2 *dst_phase, const float *s_k, int w, int W, int kh, int kw, int pid) {
+    double2 *dst_phase, const float *s_k, double2 tw1, int kh, int kw, int pid) {
     const int a = pid / S;
     const int b_ph = pid - a * S;
     const int cy = kh / 2;
@@ -56,30 +56,30 @@ __device__ __forceinline__ void build_horizontal_hp_phase_f64(
     const int i0 = nonneg_mod(cy - a, S);
     const int j0 = nonneg_mod(cx - b_ph, S);
 
-    const double2 tw1 = unit_twiddle_neg_f64(w, W);
     const double2 tw_m1 = make_double2(tw1.x, -tw1.y);
     const double2 tw_0 = make_double2(1.0, 0.0);
-    const double2 tw_2 = make_double2(tw1.x * tw1.x - tw1.y * tw1.y, 2.0 * tw1.x * tw1.y);
+    [[maybe_unused]] double2 tw_2 = tw_0;
+    if constexpr (S == 2) {
+        tw_2 = make_double2(tw1.x * tw1.x - tw1.y * tw1.y, 2.0 * tw1.x * tw1.y);
+    }
 
     double2 p0 = make_double2(0.0, 0.0);
     double2 s02 = make_double2(0.0, 0.0);
     double2 d02 = make_double2(0.0, 0.0);
-    double2 p2 = make_double2(0.0, 0.0);
+    [[maybe_unused]] double2 p2 = make_double2(0.0, 0.0);
 
-    for (int i = i0; i < kh; i += S) {
-        const int u = i - cy;
-        const int p = (u + a) / S;
+    const int t0 = (j0 - cx + b_ph) / S;
+    int p = (i0 - cy + a) / S;
+    for (int i = i0; i < kh; i += S, ++p) {
         double rr = 0.0, ri = 0.0;
-        for (int j = j0; j < kw; j += S) {
-            const int v = j - cx;
-            const int t = (v + b_ph) / S;
+        int t = t0;
+        for (int j = j0; j < kw; j += S, ++t) {
             const double wv = static_cast<double>(s_k[i * kw + j]);
             double2 tw;
             if (t == 0) tw = tw_0;
             else if (t == 1) tw = tw1;
-            else if (t == -1) tw = tw_m1;
-            else if (t == 2) tw = tw_2;
-            else tw = unit_twiddle_neg_f64(t * w, W);
+            else if constexpr (S == 2) tw = (t == -1) ? tw_m1 : tw_2;
+            else tw = tw_m1;
             rr += tw.x * wv;
             ri += tw.y * wv;
         }
@@ -214,9 +214,10 @@ __global__ void poly_train_build_num_den_kernel(
     const int w_col = w0 + tx;
     const bool col_valid = w_col < WH;
     if (col_valid) {
+        const float4 tw1 = unit_twiddle_neg_df64(w_col, W);
         for (int pid = ty; pid < S * S; pid += ROW_THREADS) {
             build_horizontal_hp_phase_df64<S>(
-                &s_hp[tx][pid * SLOTS], s_k, w_col, W, kh, kw, pid);
+                &s_hp[tx][pid * SLOTS], s_k, tw1, kh, kw, pid);
         }
     }
     __syncthreads();
@@ -982,9 +983,10 @@ __global__ void poly_train_form2b_fwd_spectral_kernel(
     const int w_col = w0 + tx;
     const bool col_valid = w_col < WH;
     if (col_valid) {
+        const double2 tw1 = unit_twiddle_neg_f64(w_col, W);
         for (int pid = ty; pid < S * S; pid += ROW_THREADS) {
             build_horizontal_hp_phase_f64<S>(
-                &s_hp[tx][pid * SLOTS], s_k, w_col, W, kh, kw, pid);
+                &s_hp[tx][pid * SLOTS], s_k, tw1, kh, kw, pid);
         }
     }
     __syncthreads();
@@ -1245,9 +1247,10 @@ __global__ void poly_train_form2b_bwd_spectral_kernel(
 
     const bool valid = w_col < WH;
     if (valid) {
+        const double2 tw1 = unit_twiddle_neg_f64(w_col, W);
         for (int pid = ty; pid < S * S; pid += ROW_THREADS) {
             build_horizontal_hp_phase_f64<S>(
-                &s_hp[tx][pid * SLOTS], s_k, w_col, W, kh, kw, pid);
+                &s_hp[tx][pid * SLOTS], s_k, tw1, kh, kw, pid);
         }
     }
     __syncthreads();
